@@ -96,7 +96,7 @@
 !                    41        42        43        44
      &             '.RDCCDM','.PVCSR ','.HDF5IO','.PVCEFG',             &
 !                    45
-     &             'xXXXXXX' /
+     &             '.WFX   ' /
 !
       CALL QENTER('PRPINP')
 #include "memint.h"
@@ -110,6 +110,7 @@
 !     support is stable for all functionality related to ccsd, such as
 !     mp2fnos
       HDF5IO       = .FALSE.
+      DOWFX        = .FALSE.
       DOESR        = .FALSE.
       DOXLR        = .FALSE.
       DOXPP        = .FALSE.
@@ -216,7 +217,7 @@
      &                117,118,119,120,121,122,123,124,                  &
      &                125,126,127,128,129,130,131,132,                  &
      &                133,134,135,136,137,138,139,140,                  &
-     &                141,142,143,144), I
+     &                141,142,143,144,145), I
             END IF
   99    CONTINUE
             IF (WORD .EQ. '.OPTION') THEN
@@ -502,7 +503,8 @@
             IF(NBSYM .GT. 1) CALL QUIT('.PVCEFG only for C1 symmetry')
             GOTO 100
   145    CONTINUE
-!&&&& xXXXXXX
+!&&&& .WFX - PGA-WFX-2.0 Expanded Wavefunction export
+            DOWFX = .TRUE.
             GOTO 100
 !
       ELSE IF (PROMPT .EQ. '*') THEN

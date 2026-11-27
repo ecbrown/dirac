@@ -1,0 +1,1924 @@
+!dirac_copyright_start
+!      Copyright (c) by the authors of DIRAC.
+!
+!      This program is free software; you can redistribute it and/or
+!      modify it under the terms of the GNU Lesser General Public
+!      License version 2.1 as published by the Free Software Foundation.
+!dirac_copyright_end
+
+!==============================================================================
+! Native PGA-WFX-2.0 Expanded Wavefunction Export & C1 Checkpoint Synchronizer
+!
+! Exports:
+!   1) C1-desymmetrized Large & Small AO basis sets (/input/aobasis/3,4) and
+!      C1 quaternion Kramers spinors (orbitals_C1, eigenvalues_C1,
+!      occupations_C1, shell_id_C1) onto CHECKPOINT.h5 for all 4c-DHF, X2C,
+!      Levy-Leblond, and KR-MCSCF/KR-CI runs, plus PGA_WFX_META.txt with exact
+!      16-digit Bohr nuclear coordinates, CODATA c_au, and external fields.
+!   2) Direct native Fortran PGA-WFX-2.0 file (DIRAC.wfx) when .WFX is active
+!      under **PROPERTIES, unfolding all contracted/uncontracted Cartesian and
+!      2c-spherical shells (S..G, types 1..35) to unnormalized Cartesian
+!      primitives, analytically verifying spinor metric orthonormality and
+!      integrating both osmotic density (psi^+ psi = |psi_L|^2 + |psi_S|^2)
+!      and Dirac scalar density (bar(psi) psi = |psi_L|^2 - |psi_S|^2).
+!==============================================================================
+
+module pga_wfx_export_mod
+
+  use checkpoint
+  use dircmo
+  use basis_set_datatypes, only: basis_set_info_t, compress_unc_shell
+
+  implicit none
+  private
+
+  public :: pga_sync_c1_checkpoint_impl
+  public :: pga_export_wfx_impl
+  public :: pga_save_x2c_pct_checkpoint_impl
+
+  type :: raw_prim_set_t
+     integer :: n_prim = 0
+     integer :: n_ao = 0
+     integer, allocatable :: center(:)
+     integer, allocatable :: wfx_type(:)
+     integer, allocatable :: lx(:), ly(:), lz(:)
+     real(8), allocatable :: exponent(:)
+     real(8), allocatable :: coords(:,:)     ! (3, n_prim)
+     real(8), allocatable :: prim_to_ao(:,:) ! (n_prim, n_ao)
+  end type raw_prim_set_t
+
+contains
+
+  pure integer function cart_to_wfx_type(lx, ly, lz) result(itype)
+    integer, intent(in) :: lx, ly, lz
+    integer :: ltot
+    ltot = lx + ly + lz
+    itype = 0
+    select case (ltot)
+    case (0)
+       itype = 1
+    case (1)
+       if (lx == 1) itype = 2
+       if (ly == 1) itype = 3
+       if (lz == 1) itype = 4
+    case (2)
+       if (lx == 2) itype = 5
+       if (ly == 2) itype = 6
+       if (lz == 2) itype = 7
+       if (lx == 1 .and. ly == 1) itype = 8
+       if (lx == 1 .and. lz == 1) itype = 9
+       if (ly == 1 .and. lz == 1) itype = 10
+    case (3)
+       if (lx == 3) itype = 11
+       if (ly == 3) itype = 12
+       if (lz == 3) itype = 13
+       if (lx == 2 .and. ly == 1) itype = 14
+       if (lx == 2 .and. lz == 1) itype = 15
+       if (ly == 2 .and. lz == 1) itype = 16
+       if (lx == 1 .and. ly == 2) itype = 17
+       if (lx == 1 .and. lz == 2) itype = 18
+       if (ly == 1 .and. lz == 2) itype = 19
+       if (lx == 1 .and. ly == 1 .and. lz == 1) itype = 20
+    case (4)
+       if (lx == 4) itype = 21
+       if (ly == 4) itype = 22
+       if (lz == 4) itype = 23
+       if (lx == 3 .and. ly == 1) itype = 24
+       if (lx == 3 .and. lz == 1) itype = 25
+       if (lx == 1 .and. ly == 3) itype = 26
+       if (ly == 3 .and. lz == 1) itype = 27
+       if (lx == 1 .and. lz == 3) itype = 28
+       if (ly == 1 .and. lz == 3) itype = 29
+       if (lx == 2 .and. ly == 2) itype = 30
+       if (lx == 2 .and. lz == 2) itype = 31
+       if (ly == 2 .and. lz == 2) itype = 32
+       if (lx == 2 .and. ly == 1 .and. lz == 1) itype = 33
+       if (lx == 1 .and. ly == 2 .and. lz == 1) itype = 34
+       if (lx == 1 .and. ly == 1 .and. lz == 2) itype = 35
+    end select
+  end function cart_to_wfx_type
+
+  pure real(8) function double_fact_even_minus1(n) result(val)
+    ! Computes (n - 1)!! for even non-negative integer n = 2*k (with (-1)!! = 1)
+    integer, intent(in) :: n
+    integer :: k
+    val = 1.0d0
+    do k = n - 1, 3, -2
+       val = val * dble(k)
+    end do
+  end function double_fact_even_minus1
+
+  pure integer function binom_int(n, k) result(res)
+    integer, intent(in) :: n, k
+    integer :: j, m
+    if (k < 0 .or. k > n) then
+       res = 0
+       return
+    end if
+    if (k == 0 .or. k == n) then
+       res = 1
+       return
+    end if
+    m = n
+    res = 1
+    do j = 1, k
+       res = (res * m) / j
+       m = m - 1
+    end do
+  end function binom_int
+
+  pure real(8) function overlap_1d_raw(la, lb, xa, xb, alpha, beta) result(val)
+    integer, intent(in) :: la, lb
+    real(8), intent(in) :: xa, xb, alpha, beta
+    real(8), parameter :: pi_val = 3.14159265358979323846d0
+    real(8) :: p, mu, px, dpa, dpb, term, ssum
+    integer :: i, j, s
+    p = alpha + beta
+    mu = (alpha * beta) / p
+    px = (alpha * xa + beta * xb) / p
+    dpa = px - xa
+    dpb = px - xb
+    ssum = 0.0d0
+    do i = 0, la
+       do j = 0, lb
+          s = i + j
+          if (mod(s, 2) == 0) then
+             term = dble(binom_int(la, i)) * dble(binom_int(lb, j))
+             if (la - i > 0) term = term * (dpa ** (la - i))
+             if (lb - j > 0) term = term * (dpb ** (lb - j))
+             term = term * double_fact_even_minus1(s) / ((2.0d0 * p) ** (s / 2))
+             ssum = ssum + term
+          end if
+       end do
+    end do
+    val = dsqrt(pi_val / p) * dexp(-mu * (xa - xb) * (xa - xb)) * ssum
+  end function overlap_1d_raw
+
+  subroutine compute_raw_overlap_matrix(pset, smat)
+    type(raw_prim_set_t), intent(in) :: pset
+    real(8), allocatable, intent(out) :: smat(:,:)
+    integer :: i, j, np
+    real(8) :: sx, sy, sz
+    np = pset%n_prim
+    allocate(smat(np, np))
+    smat = 0.0d0
+    do j = 1, np
+       do i = 1, j
+          sx = overlap_1d_raw(pset%lx(i), pset%lx(j), pset%coords(1,i), pset%coords(1,j), &
+               pset%exponent(i), pset%exponent(j))
+          sy = overlap_1d_raw(pset%ly(i), pset%ly(j), pset%coords(2,i), pset%coords(2,j), &
+               pset%exponent(i), pset%exponent(j))
+          sz = overlap_1d_raw(pset%lz(i), pset%lz(j), pset%coords(3,i), pset%coords(3,j), &
+               pset%exponent(i), pset%exponent(j))
+          smat(i, j) = sx * sy * sz
+          smat(j, i) = smat(i, j)
+       end do
+    end do
+  end subroutine compute_raw_overlap_matrix
+
+  subroutine merge_fermion_class(cmo_in, eig_in, occ_in, shid_in, &
+       cmo_out, eig_out, occ_out, shid_out, nvec, ivec, joff, nfsym, nbas, norb_tot, nzc1)
+    integer, intent(in) :: nfsym, nbas, norb_tot, nvec(nfsym), nzc1
+    real(8), intent(in) :: eig_in(norb_tot), occ_in(norb_tot), cmo_in(nbas, norb_tot, nzc1)
+    integer, intent(in) :: shid_in(norb_tot)
+    real(8), intent(inout) :: eig_out(norb_tot), occ_out(norb_tot), cmo_out(nbas, norb_tot, nzc1)
+    integer, intent(inout) :: shid_out(norb_tot)
+    integer, intent(inout) :: ivec(nfsym), joff
+
+    integer :: nt, idx1, idx2, k, iz
+    logical :: pick1
+
+    nt = sum(nvec(1:nfsym))
+    if (nt <= 0) return
+
+    if (nfsym == 1) then
+       do k = 1, nvec(1)
+          joff = joff + 1
+          idx1 = ivec(1) + k
+          eig_out(joff) = eig_in(idx1)
+          occ_out(joff) = occ_in(idx1)
+          shid_out(joff) = shid_in(idx1)
+          do iz = 1, nzc1
+             cmo_out(:, joff, iz) = cmo_in(:, idx1, iz)
+          end do
+       end do
+       ivec(1) = ivec(1) + nvec(1)
+       return
+    end if
+
+    idx1 = 1
+    idx2 = 1
+    do k = 1, nt
+       if (idx1 > nvec(1)) then
+          pick1 = .false.
+       else if (idx2 > nvec(2)) then
+          pick1 = .true.
+       else
+          pick1 = (eig_in(ivec(1) + idx1) <= eig_in(ivec(2) + idx2))
+       end if
+       joff = joff + 1
+       if (pick1) then
+          eig_out(joff) = eig_in(ivec(1) + idx1)
+          occ_out(joff) = occ_in(ivec(1) + idx1)
+          shid_out(joff) = shid_in(ivec(1) + idx1)
+          do iz = 1, nzc1
+             cmo_out(:, joff, iz) = cmo_in(:, ivec(1) + idx1, iz)
+          end do
+          idx1 = idx1 + 1
+       else
+          eig_out(joff) = eig_in(ivec(2) + idx2)
+          occ_out(joff) = occ_in(ivec(2) + idx2)
+          shid_out(joff) = shid_in(ivec(2) + idx2)
+          do iz = 1, nzc1
+             cmo_out(:, joff, iz) = cmo_in(:, ivec(2) + idx2, iz)
+          end do
+          idx2 = idx2 + 1
+       end if
+    end do
+    ivec(1) = ivec(1) + nvec(1)
+    ivec(2) = ivec(2) + nvec(2)
+  end subroutine merge_fermion_class
+
+  subroutine get_all_nuc_bohr(iunique_to_all, all_coord, all_charge, all_names)
+#include "mxcent.h"
+#include "maxorb.h"
+#include "maxaqn.h"
+#include "nuclei.h"
+#include "symmet.h"
+    integer, intent(out) :: iunique_to_all(2, nucind)
+    real(8), intent(out) :: all_coord(3, nucdep), all_charge(nucdep)
+    character(len=8), intent(out) :: all_names(nucdep)
+    integer :: icent, jcent, isymop, mulcnt
+    character(len=4) :: sym4
+    character(len=8) :: idxbuf
+
+    jcent = 0
+    do icent = 1, nucind
+       mulcnt = istbnu(icent)
+       iunique_to_all(1, icent) = jcent + 1
+       sym4 = adjustl(namn(icent))
+       do isymop = 0, maxopr
+          if (iand(isymop, mulcnt) == 0) then
+             jcent = jcent + 1
+             all_coord(1, jcent) = pt(iand(isymax(1,1), isymop)) * cord(1, icent)
+             all_coord(2, jcent) = pt(iand(isymax(2,1), isymop)) * cord(2, icent)
+             all_coord(3, jcent) = pt(iand(isymax(3,1), isymop)) * cord(3, icent)
+             all_charge(jcent)   = charge(icent)
+             write(idxbuf, '(I0)') jcent
+             all_names(jcent)    = trim(sym4(1:min(2,len_trim(sym4)))) // trim(idxbuf)
+          end if
+       end do
+       iunique_to_all(2, icent) = jcent
+    end do
+  end subroutine get_all_nuc_bohr
+
+  subroutine write_c1_basis_safe(small_comp, group)
+#include "mxcent.h"
+#include "maxorb.h"
+#include "maxaqn.h"
+#include "shells.h"
+#include "aovec.h"
+#include "primit.h"
+#include "dcbbas.h"
+#include "nuclei.h"
+#include "ccom.h"
+    logical, intent(in) :: small_comp
+    character(len=*), intent(in) :: group
+
+    type(basis_set_info_t) :: ao_u, ao_c1
+    integer, allocatable :: iunique_to_all(:,:), n_cont(:)
+    real(8), allocatable :: all_coord(:,:), all_charge(:), coord(:), priexp_v(:), priccf_v(:)
+    character(len=8), allocatable :: all_names(:)
+    integer :: ioff, nsh_u, nao_u, ishell, ip0, ip1, kcf, ierr
+    integer :: icent, icent_next, jcent, ndep, nshells_c1, nao_c1, jshell, kshell, ishell_start
+    integer :: bang, lval, nfunc, ntotp, ip
+
+    if (.not. small_comp) then
+       nsh_u = nlrgsh
+       nao_u = ntbas(1)
+       ioff  = 0
+    else
+       nsh_u = nsmlsh
+       nao_u = ntbas(2)
+       ioff  = nlrgsh
+    end if
+
+    if (nsh_u <= 0 .or. nao_u <= 0) return
+
+    if (docart) then
+       bang = 1
+    else
+       bang = 2
+    end if
+
+    ao_u%basis_angular = bang
+    ao_u%nshells       = nsh_u
+    ao_u%nao           = nao_u
+    nullify(ao_u%gtos)
+    allocate(ao_u%gtos(nsh_u))
+
+    do ishell = 1, nsh_u
+       ao_u%gtos(ishell)%orb_momentum = nhkt(ioff + ishell)
+       ao_u%gtos(ishell)%atom_number  = ncent(ioff + ishell)
+       ao_u%gtos(ishell)%n_primitives = nuco(ioff + ishell)
+       allocate(ao_u%gtos(ishell)%exponent(nuco(ioff + ishell)))
+       allocate(ao_u%gtos(ishell)%coefficient(nuco(ioff + ishell)))
+       ip0 = jstrt(ioff + ishell) + 1
+       ip1 = jstrt(ioff + ishell) + nuco(ioff + ishell)
+       kcf = numcf(ioff + ishell)
+       ao_u%gtos(ishell)%exponent    = priexp(ip0:ip1)
+       ao_u%gtos(ishell)%coefficient = priccf(ip0:ip1, kcf)
+       ao_u%gtos(ishell)%coord       = cent(ioff + ishell, 1:3, 1)
+       call compress_unc_shell(ao_u%gtos(ishell), ierr)
+    end do
+
+    allocate(iunique_to_all(2, nucind))
+    allocate(all_coord(3, nucdep))
+    allocate(all_charge(nucdep))
+    allocate(all_names(nucdep))
+    call get_all_nuc_bohr(iunique_to_all, all_coord, all_charge, all_names)
+
+    nshells_c1 = 0
+    nao_c1     = 0
+    do ishell = 1, nsh_u
+       icent = ao_u%gtos(ishell)%atom_number
+       ndep  = iunique_to_all(2, icent) - iunique_to_all(1, icent) + 1
+       lval  = ao_u%gtos(ishell)%orb_momentum
+       if (bang == 1) then
+          nfunc = lval * (lval + 1) / 2
+       else
+          nfunc = 2 * (lval - 1) + 1
+       end if
+       nshells_c1 = nshells_c1 + ndep
+       nao_c1     = nao_c1 + ndep * nfunc
+    end do
+
+    ao_c1%basis_angular = bang
+    ao_c1%nshells       = nshells_c1
+    ao_c1%nao           = nao_c1
+    nullify(ao_c1%gtos)
+    allocate(ao_c1%gtos(nshells_c1))
+
+    ishell_start = 1
+    jshell       = 0
+    do ishell = 1, nsh_u
+       icent = ao_u%gtos(ishell)%atom_number
+       if (ishell < nsh_u) then
+          icent_next = ao_u%gtos(ishell + 1)%atom_number
+       else
+          icent_next = 0
+       end if
+       if (icent /= icent_next) then
+          do jcent = iunique_to_all(1, icent), iunique_to_all(2, icent)
+             do kshell = ishell_start, ishell
+                jshell = jshell + 1
+                ao_c1%gtos(jshell)%atom_number  = jcent
+                ao_c1%gtos(jshell)%orb_momentum = ao_u%gtos(kshell)%orb_momentum
+                ao_c1%gtos(jshell)%n_primitives = ao_u%gtos(kshell)%n_primitives
+                allocate(ao_c1%gtos(jshell)%exponent(ao_u%gtos(kshell)%n_primitives))
+                allocate(ao_c1%gtos(jshell)%coefficient(ao_u%gtos(kshell)%n_primitives))
+                ao_c1%gtos(jshell)%exponent    = ao_u%gtos(kshell)%exponent
+                ao_c1%gtos(jshell)%coefficient = ao_u%gtos(kshell)%coefficient
+                ao_c1%gtos(jshell)%coord       = all_coord(:, jcent)
+             end do
+          end do
+          ishell_start = ishell + 1
+       end if
+    end do
+
+    call checkpoint_write(group//'/aobasis_id', idata=1)
+    call checkpoint_write(group//'/angular', idata=bang)
+    call checkpoint_write(group//'/n_shells', idata=ao_c1%nshells)
+    call checkpoint_write(group//'/n_ao', idata=ao_c1%nao)
+    call checkpoint_write(group//'/orbmom', idata=ao_c1%gtos(:)%orb_momentum)
+    call checkpoint_write(group//'/n_prim', idata=ao_c1%gtos(:)%n_primitives)
+    allocate(n_cont(ao_c1%nshells))
+    n_cont = 1
+    call checkpoint_write(group//'/n_cont', idata=n_cont)
+
+    ntotp = sum(ao_c1%gtos(:)%n_primitives)
+    allocate(coord(3 * ao_c1%nshells))
+    allocate(priexp_v(ntotp))
+    allocate(priccf_v(ntotp))
+    ip = 0
+    do ishell = 1, ao_c1%nshells
+       coord(3*ishell-2 : 3*ishell) = ao_c1%gtos(ishell)%coord
+       priexp_v(ip+1 : ip+ao_c1%gtos(ishell)%n_primitives) = ao_c1%gtos(ishell)%exponent
+       priccf_v(ip+1 : ip+ao_c1%gtos(ishell)%n_primitives) = ao_c1%gtos(ishell)%coefficient
+       ip = ip + ao_c1%gtos(ishell)%n_primitives
+    end do
+    call checkpoint_write(group//'/center', rdata=coord)
+    call checkpoint_write(group//'/exponents', rdata=priexp_v)
+    call checkpoint_write(group//'/contractions', rdata=priccf_v)
+
+    do ishell = 1, nsh_u
+       deallocate(ao_u%gtos(ishell)%exponent, ao_u%gtos(ishell)%coefficient)
+    end do
+    deallocate(ao_u%gtos)
+    do ishell = 1, nshells_c1
+       deallocate(ao_c1%gtos(ishell)%exponent, ao_c1%gtos(ishell)%coefficient)
+    end do
+    deallocate(ao_c1%gtos)
+    deallocate(iunique_to_all, all_coord, all_charge, all_names)
+    deallocate(n_cont, coord, priexp_v, priccf_v)
+  end subroutine write_c1_basis_safe
+
+  !----------------------------------------------------------------------------
+  ! Capture pre-X2C 4c Small-component RKB AO basis (/input/aobasis/5),
+  ! X2C picture-change transformation matrix pctmtAO, and exact R-linear
+  ! 4c C1COEF desymmetrization operator BEFORE renew_x2c_cb_orb_shell_dim
+  ! drops Small-component shells!
+  !----------------------------------------------------------------------------
+  subroutine pga_save_x2c_pct_checkpoint_impl(x2c_lu, nfsym_x2c, nz_x2c, naosh_all, naosh_l)
+#include "mxcent.h"
+#include "maxorb.h"
+#include "dcbbas.h"
+#include "dgroup.h"
+#include "shells.h"
+    integer, intent(in) :: x2c_lu, nfsym_x2c, nz_x2c
+    integer, intent(in) :: naosh_all(nfsym_x2c), naosh_l(nfsym_x2c)
+
+    integer :: nao_4c_c1, naosh_ls_tot, n_pct_tot, i, ioff_pct, ioff_so, col_g, mu, iz_so
+    integer :: nvec_4c(2), nzc1_cur
+    character(len=12) :: flabel
+    real(8), allocatable :: pct_so(:), cso_id(:), cao_tmp(:), map_flat(:)
+
+    if (nsmlsh <= 0 .or. ntbas(2) <= 0) return
+
+    ! 1. Save C1 Small-component RKB AO basis under /input/aobasis/5
+    call write_c1_basis_safe(.true., '/input/aobasis/5')
+    ! Also ensure C1 Large-component AO basis is available under /input/aobasis/3
+    call write_c1_basis_safe(.false., '/input/aobasis/3')
+
+    ! 2. Read pctmtAO (1..nfsym_x2c) from X2CMAT (unit x2c_lu)
+    n_pct_tot = 0
+    naosh_ls_tot = 0
+    nvec_4c = 0
+    do i = 1, nfsym_x2c
+       n_pct_tot    = n_pct_tot + naosh_all(i) * naosh_l(i) * nz_x2c
+       naosh_ls_tot = naosh_ls_tot + naosh_all(i)
+       nvec_4c(i)   = naosh_all(i)
+    end do
+    if (n_pct_tot <= 0 .or. naosh_ls_tot <= 0) return
+
+    allocate(pct_so(n_pct_tot))
+    pct_so   = 0.0d0
+    ioff_pct = 1
+    do i = 1, nfsym_x2c
+       if (naosh_all(i) * naosh_l(i) > 0) then
+          write(flabel, '(a11,i1)') 'pctmtAO   1', i
+          call x2c_read(flabel, pct_so(ioff_pct), naosh_all(i) * naosh_l(i) * nz_x2c, x2c_lu)
+       end if
+       ioff_pct = ioff_pct + naosh_all(i) * naosh_l(i) * nz_x2c
+    end do
+
+    ! 3. Capture exact R-linear 4c C1COEF map: (nao_4c_c1, naosh_ls_tot, nzc1, nz_x2c)
+    nao_4c_c1 = ntbas(0)
+    nzc1_cur  = nzc1
+    ioff_so   = 0
+    do i = 1, nfsym_x2c
+       ioff_so = ioff_so + naosh_all(i) * naosh_all(i) * nz_x2c
+    end do
+    allocate(cso_id(ioff_so))
+    allocate(cao_tmp(nao_4c_c1 * naosh_ls_tot * nzc1_cur))
+    allocate(map_flat(nao_4c_c1 * naosh_ls_tot * nzc1_cur * nz_x2c))
+    map_flat = 0.0d0
+
+    do iz_so = 1, nz_x2c
+       cso_id  = 0.0d0
+       ioff_so = 0
+       do i = 1, nfsym_x2c
+          do mu = 1, naosh_all(i)
+             ! Element (row=mu, col=mu, iz=iz_so) in block i of dimension (naosh_all(i), naosh_all(i), nz_x2c)
+             col_g = ioff_so + (iz_so - 1) * naosh_all(i) * naosh_all(i) + (mu - 1) * naosh_all(i) + mu
+             cso_id(col_g) = 1.0d0
+          end do
+          ioff_so = ioff_so + naosh_all(i) * naosh_all(i) * nz_x2c
+       end do
+       cao_tmp = 0.0d0
+       call c1coef(cso_id, cao_tmp, nvec_4c, 0, naosh_ls_tot, 1)
+       map_flat((iz_so - 1) * size(cao_tmp) + 1 : iz_so * size(cao_tmp)) = cao_tmp
+    end do
+
+    call checkpoint_write('/result/x2c_pct/active',     idata=[1])
+    call checkpoint_write('/result/x2c_pct/nfsym',      idata=[nfsym_x2c])
+    call checkpoint_write('/result/x2c_pct/nz',         idata=[nz_x2c])
+    call checkpoint_write('/result/x2c_pct/nzc1',       idata=[nzc1_cur])
+    call checkpoint_write('/result/x2c_pct/nao_4c_c1',  idata=[nao_4c_c1])
+    call checkpoint_write('/result/x2c_pct/nao_l_c1',   idata=[ntbas(1)])
+    call checkpoint_write('/result/x2c_pct/nao_s_c1',   idata=[ntbas(2)])
+    call checkpoint_write('/result/x2c_pct/naosh_all',  idata=naosh_all(1:nfsym_x2c))
+    call checkpoint_write('/result/x2c_pct/naosh_l',    idata=naosh_l(1:nfsym_x2c))
+    call checkpoint_write('/result/x2c_pct/pct_so',     rdata=pct_so)
+    call checkpoint_write('/result/x2c_pct/c1coef_map', rdata=map_flat)
+
+    deallocate(pct_so, cso_id, cao_tmp, map_flat)
+  end subroutine pga_save_x2c_pct_checkpoint_impl
+
+  subroutine get_hamiltonian_and_fields(ham_str, model_str, efield, bfield)
+#include "mxcent.h"
+#include "dcbgen.h"
+#include "dcbham.h"
+#include "dcbpsi.h"
+#include "dcbxpr.h"
+    character(len=32), intent(out) :: ham_str, model_str
+    real(8), intent(out) :: efield(3), bfield(3)
+    integer :: k, idx
+    character(len=16) :: pname
+
+    if (levyle .or. nonrel) then
+       ham_str = 'LEVY-LEBLOND'
+       if (dokrmc) then
+          model_str = 'LEVY-LEBLOND-KRMCSCF'
+       else
+          model_str = 'LEVY-LEBLOND-RHF'
+       end if
+    else if (x2c .or. bss .or. twocomp) then
+       if (spinfr) then
+          ham_str = 'SF-X2C'
+       else
+          ham_str = '2C-X2C'
+       end if
+       if (dokrmc) then
+          model_str = 'X2C-KRMCSCF'
+       else
+          model_str = 'X2C-SCF'
+       end if
+    else if (zora) then
+       ham_str = 'ZORA'
+       model_str = 'ZORA-SCF'
+    else if (spinfr) then
+       ham_str = 'SF-DYALL'
+       model_str = 'SF-4C-DHF'
+    else if (gaunt) then
+       ham_str = '4C-DCG'
+       if (dokrmc) then
+          model_str = '4C-DCG-KRMCSCF'
+       else
+          model_str = '4C-DCG-DHF'
+       end if
+    else
+       ham_str = '4C-DC'
+       if (dokrmc) then
+          model_str = '4C-KRMCSCF'
+       else
+          model_str = '4C-DHF'
+       end if
+    end if
+
+    efield = 0.0d0
+    bfield = 0.0d0
+    do k = 1, n1oper
+       idx = ipr1op(k)
+       if (idx >= 1 .and. idx <= maxprps) then
+          pname = adjustl(prpnam(idx))
+          select case (trim(pname))
+          case ('XDIPLEN')
+             efield(1) = efield(1) + facprp(1, idx)
+          case ('YDIPLEN')
+             efield(2) = efield(2) + facprp(1, idx)
+          case ('ZDIPLEN')
+             efield(3) = efield(3) + facprp(1, idx)
+          case ('XANGMOM')
+             bfield(1) = bfield(1) + 2.0d0 * facprp(1, idx)
+          case ('YANGMOM')
+             bfield(2) = bfield(2) + 2.0d0 * facprp(1, idx)
+          case ('ZANGMOM')
+             bfield(3) = bfield(3) + 2.0d0 * facprp(1, idx)
+          end select
+       end if
+    end do
+  end subroutine get_hamiltonian_and_fields
+
+  subroutine write_pga_meta_file(toterg, nzc1_actual, is_krmc_natorb)
+#include "mxcent.h"
+#include "maxorb.h"
+#include "maxaqn.h"
+#include "dcbgen.h"
+#include "dcbham.h"
+#include "dcbbas.h"
+#include "dcborb.h"
+#include "dcbdhf.h"
+#include "dgroup.h"
+#include "nuclei.h"
+#include "ccom.h"
+#include "codata.h"
+#include "frame.h"
+    real(8), intent(in) :: toterg
+    integer, intent(in) :: nzc1_actual
+    logical, intent(in) :: is_krmc_natorb
+
+    integer :: lu, i
+    integer, allocatable :: iunique_to_all(:,:)
+    real(8), allocatable :: all_coord(:,:), all_charge(:)
+    character(len=8), allocatable :: all_names(:)
+    character(len=32) :: ham_str, model_str
+    real(8) :: efield(3), bfield(3)
+
+    allocate(iunique_to_all(2, nucind))
+    allocate(all_coord(3, nucdep))
+    allocate(all_charge(nucdep))
+    allocate(all_names(nucdep))
+    call get_all_nuc_bohr(iunique_to_all, all_coord, all_charge, all_names)
+    call get_hamiltonian_and_fields(ham_str, model_str, efield, bfield)
+
+    open(newunit=lu, file='PGA_WFX_META.txt', status='replace', action='write', form='formatted')
+    write(lu, '(A,1X,A)') 'HAMILTONIAN', trim(ham_str)
+    write(lu, '(A,1X,A)') 'MODEL', trim(model_str)
+    write(lu, '(A,1X,ES24.16)') 'C_AU', cvel
+    write(lu, '(A,1X,ES24.16)') 'XTANG', xtang
+    write(lu, '(A,1X,ES24.16)') 'TOTERG', toterg
+    write(lu, '(A,1X,ES24.16)') 'POTNUC', potnuc
+    write(lu, '(A,1X,I0)') 'MC', mc
+    write(lu, '(A,1X,I0)') 'NZC1', nzc1_actual
+    write(lu, '(A,1X,I0)') 'DOCART', merge(1, 0, docart)
+    write(lu, '(A,1X,I0)') 'NOSMLV', merge(1, 0, nosmlv .or. levyle)
+    write(lu, '(A,1X,I0)') 'KRMCSCF_NATORB', merge(1, 0, is_krmc_natorb)
+    write(lu, '(A,1X,I0)') 'NOPEN', nopen
+    write(lu, '(A,3(1X,ES24.16))') 'EFIELD', efield(1), efield(2), efield(3)
+    write(lu, '(A,3(1X,ES24.16))') 'BFIELD', bfield(1), bfield(2), bfield(3)
+    write(lu, '(A,1X,I0)') 'NUCDEP', nucdep
+    do i = 1, nucdep
+       write(lu, '(A,1X,I0,1X,A,4(1X,ES24.16))') 'ATOM', i, trim(all_names(i)), &
+            all_charge(i), all_coord(1, i), all_coord(2, i), all_coord(3, i)
+    end do
+    close(lu)
+
+    deallocate(iunique_to_all, all_coord, all_charge, all_names)
+  end subroutine write_pga_meta_file
+
+  subroutine pga_sync_c1_checkpoint_impl(cao_out, eig_out, occ_out, shid_out, &
+       toterg_out, nao_c1_out, nmo_c1_out, nzc1_out, ok_out)
+#include "priunit.h"
+#include "mxcent.h"
+#include "maxorb.h"
+#include "maxaqn.h"
+#include "shells.h"
+#include "dcbgen.h"
+#include "dcbham.h"
+#include "dcborb.h"
+#include "dcbdhf.h"
+#include "dcbkrmc.h"
+#include "dcbbas.h"
+#include "dgroup.h"
+    real(8), allocatable, intent(out), optional :: cao_out(:), eig_out(:), occ_out(:)
+    integer, allocatable, intent(out), optional :: shid_out(:)
+    real(8), intent(out), optional :: toterg_out
+    integer, intent(out), optional :: nao_c1_out, nmo_c1_out, nzc1_out
+    logical, intent(out), optional :: ok_out
+
+    logical :: tobe, tobek, tobemcd, mcorb, x2cmob, sagas_act, x2cpct_act, fndlab
+    external :: fndlab
+    integer :: lukrmc_loc, lumcd, jrdmo, ndim_c1, ish, ifsym, i, iopen, ivec(2), joff
+    integer :: nbasi, nashi, norbi, juno, icmoa, lwork_q, ierr_q
+    integer :: nish_mc(2), nash_mc(2), nssh_mc(2), iash_mc(2), nasht_mc, nesht_mc
+    integer :: kp_idx, g_idx, iz
+    real(8) :: toterg, df0
+    real(8), allocatable :: cso(:), cso_bak(:), eig(:), occ(:), cao(:), cbuf(:), ebuf(:), obuf(:)
+    real(8), allocatable :: dv_mc(:,:,:), uno_mc(:,:,:), eig_act(:), work_q(:)
+    real(8), allocatable :: sa_ene_arr(:)
+    integer, allocatable :: ibeig(:), shid(:), sbuf(:), kp_to_iorb_sa(:)
+    character(len=:), allocatable :: mobasis_grp
+
+    if (present(ok_out)) ok_out = .false.
+
+    inquire(file='KRMCSCF', exist=tobek)
+    inquire(file='MCDENS',  exist=tobemcd)
+    call checkpoint_query('/result/wavefunctions/scf/mobasis/nz', exist=tobe)
+    call checkpoint_query('/result/krmcscf_sagasscf/active', exist=sagas_act)
+    call checkpoint_query('/result/x2c_pct/active', exist=x2cpct_act)
+    if ((.not. tobe) .and. (.not. tobek)) return
+    if (norbt <= 0 .or. ntbas(0) <= 0) return
+
+    allocate(cso(max(1, ncmotq)))
+    allocate(eig(norbt))
+    allocate(occ(norbt))
+    allocate(ibeig(norbt))
+    allocate(shid(norbt))
+    ndim_c1 = ntbas(0) * norbt * nzc1
+    allocate(cao(ndim_c1))
+    cso = 0.0d0
+    eig = 0.0d0
+    occ = 0.0d0
+    ibeig = 0
+    shid = 0
+    cao = 0.0d0
+    toterg = 0.0d0
+    mcorb = .false.
+
+    if (tobe) then
+       call reacmo_new(cmo=cso, eig=eig, ibeig=ibeig, toterg=toterg)
+    end if
+
+    if (tobek) then
+       lukrmc_loc = 79
+       call opnfil(lukrmc_loc, 'KRMCSCF', 'UNKNOWN', 'PGAWFX')
+       rewind(lukrmc_loc)
+       mcorb = fndlab('MCCINATO', lukrmc_loc)
+       rewind(lukrmc_loc)
+       if (mcorb) then
+          jrdmo = -1
+          call rreadmo(cso, jrdmo, 4, lukrmc_loc)
+          allocate(obuf(norbt))
+          obuf = 0.0d0
+          call reakrmc(lukrmc_loc, 'MCNATOCC', obuf, norbt)
+          ! MCNATOCC stores electron occupation (0..2) per Kramers pair; convert to [0,1] pair weight
+          occ = 0.5d0 * obuf
+          deallocate(obuf)
+       else
+          jrdmo = -1
+          call rreadmo(cso, jrdmo, 1, lukrmc_loc)
+       end if
+       close(lukrmc_loc, status='keep')
+
+       ! Determine KR-MCSCF orbital partitioning (persists in /DCOKRMC/ even after PSIMC restores /DCBORB/)
+       nish_mc = 0
+       nash_mc = 0
+       nssh_mc = 0
+       iash_mc = 0
+       do ifsym = 1, nfsym
+          if (nkrmcgas > 0 .or. nkrmcash(ifsym) > 0) then
+             nish_mc(ifsym) = nkrmcish(ifsym)
+             nash_mc(ifsym) = nkrmcash(ifsym)
+             if (nash_mc(ifsym) == 0 .and. nkrmcgas > 0) then
+                nash_mc(ifsym) = sum(nkrmcgsh(ifsym, 1:nkrmcgas))
+             end if
+          else
+             nish_mc(ifsym) = nish(ifsym)
+             nash_mc(ifsym) = nash(ifsym)
+          end if
+          nssh_mc(ifsym) = norb(ifsym) - npsh(ifsym) - nish_mc(ifsym) - nash_mc(ifsym)
+       end do
+       iash_mc(1) = 0
+       if (nfsym == 2) iash_mc(2) = nash_mc(1)
+       nasht_mc = sum(nash_mc(1:nfsym))
+
+       ! When KR-SA-GASSCF is active, preserve exact GASSCF spinor basis (no cross-GAS mixing!)
+       ! and populate state-averaged Kramers-pair occupations directly from MCDENS diagonal!
+       if (sagas_act .and. tobemcd) then
+          allocate(sa_ene_arr(1))
+          call checkpoint_read('/result/krmcscf_sagasscf/sa_energy', rdata=sa_ene_arr)
+          toterg = sa_ene_arr(1)
+          deallocate(sa_ene_arr)
+          lumcd = 78
+          call opnfil(lumcd, 'MCDENS', 'OLD', 'PGAWFX')
+          rewind(lumcd)
+          if (fndlab('MC  DENS', lumcd) .and. nasht_mc > 0) then
+             allocate(dv_mc(nasht_mc, nasht_mc, nz))
+             dv_mc = 0.0d0
+             call readt(lumcd, nasht_mc * nasht_mc * nz, dv_mc)
+             ish = 0
+             do ifsym = 1, nfsym
+                do i = 1, npsh(ifsym)
+                   ish = ish + 1
+                   shid(ish) = -2
+                   occ(ish)  = 0.0d0
+                end do
+                do i = 1, nish_mc(ifsym)
+                   ish = ish + 1
+                   shid(ish) = -1
+                   occ(ish)  = 1.0d0
+                end do
+                do i = 1, nash_mc(ifsym)
+                   ish = ish + 1
+                   shid(ish) = 1
+                   occ(ish)  = 0.5d0 * max(0.0d0, dv_mc(iash_mc(ifsym) + i, iash_mc(ifsym) + i, 1))
+                end do
+                do i = 1, nssh_mc(ifsym)
+                   ish = ish + 1
+                   shid(ish) = 0
+                   occ(ish)  = 0.0d0
+                end do
+             end do
+             mcorb = .true.
+             deallocate(dv_mc)
+          end if
+          close(lumcd, status='keep')
+       else if ((.not. mcorb) .and. tobemcd .and. nasht_mc > 0) then
+          lumcd = 78
+          call opnfil(lumcd, 'MCDENS', 'OLD', 'PGAWFX')
+          rewind(lumcd)
+          if (fndlab('MC  DENS', lumcd)) then
+             allocate(dv_mc(nasht_mc, nasht_mc, nz), uno_mc(nasht_mc, nasht_mc, nz), eig_act(nasht_mc))
+             lwork_q = max(64, 16 * nasht_mc * nasht_mc * nz + 32 * nasht_mc)
+             allocate(work_q(lwork_q), cso_bak(max(1, ncmotq)))
+             dv_mc   = 0.0d0
+             uno_mc  = 0.0d0
+             eig_act = 0.0d0
+             call readt(lumcd, nasht_mc * nasht_mc * nz, dv_mc)
+             if (nz == 1) then
+                uno_mc(:, :, 1) = 0.5d0 * (dv_mc(:, :, 1) + transpose(dv_mc(:, :, 1)))
+                call dsyev('V', 'U', nasht_mc, uno_mc(1, 1, 1), nasht_mc, eig_act, work_q, lwork_q, ierr_q)
+             else
+                call qdiag(nz, nasht_mc, dv_mc, nasht_mc, nasht_mc, eig_act, 1, uno_mc, nasht_mc, nasht_mc, work_q, lwork_q, ierr_q)
+             end if
+             cso_bak = cso
+             do ifsym = 1, nfsym
+                if (nash_mc(ifsym) > 0) then
+                   nbasi = nfbas(ifsym, 0)
+                   nashi = nash_mc(ifsym)
+                   norbi = norb(ifsym)
+                   juno  = 1 + iash_mc(ifsym)
+                   icmoa = 1 + icmoq(ifsym) + (npsh(ifsym) + nish_mc(ifsym)) * nbasi
+                   call qgemm(nbasi, nashi, nashi, 1.0d0, &
+                        'N', 'N', ipqtoq(1, 0), cso_bak(icmoa), nbasi, norbi, nz, &
+                        'N', 'N', ipqtoq(1, 0), uno_mc(juno, juno, 1), nasht_mc, nasht_mc, nz, &
+                        0.0d0, ipqtoq(1, 0), cso(icmoa), nbasi, norbi, nz)
+                end if
+             end do
+             ish = 0
+             do ifsym = 1, nfsym
+                do i = 1, npsh(ifsym)
+                   ish = ish + 1
+                   shid(ish) = -2
+                   occ(ish)  = 0.0d0
+                end do
+                do i = 1, nish_mc(ifsym)
+                   ish = ish + 1
+                   shid(ish) = -1
+                   occ(ish)  = 1.0d0
+                end do
+                do i = 1, nash_mc(ifsym)
+                   ish = ish + 1
+                   shid(ish) = 1
+                   occ(ish)  = 0.5d0 * max(0.0d0, eig_act(iash_mc(ifsym) + i))
+                end do
+                do i = 1, nssh_mc(ifsym)
+                   ish = ish + 1
+                   shid(ish) = 0
+                   occ(ish)  = 0.0d0
+                end do
+             end do
+             mcorb = .true.
+             deallocate(dv_mc, uno_mc, eig_act, work_q, cso_bak)
+          end if
+          close(lumcd, status='keep')
+       end if
+    end if
+
+    ! Build occupations and shell_ids in fermion-irrep order when not already populated from MCDENS
+    if (.not. (tobek .and. mcorb .and. any(shid /= 0))) then
+       df0 = df(0)
+       if (df0 <= 0.0d0) df0 = 1.0d0
+       ish = 0
+       do ifsym = 1, nfsym
+          do i = 1, npsh(ifsym)
+             ish = ish + 1
+             shid(ish) = -2
+             if (.not. mcorb) occ(ish) = 0.0d0
+          end do
+          do i = 1, nish(ifsym)
+             ish = ish + 1
+             shid(ish) = -1
+             if (.not. mcorb) occ(ish) = df0
+          end do
+          do iopen = 1, nopen
+             do i = 1, nacsh(ifsym, iopen)
+                ish = ish + 1
+                shid(ish) = iopen
+                if (.not. mcorb) occ(ish) = df(iopen)
+             end do
+          end do
+          do i = 1, nssh(ifsym)
+             ish = ish + 1
+             shid(ish) = 0
+             if (.not. mcorb) occ(ish) = 0.0d0
+          end do
+       end do
+    end if
+
+    ! Transform SO quaternion orbitals to C1 AO quaternion orbitals
+    call c1coef(cso, cao, norb, 0, norbt, 1)
+
+    ! When X2C picture-change checkpoint data is present, also reconstruct exact
+    ! 4c picture-change spinors (psi_L^PC, psi_S^PC) = U_X2C * psi_2c in C1 AO basis!
+    if (x2cpct_act .and. twocomp) then
+       call build_and_store_x2c_4c_pc_orbitals(cso, sagas_act, norb, norbt)
+    end if
+
+    if (sagas_act) then
+       ! Permute electronic Kramers pairs into canonical [Inactive, GAS_1..GAS_N, Secondary]
+       ! order matching /result/krmcscf_sagasscf/{krdm,ktdm} spinor indices!
+       nesht_mc = norbt - sum(npsh(1:nfsym))
+       allocate(kp_to_iorb_sa(nesht_mc))
+       call checkpoint_read('/result/krmcscf_sagasscf/kp_to_iorb', idata=kp_to_iorb_sa)
+       allocate(cbuf(ndim_c1), ebuf(norbt), obuf(norbt), sbuf(norbt))
+       cbuf = cao
+       ebuf = eig
+       obuf = occ
+       sbuf = shid
+       joff = 0
+       do ifsym = 1, nfsym
+          do i = 1, npsh(ifsym)
+             g_idx = iorb(ifsym) + i
+             joff  = joff + 1
+             eig(joff)  = ebuf(g_idx)
+             occ(joff)  = obuf(g_idx)
+             shid(joff) = -2
+             do iz = 1, nzc1
+                cao((iz-1)*ntbas(0)*norbt + (joff-1)*ntbas(0) + 1 : &
+                    (iz-1)*ntbas(0)*norbt + joff*ntbas(0)) = &
+                cbuf((iz-1)*ntbas(0)*norbt + (g_idx-1)*ntbas(0) + 1 : &
+                     (iz-1)*ntbas(0)*norbt + g_idx*ntbas(0))
+             end do
+          end do
+       end do
+       do kp_idx = 1, nesht_mc
+          g_idx = kp_to_iorb_sa(kp_idx)
+          joff  = joff + 1
+          eig(joff)  = ebuf(g_idx)
+          occ(joff)  = obuf(g_idx)
+          shid(joff) = sbuf(g_idx)
+          do iz = 1, nzc1
+             cao((iz-1)*ntbas(0)*norbt + (joff-1)*ntbas(0) + 1 : &
+                 (iz-1)*ntbas(0)*norbt + joff*ntbas(0)) = &
+             cbuf((iz-1)*ntbas(0)*norbt + (g_idx-1)*ntbas(0) + 1 : &
+                  (iz-1)*ntbas(0)*norbt + g_idx*ntbas(0))
+          end do
+       end do
+       deallocate(kp_to_iorb_sa, cbuf, ebuf, obuf, sbuf)
+    else if (nfsym == 2) then
+       allocate(cbuf(ndim_c1), ebuf(norbt), obuf(norbt), sbuf(norbt))
+       cbuf = cao
+       ebuf = eig
+       obuf = occ
+       sbuf = shid
+       ivec(1) = 0
+       ivec(2) = norb(1)
+       joff    = 0
+       call merge_fermion_class(cbuf, ebuf, obuf, sbuf, cao, eig, occ, shid, &
+            npsh, ivec, joff, nfsym, ntbas(0), norbt, nzc1)
+       call merge_fermion_class(cbuf, ebuf, obuf, sbuf, cao, eig, occ, shid, &
+            nish, ivec, joff, nfsym, ntbas(0), norbt, nzc1)
+       do iopen = 1, nopen
+          call merge_fermion_class(cbuf, ebuf, obuf, sbuf, cao, eig, occ, shid, &
+               nacsh(1, iopen), ivec, joff, nfsym, ntbas(0), norbt, nzc1)
+       end do
+       call merge_fermion_class(cbuf, ebuf, obuf, sbuf, cao, eig, occ, shid, &
+            nssh, ivec, joff, nfsym, ntbas(0), norbt, nzc1)
+       deallocate(cbuf, ebuf, obuf, sbuf)
+    end if
+
+    mobasis_grp = '/result/wavefunctions/scf/mobasis'
+    call checkpoint_query('/result/wavefunctions/scf/x2c_mobasis/mobasis/nz', exist=x2cmob)
+    if (x2cmob .and. twocomp) then
+       mobasis_grp = '/result/wavefunctions/scf/x2c_mobasis/mobasis'
+    end if
+
+    call checkpoint_write(mobasis_grp//'/eigenvalues_C1', rdata=eig(1:norbt))
+    call checkpoint_write(mobasis_grp//'/orbitals_C1',    rdata=cao(1:ndim_c1))
+    call checkpoint_write(mobasis_grp//'/occupations_C1', rdata=occ(1:norbt))
+    call checkpoint_write(mobasis_grp//'/shell_id_C1',    idata=shid(1:norbt))
+
+    if (nbsym > 1) then
+       call write_c1_basis_safe(.false., '/input/aobasis/3')
+       if (mc == 2 .and. nsmlsh > 0 .and. ntbas(2) > 0) then
+          call write_c1_basis_safe(.true., '/input/aobasis/4')
+       end if
+    end if
+
+    call write_pga_meta_file(toterg, nzc1, mcorb)
+
+    if (present(cao_out)) then
+       allocate(cao_out(ndim_c1))
+       cao_out = cao
+    end if
+    if (present(eig_out)) then
+       allocate(eig_out(norbt))
+       eig_out = eig
+    end if
+    if (present(occ_out)) then
+       allocate(occ_out(norbt))
+       occ_out = occ
+    end if
+    if (present(shid_out)) then
+       allocate(shid_out(norbt))
+       shid_out = shid
+    end if
+    if (present(toterg_out)) toterg_out = toterg
+    if (present(nao_c1_out)) nao_c1_out = ntbas(0)
+    if (present(nmo_c1_out)) nmo_c1_out = norbt
+    if (present(nzc1_out))   nzc1_out   = nzc1
+    if (present(ok_out))     ok_out     = .true.
+
+    deallocate(cso, eig, occ, ibeig, shid, cao)
+  end subroutine pga_sync_c1_checkpoint_impl
+
+  !----------------------------------------------------------------------------
+  ! Reconstruct exact 4-component X2C picture-change-transformed spinors in C1
+  ! AO basis: cso_4c(i) = qgemm(pct_so(i), cso_2c(i)), then apply exact R-linear
+  ! 4c C1COEF map and store /result/x2c_pct/orbitals_4c_pc_C1 on CHECKPOINT.h5!
+  !----------------------------------------------------------------------------
+  subroutine build_and_store_x2c_4c_pc_orbitals(cso_2c, sagas_act, norb_arr, norbt_in)
+#include "maxorb.h"
+#include "dcborb.h"
+#include "dgroup.h"
+    real(8), intent(in) :: cso_2c(*)
+    logical, intent(in) :: sagas_act
+    integer, intent(in) :: norb_arr(2), norbt_in
+
+    integer :: iv1(1), nfsym_x, nz_x, nzc1_x, nao_4c_c1, naosh_ls_tot
+    integer :: i, ioff_pct, ioff_c2c, ioff_so, col_off, j, mu, iz_so, iz_c1, nesht_mc, kp_idx, g_idx, joff
+    integer, allocatable :: naosh_all(:), naosh_l(:), kp_to_iorb_sa(:)
+    real(8), allocatable :: pct_so(:), map_flat(:), cso_4c_i(:), cao_pc(:), cao_pc_perm(:)
+    integer :: idx_map, idx_dst, idx_src, sz_unit
+
+    call checkpoint_read('/result/x2c_pct/nfsym',     idata=iv1); nfsym_x   = iv1(1)
+    call checkpoint_read('/result/x2c_pct/nz',        idata=iv1); nz_x      = iv1(1)
+    call checkpoint_read('/result/x2c_pct/nzc1',      idata=iv1); nzc1_x    = iv1(1)
+    call checkpoint_read('/result/x2c_pct/nao_4c_c1', idata=iv1); nao_4c_c1 = iv1(1)
+
+    allocate(naosh_all(nfsym_x), naosh_l(nfsym_x))
+    call checkpoint_read('/result/x2c_pct/naosh_all', idata=naosh_all)
+    call checkpoint_read('/result/x2c_pct/naosh_l',   idata=naosh_l)
+
+    naosh_ls_tot = sum(naosh_all)
+    ioff_pct = 0
+    do i = 1, nfsym_x
+       ioff_pct = ioff_pct + naosh_all(i) * naosh_l(i) * nz_x
+    end do
+    sz_unit = nao_4c_c1 * naosh_ls_tot * nzc1_x
+    allocate(pct_so(ioff_pct), map_flat(sz_unit * nz_x))
+    call checkpoint_read('/result/x2c_pct/pct_so',     rdata=pct_so)
+    call checkpoint_read('/result/x2c_pct/c1coef_map', rdata=map_flat)
+
+    allocate(cao_pc(nao_4c_c1 * norbt_in * nzc1_x))
+    cao_pc = 0.0d0
+
+    ioff_pct = 1
+    ioff_c2c = 1
+    ioff_so  = 0
+    col_off  = 0
+    do i = 1, nfsym_x
+       if (naosh_all(i) > 0 .and. naosh_l(i) > 0 .and. norb_arr(i) > 0) then
+          allocate(cso_4c_i(naosh_all(i) * norb_arr(i) * nz_x))
+          cso_4c_i = 0.0d0
+          call qgemm(naosh_all(i), norb_arr(i), naosh_l(i), 1.0d0, &
+               'N', 'N', ipqtoq(1, 0), pct_so(ioff_pct), naosh_all(i), naosh_l(i), nz_x, &
+               'N', 'N', ipqtoq(1, 0), cso_2c(ioff_c2c), naosh_l(i),   norb_arr(i), nz_x, &
+               0.0d0,    ipqtoq(1, 0), cso_4c_i,         naosh_all(i), norb_arr(i), nz_x)
+
+          ! Apply R-linear 4c C1COEF map:
+          ! map_flat has layout (nao_4c_c1, naosh_ls_tot, nzc1_x, nz_x)
+          do iz_so = 1, nz_x
+             do iz_c1 = 1, nzc1_x
+                do j = 1, norb_arr(i)
+                   do mu = 1, naosh_all(i)
+                      idx_src = (iz_so - 1) * naosh_all(i) * norb_arr(i) + (j - 1) * naosh_all(i) + mu
+                      if (dabs(cso_4c_i(idx_src)) <= 0.0d0) cycle
+                      idx_map = (iz_so - 1) * sz_unit &
+                              + (iz_c1 - 1) * nao_4c_c1 * naosh_ls_tot &
+                              + (ioff_so + mu - 1) * nao_4c_c1
+                      idx_dst = (iz_c1 - 1) * nao_4c_c1 * norbt_in &
+                              + (col_off + j - 1) * nao_4c_c1
+                      cao_pc(idx_dst + 1 : idx_dst + nao_4c_c1) = &
+                           cao_pc(idx_dst + 1 : idx_dst + nao_4c_c1) &
+                           + cso_4c_i(idx_src) * map_flat(idx_map + 1 : idx_map + nao_4c_c1)
+                   end do
+                end do
+             end do
+          end do
+          deallocate(cso_4c_i)
+       end if
+       ioff_pct = ioff_pct + naosh_all(i) * naosh_l(i) * nz_x
+       ioff_c2c = ioff_c2c + naosh_l(i) * norb_arr(i) * nz_x
+       ioff_so  = ioff_so + naosh_all(i)
+       col_off  = col_off + norb_arr(i)
+    end do
+
+    ! Match orbital ordering when KR-SA-GASSCF permuted orbitals into canonical GAS order
+    if (sagas_act) then
+       nesht_mc = norbt_in - sum(npsh(1:nfsym))
+       allocate(kp_to_iorb_sa(nesht_mc), cao_pc_perm(size(cao_pc)))
+       call checkpoint_read('/result/krmcscf_sagasscf/kp_to_iorb', idata=kp_to_iorb_sa)
+       cao_pc_perm = cao_pc
+       joff = 0
+       do i = 1, nfsym
+          do j = 1, npsh(i)
+             g_idx = iorb(i) + j
+             joff  = joff + 1
+             do iz_c1 = 1, nzc1_x
+                cao_pc((iz_c1-1)*nao_4c_c1*norbt_in + (joff-1)*nao_4c_c1 + 1 : &
+                       (iz_c1-1)*nao_4c_c1*norbt_in + joff*nao_4c_c1) = &
+                cao_pc_perm((iz_c1-1)*nao_4c_c1*norbt_in + (g_idx-1)*nao_4c_c1 + 1 : &
+                            (iz_c1-1)*nao_4c_c1*norbt_in + g_idx*nao_4c_c1)
+             end do
+          end do
+       end do
+       do kp_idx = 1, nesht_mc
+          g_idx = kp_to_iorb_sa(kp_idx)
+          joff  = joff + 1
+          do iz_c1 = 1, nzc1_x
+             cao_pc((iz_c1-1)*nao_4c_c1*norbt_in + (joff-1)*nao_4c_c1 + 1 : &
+                    (iz_c1-1)*nao_4c_c1*norbt_in + joff*nao_4c_c1) = &
+             cao_pc_perm((iz_c1-1)*nao_4c_c1*norbt_in + (g_idx-1)*nao_4c_c1 + 1 : &
+                         (iz_c1-1)*nao_4c_c1*norbt_in + g_idx*nao_4c_c1)
+          end do
+       end do
+       deallocate(kp_to_iorb_sa, cao_pc_perm)
+    end if
+
+    call checkpoint_write('/result/x2c_pct/orbitals_4c_pc_C1', rdata=cao_pc)
+    deallocate(naosh_all, naosh_l, pct_so, map_flat, cao_pc)
+  end subroutine build_and_store_x2c_4c_pc_orbitals
+
+  subroutine build_c1_raw_primitives(small_comp, pset)
+#include "mxcent.h"
+#include "maxorb.h"
+#include "maxaqn.h"
+#include "shells.h"
+#include "aovec.h"
+#include "primit.h"
+#include "sphtrm.h"
+#include "dcbbas.h"
+#include "nuclei.h"
+#include "ccom.h"
+    logical, intent(in) :: small_comp
+    type(raw_prim_set_t), intent(out) :: pset
+
+    integer, allocatable :: iunique_to_all(:,:)
+    real(8), allocatable :: all_coord(:,:), all_charge(:)
+    character(len=8), allocatable :: all_names(:)
+
+    integer :: ioff, nsh_u, nao_u, ishell, ishell_start, kshell, icent, icent_next, jcent
+    integer :: lval, nc_deg, na_deg, ip0, ip1, kcf, ip, lx, ly, lz, wtype
+    integer :: max_raw, n_raw, idx_raw, m, iao_col, kc, ks, c_adr
+    integer, allocatable :: tmp_cent(:), tmp_type(:), tmp_lx(:), tmp_ly(:), tmp_lz(:)
+    real(8), allocatable :: tmp_exp(:), tmp_xyz(:,:)
+    real(8) :: alpha_p, c_p, sph_w
+
+    if (.not. small_comp) then
+       nsh_u = nlrgsh
+       nao_u = ntbas(1)
+       ioff  = 0
+    else
+       nsh_u = nsmlsh
+       nao_u = ntbas(2)
+       ioff  = nlrgsh
+    end if
+
+    pset%n_prim = 0
+    pset%n_ao   = nao_u
+    if (nsh_u <= 0 .or. nao_u <= 0) return
+
+    allocate(iunique_to_all(2, nucind))
+    allocate(all_coord(3, nucdep))
+    allocate(all_charge(nucdep))
+    allocate(all_names(nucdep))
+    call get_all_nuc_bohr(iunique_to_all, all_coord, all_charge, all_names)
+
+    ! Upper bound on total raw Cartesian primitives before deduplication
+    max_raw = 0
+    do ishell = 1, nsh_u
+       icent = ncent(ioff + ishell)
+       lval  = nhkt(ioff + ishell) - 1
+       nc_deg = (lval + 1) * (lval + 2) / 2
+       max_raw = max_raw + (iunique_to_all(2, icent) - iunique_to_all(1, icent) + 1) &
+            * nc_deg * nuco(ioff + ishell)
+    end do
+
+    allocate(tmp_cent(max_raw), tmp_type(max_raw), tmp_lx(max_raw), tmp_ly(max_raw), tmp_lz(max_raw))
+    allocate(tmp_exp(max_raw), tmp_xyz(3, max_raw))
+
+    ! Pass 1: enumerate unique (jcent, wfx_type, alpha) primitives in C1 atom-shell order
+    n_raw = 0
+    ishell_start = 1
+    do ishell = 1, nsh_u
+       icent = ncent(ioff + ishell)
+       if (ishell < nsh_u) then
+          icent_next = ncent(ioff + ishell + 1)
+       else
+          icent_next = 0
+       end if
+       if (icent /= icent_next) then
+          do jcent = iunique_to_all(1, icent), iunique_to_all(2, icent)
+             do kshell = ishell_start, ishell
+                lval = nhkt(ioff + kshell) - 1
+                ip0  = jstrt(ioff + kshell) + 1
+                ip1  = jstrt(ioff + kshell) + nuco(ioff + kshell)
+                kcf  = numcf(ioff + kshell)
+                do lx = lval, 0, -1
+                   do ly = lval - lx, 0, -1
+                      lz = lval - lx - ly
+                      wtype = cart_to_wfx_type(lx, ly, lz)
+                      do ip = ip0, ip1
+                         c_p = priccf(ip, kcf)
+                         if (dabs(c_p) <= tiny(0.0d0)) cycle
+                         alpha_p = priexp(ip)
+                         idx_raw = 0
+                         do m = 1, n_raw
+                            if (tmp_cent(m) == jcent .and. tmp_type(m) == wtype) then
+                               if (dabs(tmp_exp(m) - alpha_p) <= 1.0d-12 * (1.0d0 + dabs(alpha_p))) then
+                                  idx_raw = m
+                                  exit
+                               end if
+                            end if
+                         end do
+                         if (idx_raw == 0) then
+                            n_raw = n_raw + 1
+                            tmp_cent(n_raw) = jcent
+                            tmp_type(n_raw) = wtype
+                            tmp_lx(n_raw)   = lx
+                            tmp_ly(n_raw)   = ly
+                            tmp_lz(n_raw)   = lz
+                            tmp_exp(n_raw)  = alpha_p
+                            tmp_xyz(:, n_raw) = all_coord(:, jcent)
+                         end if
+                      end do
+                   end do
+                end do
+             end do
+          end do
+          ishell_start = ishell + 1
+       end if
+    end do
+
+    pset%n_prim = n_raw
+    allocate(pset%center(n_raw), pset%wfx_type(n_raw), pset%lx(n_raw), pset%ly(n_raw), pset%lz(n_raw))
+    allocate(pset%exponent(n_raw), pset%coords(3, n_raw), pset%prim_to_ao(n_raw, nao_u))
+    pset%center   = tmp_cent(1:n_raw)
+    pset%wfx_type = tmp_type(1:n_raw)
+    pset%lx       = tmp_lx(1:n_raw)
+    pset%ly       = tmp_ly(1:n_raw)
+    pset%lz       = tmp_lz(1:n_raw)
+    pset%exponent = tmp_exp(1:n_raw)
+    pset%coords   = tmp_xyz(:, 1:n_raw)
+    pset%prim_to_ao = 0.0d0
+
+    ! Pass 2: accumulate Prim -> C1 AO contraction & spherical-harmonic transformation weights
+    iao_col = 0
+    ishell_start = 1
+    do ishell = 1, nsh_u
+       icent = ncent(ioff + ishell)
+       if (ishell < nsh_u) then
+          icent_next = ncent(ioff + ishell + 1)
+       else
+          icent_next = 0
+       end if
+       if (icent /= icent_next) then
+          do jcent = iunique_to_all(1, icent), iunique_to_all(2, icent)
+             do kshell = ishell_start, ishell
+                lval = nhkt(ioff + kshell) - 1
+                nc_deg = (lval + 1) * (lval + 2) / 2
+                if (docart .or. lval <= 1) then
+                   na_deg = nc_deg
+                else
+                   na_deg = 2 * lval + 1
+                end if
+                ip0 = jstrt(ioff + kshell) + 1
+                ip1 = jstrt(ioff + kshell) + nuco(ioff + kshell)
+                kcf = numcf(ioff + kshell)
+                c_adr = ispadr(lval + 1)
+
+                kc = 0
+                do lx = lval, 0, -1
+                   do ly = lval - lx, 0, -1
+                      lz = lval - lx - ly
+                      kc = kc + 1
+                      wtype = cart_to_wfx_type(lx, ly, lz)
+                      do ip = ip0, ip1
+                         c_p = priccf(ip, kcf)
+                         if (dabs(c_p) <= tiny(0.0d0)) cycle
+                         alpha_p = priexp(ip)
+                         idx_raw = 0
+                         do m = 1, n_raw
+                            if (tmp_cent(m) == jcent .and. tmp_type(m) == wtype) then
+                               if (dabs(tmp_exp(m) - alpha_p) <= 1.0d-12 * (1.0d0 + dabs(alpha_p))) then
+                                  idx_raw = m
+                                  exit
+                               end if
+                            end if
+                         end do
+                         if (docart .or. lval <= 1) then
+                            pset%prim_to_ao(idx_raw, iao_col + kc) = &
+                                 pset%prim_to_ao(idx_raw, iao_col + kc) + c_p
+                         else
+                            ! CSP(ISPADR(L+1)) is stored (KHK(L+1), KCK(L+1)) = (na_deg, nc_deg)
+                            do ks = 1, na_deg
+                               sph_w = csp(c_adr + (kc - 1) * na_deg + (ks - 1))
+                               if (dabs(sph_w) > 0.0d0) then
+                                  pset%prim_to_ao(idx_raw, iao_col + ks) = &
+                                       pset%prim_to_ao(idx_raw, iao_col + ks) + c_p * sph_w
+                               end if
+                            end do
+                         end if
+                      end do
+                   end do
+                end do
+                iao_col = iao_col + na_deg
+             end do
+          end do
+          ishell_start = ishell + 1
+       end if
+    end do
+
+    deallocate(iunique_to_all, all_coord, all_charge, all_names)
+    deallocate(tmp_cent, tmp_type, tmp_lx, tmp_ly, tmp_lz, tmp_exp, tmp_xyz)
+  end subroutine build_c1_raw_primitives
+
+  subroutine write_int_block_5(lu, arr, n)
+    integer, intent(in) :: lu, n, arr(n)
+    integer :: i
+    do i = 1, n
+       write(lu, '(1X,I10)', advance='no') arr(i)
+       if (mod(i, 5) == 0 .or. i == n) write(lu, *)
+    end do
+  end subroutine write_int_block_5
+
+  subroutine write_real_block_5(lu, arr, n)
+    integer, intent(in) :: lu, n
+    real(8), intent(in) :: arr(n)
+    integer :: i
+    do i = 1, n
+       write(lu, '(1X,ES23.15)', advance='no') arr(i)
+       if (mod(i, 5) == 0 .or. i == n) write(lu, *)
+    end do
+  end subroutine write_real_block_5
+
+  subroutine pga_export_wfx_impl(wf)
+#include "priunit.h"
+#include "mxcent.h"
+#include "maxorb.h"
+#include "maxaqn.h"
+#include "dcbgen.h"
+#include "dcbham.h"
+#include "dcbbas.h"
+#include "dcborb.h"
+#include "dcbdhf.h"
+#include "dgroup.h"
+#include "nuclei.h"
+#include "shells.h"
+#include "codata.h"
+#include "frame.h"
+    character(len=4), intent(in) :: wf
+
+    real(8), allocatable :: cao(:), eig(:), occ(:)
+    integer, allocatable :: shid(:)
+    real(8) :: toterg
+    integer :: nao_c1, nmo_c1, nzc1_act
+    logical :: ok, has_small
+
+    type(raw_prim_set_t) :: prim_l, prim_s
+    real(8), allocatable :: smat_l(:,:), smat_s(:,:), sao_l(:,:), sao_s(:,:)
+    real(8), allocatable :: c_elec(:,:,:), eig_elec(:), occ_elec(:)
+    integer, allocatable :: shid_elec(:)
+    integer :: n_po_c1, n_kp, p, q, iq, mu, nu, idx, n_elec_int, n_alpha, n_beta, mult_2s1
+    real(8) :: tot_z, net_chg, tot_elec, q_large, q_small, q_osmotic, q_dirac_bar, max_ortho_err
+    real(8) :: ov_l, ov_s, delta_pq
+
+    ! Scalar natural orbital construction
+    real(8), allocatable :: d_ao_l(:,:), f_ao_l(:,:), u_s(:,:), s_eval(:), x_orth(:,:)
+    real(8), allocatable :: d_orth(:,:), no_eval(:), c_no_ao(:,:), c_no_prim(:,:), no_occ(:), no_ene(:)
+    real(8), allocatable :: tmp1(:,:), tmp2(:,:), work_lap(:), rdm_flat(:)
+    integer, allocatable :: keep_idx(:)
+    integer :: nao_l, nao_s, n_orth, n_occ_no, lwork_lap, info_lap, i, j
+    real(8), allocatable :: ql_prim(:,:), qs_prim(:,:)
+
+    integer, allocatable :: iunique_to_all(:,:)
+    real(8), allocatable :: all_coord(:,:), all_charge(:)
+    character(len=8), allocatable :: all_names(:)
+    character(len=32) :: ham_str, model_str
+    real(8) :: efield(3), bfield(3)
+    integer :: lu, npert
+
+    call pga_sync_c1_checkpoint_impl(cao, eig, occ, shid, toterg, nao_c1, nmo_c1, nzc1_act, ok)
+    if (.not. ok) then
+       write(lupri, '(A)') ' * PGA_EXPORT_WFX WARNING: No wave function available on CHECKPOINT.'
+       return
+    end if
+
+    has_small = (mc == 2 .and. (.not. nosmlv) .and. (.not. levyle) .and. nsmlsh > 0 .and. ntbas(2) > 0)
+    nao_l = ntbas(1)
+    if (mc == 2) then
+       nao_s = ntbas(2)
+    else
+       nao_s = 0
+    end if
+
+    call build_c1_raw_primitives(.false., prim_l)
+    call compute_raw_overlap_matrix(prim_l, smat_l)
+    allocate(sao_l(nao_l, nao_l), tmp1(prim_l%n_prim, nao_l))
+    tmp1 = matmul(smat_l, prim_l%prim_to_ao)
+    sao_l = matmul(transpose(prim_l%prim_to_ao), tmp1)
+    deallocate(tmp1)
+
+    if (has_small) then
+       call build_c1_raw_primitives(.true., prim_s)
+       call compute_raw_overlap_matrix(prim_s, smat_s)
+       allocate(sao_s(nao_s, nao_s), tmp1(prim_s%n_prim, nao_s))
+       tmp1 = matmul(smat_s, prim_s%prim_to_ao)
+       sao_s = matmul(transpose(prim_s%prim_to_ao), tmp1)
+       deallocate(tmp1)
+    else
+       prim_s%n_prim = 0
+       prim_s%n_ao   = 0
+    end if
+
+    ! Separate electronic Kramers pairs (shid /= -2)
+    n_po_c1 = count(shid == -2)
+    n_kp    = nmo_c1 - n_po_c1
+    allocate(c_elec(nao_c1, n_kp, 4), eig_elec(n_kp), occ_elec(n_kp), shid_elec(n_kp))
+    c_elec = 0.0d0
+    q = 0
+    do p = 1, nmo_c1
+       if (shid(p) == -2) cycle
+       q = q + 1
+       eig_elec(q)  = eig(p)
+       occ_elec(q)  = 2.0d0 * occ(p) ! total electron occupation of Kramers pair p (0..2)
+       shid_elec(q) = shid(p)
+       do iq = 1, nzc1_act
+          do mu = 1, nao_c1
+             idx = (iq - 1) * nao_c1 * nmo_c1 + (p - 1) * nao_c1 + mu
+             c_elec(mu, q, iq) = cao(idx)
+          end do
+       end do
+    end do
+
+    ! Verify spinor metric orthonormality and integrate |psi_L|^2 and |psi_S|^2
+    q_large = 0.0d0
+    q_small = 0.0d0
+    max_ortho_err = 0.0d0
+    do p = 1, n_kp
+       do q = 1, p
+          ov_l = 0.0d0
+          do iq = 1, 4
+             ov_l = ov_l + dot_product(c_elec(1:nao_l, p, iq), &
+                  matmul(sao_l, c_elec(1:nao_l, q, iq)))
+          end do
+          ov_s = 0.0d0
+          if (has_small) then
+             do iq = 1, 4
+                ov_s = ov_s + dot_product(c_elec(nao_l+1:nao_l+nao_s, p, iq), &
+                     matmul(sao_s, c_elec(nao_l+1:nao_l+nao_s, q, iq)))
+             end do
+          end if
+          delta_pq = merge(1.0d0, 0.0d0, p == q)
+          max_ortho_err = max(max_ortho_err, dabs((ov_l + ov_s) - delta_pq))
+          if (p == q) then
+             q_large = q_large + occ_elec(p) * ov_l
+             q_small = q_small + occ_elec(p) * ov_s
+          end if
+       end do
+    end do
+    q_osmotic   = q_large + q_small
+    q_dirac_bar = q_large - q_small
+
+    ! Construct real orthonormal Large-component scalar natural orbitals
+    allocate(d_ao_l(nao_l, nao_l), f_ao_l(nao_l, nao_l))
+    d_ao_l = 0.0d0
+    f_ao_l = 0.0d0
+    do p = 1, n_kp
+       do iq = 1, 4
+          do nu = 1, nao_l
+             do mu = 1, nao_l
+                if (occ_elec(p) > 0.0d0) then
+                   d_ao_l(mu, nu) = d_ao_l(mu, nu) + occ_elec(p) * c_elec(mu, p, iq) * c_elec(nu, p, iq)
+                end if
+                f_ao_l(mu, nu) = f_ao_l(mu, nu) + eig_elec(p) * c_elec(mu, p, iq) * c_elec(nu, p, iq)
+             end do
+          end do
+       end do
+    end do
+
+    allocate(u_s(nao_l, nao_l), s_eval(nao_l), keep_idx(nao_l))
+    u_s = 0.5d0 * (sao_l + transpose(sao_l))
+    lwork_lap = max(1, 4 * nao_l * nao_l + 8 * nao_l)
+    allocate(work_lap(lwork_lap))
+    call dsyev('V', 'U', nao_l, u_s, nao_l, s_eval, work_lap, lwork_lap, info_lap)
+    n_orth = 0
+    do i = 1, nao_l
+       if (s_eval(i) > 1.0d-10) then
+          n_orth = n_orth + 1
+          keep_idx(n_orth) = i
+       end if
+    end do
+    allocate(x_orth(nao_l, n_orth))
+    do j = 1, n_orth
+       i = keep_idx(j)
+       x_orth(:, j) = u_s(:, i) / dsqrt(s_eval(i))
+    end do
+
+    allocate(tmp1(nao_l, nao_l), tmp2(nao_l, n_orth), d_orth(n_orth, n_orth), no_eval(n_orth))
+    tmp1 = matmul(sao_l, matmul(d_ao_l, sao_l))
+    tmp2 = matmul(tmp1, x_orth)
+    d_orth = 0.5d0 * (matmul(transpose(x_orth), tmp2) + transpose(matmul(transpose(x_orth), tmp2)))
+    call dsyev('V', 'U', n_orth, d_orth, n_orth, no_eval, work_lap, lwork_lap, info_lap)
+
+    ! Reverse order so highest occupation natural orbitals come first
+    allocate(c_no_ao(nao_l, n_orth), c_no_prim(prim_l%n_prim, n_orth), no_occ(n_orth), no_ene(n_orth))
+    tmp1 = matmul(sao_l, matmul(f_ao_l, sao_l))
+    do j = 1, n_orth
+       i = n_orth - j + 1
+       no_occ(j) = max(0.0d0, no_eval(i))
+       c_no_ao(:, j) = matmul(x_orth, d_orth(:, i))
+       no_ene(j) = dot_product(c_no_ao(:, j), matmul(tmp1, c_no_ao(:, j)))
+    end do
+    c_no_prim = matmul(prim_l%prim_to_ao, c_no_ao)
+    n_occ_no = count(no_occ > 1.0d-12)
+    if (n_occ_no == 0) n_occ_no = min(1, n_orth)
+
+    ! Gather nuclear coordinates & Hamiltonian metadata
+    allocate(iunique_to_all(2, nucind), all_coord(3, nucdep), all_charge(nucdep), all_names(nucdep))
+    call get_all_nuc_bohr(iunique_to_all, all_coord, all_charge, all_names)
+    call get_hamiltonian_and_fields(ham_str, model_str, efield, bfield)
+
+    tot_z     = sum(all_charge)
+    tot_elec  = sum(occ_elec)
+    n_elec_int = nint(tot_elec)
+    net_chg   = tot_z - tot_elec
+    mult_2s1  = max(1, nopen + 1)
+    n_alpha   = (n_elec_int + (mult_2s1 - 1)) / 2
+    n_beta    = n_elec_int - n_alpha
+    if (maxval(dabs(efield)) > 1.0d-14 .or. maxval(dabs(bfield)) > 1.0d-14) then
+       npert = 3
+    else
+       npert = 0
+    end if
+
+    write(lupri, '(/A)') ' * PGA-WFX-2.0 Relativistic Spinor & Density Verification:'
+    write(lupri, '(A,A)')          '   Relativistic Hamiltonian              : ', trim(ham_str)
+    write(lupri, '(A,I0,A,I0)')    '   Unnormalized Cartesian primitives L/S : ', prim_l%n_prim, ' / ', prim_s%n_prim
+    write(lupri, '(A,I0)')         '   Electronic Kramers spinor pairs       : ', n_kp
+    write(lupri, '(A,ES24.16)')    '   Integrated osmotic  psi^+ psi (L+S)   : ', q_osmotic
+    write(lupri, '(A,ES24.16)')    '   Integrated Dirac    bar(psi)psi (L-S) : ', q_dirac_bar
+    write(lupri, '(A,ES24.16)')    '   Integrated Large    |psi_L|^2         : ', q_large
+    write(lupri, '(A,ES24.16)')    '   Integrated Small    |psi_S|^2         : ', q_small
+    write(lupri, '(A,ES16.8)')     '   Max |<psi_p|psi_q> - delta_pq|        : ', max_ortho_err
+
+    open(newunit=lu, file='DIRAC.wfx', status='replace', action='write', form='formatted')
+    write(lu, '(A)') '<Title>'
+    write(lu, '(1X,A,A,A,A)') 'DIRAC ', trim(model_str), ' PGA-WFX-2.0 Wavefunction (WF=', trim(wf)//')'
+    write(lu, '(A)') '</Title>'
+    write(lu, '(A)') '<Keywords>'
+    write(lu, '(A)') ' GTO'
+    write(lu, '(A)') '</Keywords>'
+    write(lu, '(A)') '<Number of Nuclei>'
+    write(lu, '(1X,I0)') nucdep
+    write(lu, '(A)') '</Number of Nuclei>'
+    write(lu, '(A)') '<Number of Primitives>'
+    write(lu, '(1X,I0)') prim_l%n_prim
+    write(lu, '(A)') '</Number of Primitives>'
+    write(lu, '(A)') '<Number of Occupied Molecular Orbitals>'
+    write(lu, '(1X,I0)') n_occ_no
+    write(lu, '(A)') '</Number of Occupied Molecular Orbitals>'
+    write(lu, '(A)') '<Number of Perturbations>'
+    write(lu, '(1X,I0)') npert
+    write(lu, '(A)') '</Number of Perturbations>'
+    write(lu, '(A)') '<Net Charge>'
+    write(lu, '(1X,ES23.15)') net_chg
+    write(lu, '(A)') '</Net Charge>'
+    write(lu, '(A)') '<Number of Electrons>'
+    write(lu, '(1X,I0)') n_elec_int
+    write(lu, '(A)') '</Number of Electrons>'
+    write(lu, '(A)') '<Number of Alpha Electrons>'
+    write(lu, '(1X,I0)') n_alpha
+    write(lu, '(A)') '</Number of Alpha Electrons>'
+    write(lu, '(A)') '<Number of Beta Electrons>'
+    write(lu, '(1X,I0)') n_beta
+    write(lu, '(A)') '</Number of Beta Electrons>'
+    write(lu, '(A)') '<Electronic Spin Multiplicity>'
+    write(lu, '(1X,I0)') mult_2s1
+    write(lu, '(A)') '</Electronic Spin Multiplicity>'
+    write(lu, '(A)') '<Model>'
+    write(lu, '(1X,A)') trim(model_str)
+    write(lu, '(A)') '</Model>'
+
+    write(lu, '(A)') '<Nuclear Names>'
+    do i = 1, nucdep
+       write(lu, '(1X,A)') trim(all_names(i))
+    end do
+    write(lu, '(A)') '</Nuclear Names>'
+    write(lu, '(A)') '<Atomic Numbers>'
+    do i = 1, nucdep
+       write(lu, '(1X,I0)') nint(all_charge(i))
+    end do
+    write(lu, '(A)') '</Atomic Numbers>'
+    write(lu, '(A)') '<Nuclear Charges>'
+    do i = 1, nucdep
+       write(lu, '(1X,ES23.15)') all_charge(i)
+    end do
+    write(lu, '(A)') '</Nuclear Charges>'
+    write(lu, '(A)') '<Nuclear Cartesian Coordinates>'
+    do i = 1, nucdep
+       write(lu, '(3(1X,ES23.15))') all_coord(1, i), all_coord(2, i), all_coord(3, i)
+    end do
+    write(lu, '(A)') '</Nuclear Cartesian Coordinates>'
+
+    write(lu, '(A)') '<Primitive Centers>'
+    call write_int_block_5(lu, prim_l%center, prim_l%n_prim)
+    write(lu, '(A)') '</Primitive Centers>'
+    write(lu, '(A)') '<Primitive Types>'
+    call write_int_block_5(lu, prim_l%wfx_type, prim_l%n_prim)
+    write(lu, '(A)') '</Primitive Types>'
+    write(lu, '(A)') '<Primitive Exponents>'
+    call write_real_block_5(lu, prim_l%exponent, prim_l%n_prim)
+    write(lu, '(A)') '</Primitive Exponents>'
+
+    write(lu, '(A)') '<Molecular Orbital Occupation Numbers>'
+    call write_real_block_5(lu, no_occ(1:n_occ_no), n_occ_no)
+    write(lu, '(A)') '</Molecular Orbital Occupation Numbers>'
+    write(lu, '(A)') '<Molecular Orbital Energies>'
+    call write_real_block_5(lu, no_ene(1:n_occ_no), n_occ_no)
+    write(lu, '(A)') '</Molecular Orbital Energies>'
+    write(lu, '(A)') '<Molecular Orbital Spin Types>'
+    do i = 1, n_occ_no
+       write(lu, '(A)') ' Alpha and Beta'
+    end do
+    write(lu, '(A)') '</Molecular Orbital Spin Types>'
+    write(lu, '(A)') '<Molecular Orbital Primitive Coefficients>'
+    do i = 1, n_occ_no
+       write(lu, '(A)') '<MO Number>'
+       write(lu, '(1X,I0)') i
+       write(lu, '(A)') '</MO Number>'
+       call write_real_block_5(lu, c_no_prim(:, i), prim_l%n_prim)
+    end do
+    write(lu, '(A)') '</Molecular Orbital Primitive Coefficients>'
+    write(lu, '(A)') '<Energy = T + Vne + Vee + Vnn>'
+    write(lu, '(1X,ES23.15)') toterg
+    write(lu, '(A)') '</Energy = T + Vne + Vee + Vnn>'
+    write(lu, '(A)') '<Virial Ratio (-V/T)>'
+    write(lu, '(1X,ES23.15)') 2.0d0
+    write(lu, '(A)') '</Virial Ratio (-V/T)>'
+
+    ! Extended PGA-WFX-2.0 Blocks
+    write(lu, '(A)') '<PGA Extended WFX Version>'
+    write(lu, '(A)') ' PGA-WFX-2.0  DIRAC'
+    write(lu, '(A)') '</PGA Extended WFX Version>'
+    write(lu, '(A)') '<Extended MO Count>'
+    write(lu, '(1X,I0)') n_orth
+    write(lu, '(A)') '</Extended MO Count>'
+    write(lu, '(A)') '<Extended MO Primitive Coefficients>'
+    do i = 1, n_orth
+       write(lu, '(A)') '<MO Number>'
+       write(lu, '(1X,I0)') i
+       write(lu, '(A)') '</MO Number>'
+       call write_real_block_5(lu, c_no_prim(:, i), prim_l%n_prim)
+    end do
+    write(lu, '(A)') '</Extended MO Primitive Coefficients>'
+
+    write(lu, '(A)') '<External Electromagnetic Fields>'
+    write(lu, '(3(1X,ES23.15))') efield(1), efield(2), efield(3)
+    write(lu, '(3(1X,ES23.15))') bfield(1), bfield(2), bfield(3)
+    write(lu, '(6(1X,ES23.15))') 0.0d0, 0.0d0, 0.0d0, 0.0d0, 0.0d0, 0.0d0
+    write(lu, '(A)') '</External Electromagnetic Fields>'
+
+    write(lu, '(A)') '<State Ensemble Metadata>'
+    write(lu, '(1X,I0)') 1
+    write(lu, '(1X,I0,1X,I0,1X,I0,1X,ES23.15,1X,ES23.15,1X,A)') &
+         1, mult_2s1, 1, 1.0d0, toterg, trim(model_str)//'_GS'
+    write(lu, '(A)') '</State Ensemble Metadata>'
+
+    allocate(rdm_flat(n_orth * n_orth))
+    rdm_flat = 0.0d0
+    do i = 1, n_orth
+       rdm_flat((i - 1) * n_orth + i) = no_occ(i)
+    end do
+    write(lu, '(A)') '<State Specific 1-RDMs>'
+    write(lu, '(A)') '<RDM Block>'
+    write(lu, '(A)') ' 1  CI_UNRELAXED'
+    call write_real_block_5(lu, rdm_flat, n_orth * n_orth)
+    write(lu, '(A)') '</RDM Block>'
+    write(lu, '(A)') '</State Specific 1-RDMs>'
+    deallocate(rdm_flat)
+
+    write(lu, '(A)') '<Relativistic 4c and X2C Spinor Blocks>'
+    write(lu, '(A)') '<Relativistic Hamiltonian>'
+    write(lu, '(1X,A,1X,ES23.15)') trim(ham_str), cvel
+    write(lu, '(A)') '</Relativistic Hamiltonian>'
+    write(lu, '(A)') '<Small Component Primitive Count>'
+    write(lu, '(1X,I0)') prim_s%n_prim
+    write(lu, '(A)') '</Small Component Primitive Count>'
+    if (prim_s%n_prim > 0) then
+       write(lu, '(A)') '<Small Component Primitive Centers>'
+       call write_int_block_5(lu, prim_s%center, prim_s%n_prim)
+       write(lu, '(A)') '</Small Component Primitive Centers>'
+       write(lu, '(A)') '<Small Component Primitive Types>'
+       call write_int_block_5(lu, prim_s%wfx_type, prim_s%n_prim)
+       write(lu, '(A)') '</Small Component Primitive Types>'
+       write(lu, '(A)') '<Small Component Primitive Exponents>'
+       call write_real_block_5(lu, prim_s%exponent, prim_s%n_prim)
+       write(lu, '(A)') '</Small Component Primitive Exponents>'
+    end if
+
+    write(lu, '(A)') '<Kramers Symmetry Mode>'
+    if (maxval(dabs(bfield)) > 1.0d-14) then
+       write(lu, '(A)') ' KU'
+    else
+       write(lu, '(A)') ' KR'
+    end if
+    write(lu, '(A)') '</Kramers Symmetry Mode>'
+
+    write(lu, '(A)') '<Kramers Spinor Count>'
+    write(lu, '(1X,I0)') 2 * n_kp
+    write(lu, '(A)') '</Kramers Spinor Count>'
+
+    write(lu, '(A)') '<Kramers Pair Spinor Count>'
+    write(lu, '(1X,I0)') n_kp
+    write(lu, '(A)') '</Kramers Pair Spinor Count>'
+
+    allocate(ql_prim(prim_l%n_prim, 4))
+    if (prim_s%n_prim > 0) allocate(qs_prim(prim_s%n_prim, 4))
+    write(lu, '(A)') '<Kramers Spinor Quaternion Coefficients>'
+    do p = 1, n_kp
+       ql_prim = matmul(prim_l%prim_to_ao, c_elec(1:nao_l, p, 1:4))
+       write(lu, '(A)') '<Kramers Pair>'
+       write(lu, '(1X,I0,1X,ES23.15,1X,ES23.15,1X,I0)') p, eig_elec(p), occ_elec(p), shid_elec(p)
+       write(lu, '(A)') '<Large Quaternion Q0 Q1 Q2 Q3>'
+       do i = 1, prim_l%n_prim
+          write(lu, '(4(1X,ES23.15))') ql_prim(i, 1), ql_prim(i, 2), ql_prim(i, 3), ql_prim(i, 4)
+       end do
+       write(lu, '(A)') '</Large Quaternion Q0 Q1 Q2 Q3>'
+       if (prim_s%n_prim > 0) then
+          qs_prim = matmul(prim_s%prim_to_ao, c_elec(nao_l+1:nao_l+nao_s, p, 1:4))
+          write(lu, '(A)') '<Small Quaternion Q0 Q1 Q2 Q3>'
+          do i = 1, prim_s%n_prim
+             write(lu, '(4(1X,ES23.15))') qs_prim(i, 1), qs_prim(i, 2), qs_prim(i, 3), qs_prim(i, 4)
+          end do
+          write(lu, '(A)') '</Small Quaternion Q0 Q1 Q2 Q3>'
+       end if
+       write(lu, '(A)') '</Kramers Pair>'
+    end do
+    write(lu, '(A)') '</Kramers Spinor Quaternion Coefficients>'
+
+    write(lu, '(A)') '<Quaternion Kramers Spinor Basis>'
+    do p = 1, n_kp
+       ql_prim = matmul(prim_l%prim_to_ao, c_elec(1:nao_l, p, 1:4))
+       if (prim_s%n_prim > 0) then
+          qs_prim = matmul(prim_s%prim_to_ao, c_elec(nao_l+1:nao_l+nao_s, p, 1:4))
+       end if
+       ! Unbarred spinor 2*p - 1: (q0 + i q1, -q2 + i q3)
+       write(lu, '(A)') '<Spinor Number>'
+       write(lu, '(1X,I0)') 2 * p - 1
+       write(lu, '(A)') '</Spinor Number>'
+       write(lu, '(1X,I0,1X,I0,1X,ES23.15,1X,ES23.15,1X,I0)') p, 1, eig_elec(p), 0.5d0 * occ_elec(p), shid_elec(p)
+       write(lu, '(A)') '<Large Spinor AlphaRe AlphaIm BetaRe BetaIm>'
+       do i = 1, prim_l%n_prim
+          write(lu, '(4(1X,ES23.15))') ql_prim(i, 1), ql_prim(i, 2), -ql_prim(i, 3), ql_prim(i, 4)
+       end do
+       write(lu, '(A)') '</Large Spinor AlphaRe AlphaIm BetaRe BetaIm>'
+       if (prim_s%n_prim > 0) then
+          write(lu, '(A)') '<Small Spinor AlphaRe AlphaIm BetaRe BetaIm>'
+          do i = 1, prim_s%n_prim
+             write(lu, '(4(1X,ES23.15))') qs_prim(i, 1), qs_prim(i, 2), -qs_prim(i, 3), qs_prim(i, 4)
+          end do
+          write(lu, '(A)') '</Small Spinor AlphaRe AlphaIm BetaRe BetaIm>'
+       end if
+       ! Barred Kramers partner 2*p: (q2 + i q3, q0 - i q1)
+       write(lu, '(A)') '<Spinor Number>'
+       write(lu, '(1X,I0)') 2 * p
+       write(lu, '(A)') '</Spinor Number>'
+       write(lu, '(1X,I0,1X,I0,1X,ES23.15,1X,ES23.15,1X,I0)') p, -1, eig_elec(p), 0.5d0 * occ_elec(p), shid_elec(p)
+       write(lu, '(A)') '<Large Spinor AlphaRe AlphaIm BetaRe BetaIm>'
+       do i = 1, prim_l%n_prim
+          write(lu, '(4(1X,ES23.15))') ql_prim(i, 3), ql_prim(i, 4), ql_prim(i, 1), -ql_prim(i, 2)
+       end do
+       write(lu, '(A)') '</Large Spinor AlphaRe AlphaIm BetaRe BetaIm>'
+       if (prim_s%n_prim > 0) then
+          write(lu, '(A)') '<Small Spinor AlphaRe AlphaIm BetaRe BetaIm>'
+          do i = 1, prim_s%n_prim
+             write(lu, '(4(1X,ES23.15))') qs_prim(i, 3), qs_prim(i, 4), qs_prim(i, 1), -qs_prim(i, 2)
+          end do
+          write(lu, '(A)') '</Small Spinor AlphaRe AlphaIm BetaRe BetaIm>'
+       end if
+    end do
+    write(lu, '(A)') '</Quaternion Kramers Spinor Basis>'
+    deallocate(ql_prim)
+    if (allocated(qs_prim)) deallocate(qs_prim)
+
+    ! Emit KR-SA-GASSCF blocks (<GAS Subspace Specification>, <KRDM>, <KTDM>) if active
+    call write_sagasscf_wfx_blocks_fortran(lu)
+
+    write(lu, '(A)') '<Relativistic Density Invariants Summary>'
+    write(lu, '(A,1X,ES23.15)') ' Integrated_PsiDag_Psi', q_osmotic
+    write(lu, '(A,1X,ES23.15)') ' Integrated_PsiBar_Psi', q_dirac_bar
+    write(lu, '(A,1X,ES23.15)') ' Integrated_Large_RhoL', q_large
+    write(lu, '(A,1X,ES23.15)') ' Integrated_Small_RhoS', q_small
+    write(lu, '(A,1X,ES23.15)') ' Max_Spinor_Orthonormality_Error', max_ortho_err
+    write(lu, '(A)') '</Relativistic Density Invariants Summary>'
+    write(lu, '(A)') '<Relativistic Response Properties>'
+    write(lu, '(A)') '</Relativistic Response Properties>'
+    write(lu, '(A)') '</Relativistic 4c and X2C Spinor Blocks>'
+    write(lu, '(A)') '<End of WFX File>'
+    close(lu)
+
+    write(lupri, '(A/)') ' * PGA-WFX-2.0 native Fortran file written to DIRAC.wfx'
+
+    deallocate(cao, eig, occ, shid, smat_l, sao_l, c_elec, eig_elec, occ_elec, shid_elec)
+    if (allocated(smat_s)) deallocate(smat_s, sao_s)
+    deallocate(d_ao_l, f_ao_l, u_s, s_eval, keep_idx, x_orth, tmp1, tmp2, d_orth, no_eval, work_lap)
+    deallocate(c_no_ao, c_no_prim, no_occ, no_ene, iunique_to_all, all_coord, all_charge, all_names)
+  end subroutine pga_export_wfx_impl
+
+  subroutine write_sagasscf_wfx_blocks_fortran(lu)
+    integer, intent(in) :: lu
+    logical :: sagas_act
+    integer :: iv1(1), n_gas, n_inact, n_aelec, n_sp, n_roots, n_ktdm, has_zvec, k, n2
+    integer, allocatable :: gas_tbl(:), ktdm_p(:)
+    real(8), allocatable :: rdm_re(:), rdm_im(:), rdm_rrel(:), rdm_irel(:), tdm_re(:), tdm_im(:)
+
+    call checkpoint_query('/result/krmcscf_sagasscf/active', exist=sagas_act)
+    if (.not. sagas_act) return
+
+    call checkpoint_read('/result/krmcscf_sagasscf/n_gas',         idata=iv1); n_gas   = iv1(1)
+    call checkpoint_read('/result/krmcscf_sagasscf/n_inactive_kp', idata=iv1); n_inact = iv1(1)
+    call checkpoint_read('/result/krmcscf_sagasscf/n_active_elec', idata=iv1); n_aelec = iv1(1)
+    call checkpoint_read('/result/krmcscf_sagasscf/n_spinors',     idata=iv1); n_sp    = iv1(1)
+    call checkpoint_read('/result/krmcscf_sagasscf/n_roots',       idata=iv1); n_roots = iv1(1)
+    call checkpoint_read('/result/krmcscf_sagasscf/n_ktdm',        idata=iv1); n_ktdm  = iv1(1)
+    call checkpoint_read('/result/krmcscf_sagasscf/has_zvec',      idata=iv1); has_zvec = iv1(1)
+
+    allocate(gas_tbl(4 * n_gas))
+    call checkpoint_read('/result/krmcscf_sagasscf/gas_table', idata=gas_tbl)
+    write(lu, '(A)') '<GAS Subspace Specification>'
+    write(lu, '(1X,I0,2X,I0,2X,I0)') n_gas, n_inact, n_aelec
+    do k = 1, n_gas
+       write(lu, '(1X,I0,2X,I0,2X,I0,2X,I0)') gas_tbl(4*k-3), gas_tbl(4*k-2), gas_tbl(4*k-1), gas_tbl(4*k)
+    end do
+    write(lu, '(A)') '</GAS Subspace Specification>'
+    deallocate(gas_tbl)
+
+    n2 = n_sp * n_sp
+    allocate(rdm_re(n2 * n_roots), rdm_im(n2 * n_roots))
+    allocate(rdm_rrel(n2 * n_roots), rdm_irel(n2 * n_roots))
+    call checkpoint_read('/result/krmcscf_sagasscf/krdm_unrel_re', rdata=rdm_re)
+    call checkpoint_read('/result/krmcscf_sagasscf/krdm_unrel_im', rdata=rdm_im)
+    call checkpoint_read('/result/krmcscf_sagasscf/krdm_rel_re',   rdata=rdm_rrel)
+    call checkpoint_read('/result/krmcscf_sagasscf/krdm_rel_im',   rdata=rdm_irel)
+
+    write(lu, '(A)') '<Kramers State Specific Spinor 1-RDMs>'
+    do k = 1, n_roots
+       write(lu, '(A)') '<KRDM Block>'
+       write(lu, '(1X,I0,A,I0)') k, '  CI_UNRELAXED  ', n_sp
+       write(lu, '(A)') '<Real Part>'
+       call write_real_block_5(lu, rdm_re((k-1)*n2 + 1 : k*n2), n2)
+       write(lu, '(A)') '</Real Part>'
+       write(lu, '(A)') '<Imag Part>'
+       call write_real_block_5(lu, rdm_im((k-1)*n2 + 1 : k*n2), n2)
+       write(lu, '(A)') '</Imag Part>'
+       write(lu, '(A)') '</KRDM Block>'
+
+       if (has_zvec == 1) then
+          write(lu, '(A)') '<KRDM Block>'
+          write(lu, '(1X,I0,A,I0)') k, '  ZVEC_RELAXED  ', n_sp
+          write(lu, '(A)') '<Real Part>'
+          call write_real_block_5(lu, rdm_rrel((k-1)*n2 + 1 : k*n2), n2)
+          write(lu, '(A)') '</Real Part>'
+          write(lu, '(A)') '<Imag Part>'
+          call write_real_block_5(lu, rdm_irel((k-1)*n2 + 1 : k*n2), n2)
+          write(lu, '(A)') '</Imag Part>'
+          write(lu, '(A)') '</KRDM Block>'
+       end if
+    end do
+    write(lu, '(A)') '</Kramers State Specific Spinor 1-RDMs>'
+    deallocate(rdm_re, rdm_im, rdm_rrel, rdm_irel)
+
+    if (n_ktdm > 0) then
+       allocate(ktdm_p(2 * n_ktdm), tdm_re(n2 * n_ktdm), tdm_im(n2 * n_ktdm))
+       call checkpoint_read('/result/krmcscf_sagasscf/ktdm_pairs', idata=ktdm_p)
+       call checkpoint_read('/result/krmcscf_sagasscf/ktdm_re',    rdata=tdm_re)
+       call checkpoint_read('/result/krmcscf_sagasscf/ktdm_im',    rdata=tdm_im)
+       write(lu, '(A)') '<Kramers Transition Spinor 1-RDMs>'
+       do k = 1, n_ktdm
+          write(lu, '(A)') '<KTDM Block>'
+          write(lu, '(1X,I0,2X,I0,2X,I0)') ktdm_p(2*k - 1), ktdm_p(2*k), n_sp
+          write(lu, '(A)') '<Real Part>'
+          call write_real_block_5(lu, tdm_re((k-1)*n2 + 1 : k*n2), n2)
+          write(lu, '(A)') '</Real Part>'
+          write(lu, '(A)') '<Imag Part>'
+          call write_real_block_5(lu, tdm_im((k-1)*n2 + 1 : k*n2), n2)
+          write(lu, '(A)') '</Imag Part>'
+          write(lu, '(A)') '</KTDM Block>'
+       end do
+       write(lu, '(A)') '</Kramers Transition Spinor 1-RDMs>'
+       deallocate(ktdm_p, tdm_re, tdm_im)
+    end if
+  end subroutine write_sagasscf_wfx_blocks_fortran
+
+end module pga_wfx_export_mod
+
+subroutine pga_save_x2c_pct_checkpoint(x2c_lu, nfsym_x2c, nz_x2c, naosh_all, naosh_l)
+  use pga_wfx_export_mod, only: pga_save_x2c_pct_checkpoint_impl
+  implicit none
+#include "infpar.h"
+  integer, intent(in) :: x2c_lu, nfsym_x2c, nz_x2c
+  integer, intent(in) :: naosh_all(nfsym_x2c), naosh_l(nfsym_x2c)
+  if (mytid /= 0) return
+  call pga_save_x2c_pct_checkpoint_impl(x2c_lu, nfsym_x2c, nz_x2c, naosh_all, naosh_l)
+end subroutine pga_save_x2c_pct_checkpoint
+
+subroutine pga_sync_c1_checkpoint()
+  use pga_wfx_export_mod, only: pga_sync_c1_checkpoint_impl
+  implicit none
+#include "infpar.h"
+  if (mytid /= 0) return
+  call pga_sync_c1_checkpoint_impl()
+end subroutine pga_sync_c1_checkpoint
+
+subroutine pga_export_wfx(wf)
+  use pga_wfx_export_mod, only: pga_export_wfx_impl
+  implicit none
+#include "infpar.h"
+  character(len=4), intent(in) :: wf
+  if (mytid /= 0) return
+  call pga_export_wfx_impl(wf)
+end subroutine pga_export_wfx

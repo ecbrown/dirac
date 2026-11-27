@@ -197,8 +197,8 @@ class pam_enviroment:
 
         self.string_replace_list = []
 
-        # memory allocation
-        mw = 64
+        # memory allocation (default ~8 GB = 1000 MW per rank on 94 GiB workstation; < 2^31 LP64 limit)
+        mw = 1000
         self.mw_to_mb = 7.62939453 # as (10^6)*(2^3)/(2^20)
         self.mw_to_gb = 0.00745058 # as (10^6)*(2^3)/(2^30)
         self.default_memory_work_master = mw
@@ -253,6 +253,7 @@ class pam_enviroment:
 
     # if possible, create or check the hdf5 checkpoint file
         self.checkpoint = True
+        self.wfx = False
 
     # by default, do backup files
         self.nobackup = False
@@ -266,6 +267,7 @@ class pam_enviroment:
             'MOLECULE.XYZ',
             'DIRAC.INP',
             '*.cube',
+            '*.wfx',
             'AOPROPER',
             'AOMOMAT',
             'BSSMAT',
@@ -628,6 +630,10 @@ Options are also read from ~/.diracrc"""
         group.add_option('--noh5', action='store_true',
                          dest='dest_noh5', default=False,
                          help='do not create a h5 acheckpoint file [default: create it]'
+                         )
+        group.add_option('--wfx', action='store_true',
+                         dest='dest_wfx', default=False,
+                         help='export PGA-WFX-2.0 Expanded .wfx file (<output>.wfx) [default: %default]'
                          )
         group.add_option('--noarch', action='store_true',
                          dest='dest_noarch', default=False,
@@ -1020,7 +1026,7 @@ Options are also read from ~/.diracrc"""
          # For openMPI: if --bind-to none is not added, then e.g. "ctest -j 10" for "-np 1" will run all 10 jobs on CPU core 0
          # and the remaining CPU cores will idle ... observed 03-May-2021)
             if "@MPI_TYPE@" == "OPENMPI":
-                self.dirac_mpi_command = self.dirac_mpi_command + ' --bind-to none '
+                self.dirac_mpi_command = self.dirac_mpi_command + ' --bind-to none --oversubscribe '
 
             if os.environ.get('LOCAL_SCRATCH_BOOL'):
                 # set local disks for paralell run
@@ -1042,6 +1048,8 @@ Options are also read from ~/.diracrc"""
 
         if options.dest_noh5:
             self.checkpoint = False
+        if options.dest_wfx:
+            self.wfx = True
 
         if options.dest_noarch:
             self.archive = False
@@ -1138,9 +1146,17 @@ Options are also read from ~/.diracrc"""
             if os.environ.get('DIRAC_TMPDIR'):
                 self.scratch_dir = os.environ.get('DIRAC_TMPDIR')
 
-        # 3) last resort: use $HOME/DIRAC_scratch_directory
+        # 3) last resort: use dedicated NVMe NOCOW scratch (/run/media/ecbrown/ssd4t/ecbrown/scratch/dirac),
+        #    else CMake @DEFAULT_SCRATCH@, else $HOME/DIRAC_scratch_directory
         if not self.scratch_dir:
-            self.scratch_dir = os.path.join(os.path.expanduser("~"), 'DIRAC_scratch_directory')
+            nvme_scratch = '/run/media/ecbrown/ssd4t/ecbrown/scratch/dirac'
+            cmake_scratch = '@DEFAULT_SCRATCH@'
+            if os.path.isdir(nvme_scratch):
+                self.scratch_dir = nvme_scratch
+            elif cmake_scratch and not cmake_scratch.startswith('@') and os.path.isdir(cmake_scratch):
+                self.scratch_dir = cmake_scratch
+            else:
+                self.scratch_dir = os.path.join(os.path.expanduser("~"), 'DIRAC_scratch_directory')
 
         # finally ALWAYS append $USER/DIRAC_inp_mol_pid
         # otherwise users could wipe out their home directory
@@ -1258,44 +1274,58 @@ Options are also read from ~/.diracrc"""
 
     def set_mkl_environment_variables(self):
         '''
-        For the Intel-MKL library linked with DIRAC
-        set MKL & OpenMP environment variables to safe defaults
-        unless they are set by the user where we leave them as
-        they are and trust that the user knows what he/she is doing.
-        These variables are valid for both serial and (hybrid) parallel runs.
-        TODO: Extend variables setting for OpenBLAS !
+        For the Intel-MKL / OpenBLAS library and OpenMP linked with DIRAC,
+        set MKL, OpenBLAS, and OpenMP thread counts to hardware-aware defaults
+        on this 24-physical-core i9-14900K unless already set by the user:
+          - Serial / single-rank launch (nr_proc <= 1): 24 threads
+          - MPI parallel launch (--mpi=N, N > 1): max(1, 24 // N) threads/rank
         '''
+        nproc_mpi = int(self.nr_proc) if (self.parallel_run and int(self.nr_proc) > 1) else 1
+        default_threads = '24' if nproc_mpi <= 1 else str(max(1, 24 // nproc_mpi))
+
         if self.verbose:
             print()
-            print('  Setting MKL and OPENMP environment to default values (if not set already)')
-        if not os.environ.get('MKL_NUM_THREADS'):
-            os.environ['MKL_NUM_THREADS'] = '1'
+            print('  Setting MKL, OpenBLAS, and OPENMP environment to default values (if not set already)')
+        if not os.environ.get('OMP_NUM_THREADS'):
+            os.environ['OMP_NUM_THREADS'] = default_threads
             if self.verbose:
-                print('   MKL_NUM_THREADS = 1')
+                print('   OMP_NUM_THREADS =', default_threads)
         else:
             if self.verbose:
-                print('   Variabl.MKL_NUM_THREADS = ',os.environ.get('MKL_NUM_THREADS'))
+                print('   Variabl.OMP_NUM_THREADS = ', os.environ.get('OMP_NUM_THREADS'))
+
+        active_threads = os.environ.get('OMP_NUM_THREADS', default_threads)
+
+        if not os.environ.get('MKL_NUM_THREADS'):
+            os.environ['MKL_NUM_THREADS'] = active_threads
+            if self.verbose:
+                print('   MKL_NUM_THREADS =', active_threads)
+        else:
+            if self.verbose:
+                print('   Variabl.MKL_NUM_THREADS = ', os.environ.get('MKL_NUM_THREADS'))
+
+        if not os.environ.get('OPENBLAS_NUM_THREADS'):
+            os.environ['OPENBLAS_NUM_THREADS'] = active_threads
+            if self.verbose:
+                print('   OPENBLAS_NUM_THREADS =', active_threads)
+        else:
+            if self.verbose:
+                print('   Variabl.OPENBLAS_NUM_THREADS = ', os.environ.get('OPENBLAS_NUM_THREADS'))
+
         if not os.environ.get('MKL_DYNAMIC'):
             os.environ['MKL_DYNAMIC'] = 'FALSE'
             if self.verbose:
                 print('   MKL_DYNAMIC = "FALSE"')
         else:
             if self.verbose:
-                print('   Variabl.MKL_DYNAMIC = ',os.environ.get('MKL_DYNAMIC'))
-        if not os.environ.get('OMP_NUM_THREADS'):
-            os.environ['OMP_NUM_THREADS'] = '1'
-            if self.verbose:
-                print('   OMP_NUM_THREADS = 1')
-        else:
-            if self.verbose:
-                print('   Variabl.OMP_NUM_THREADS = ',os.environ.get('OMP_NUM_THREADS'))
+                print('   Variabl.MKL_DYNAMIC = ', os.environ.get('MKL_DYNAMIC'))
         if not os.environ.get('OMP_DYNAMIC'):
             os.environ['OMP_DYNAMIC'] = 'FALSE'
             if self.verbose:
                 print('   OMP_DYNAMIC="FALSE"')
         else:
             if self.verbose:
-                print('   Variabl.OMP_DYNAMIC=',os.environ.get('OMP_DYNAMIC'))
+                print('   Variabl.OMP_DYNAMIC=', os.environ.get('OMP_DYNAMIC'))
         # with ExaCorr, the threadprivate arrays of InteRest/ExaCorr (~100 MB) are placed in
         # the stack of every OpenMP/MKL thread: threads need a stack size larger than that
         stack_vars = ('OMP_STACKSIZE', 'GOMP_STACKSIZE', 'KMP_STACKSIZE')
@@ -2043,6 +2073,62 @@ Options are also read from ~/.diracrc"""
                       self.scratch_dir, ' deleted.')
                 sys.stdout.flush()
 
+    def export_pga_wfx(self):
+        """Export PGA-WFX-2.0 Expanded .wfx file when --wfx or **PROPERTIES .WFX is active."""
+        if getattr(self, 'dirac_p', None) is not None and self.dirac_p.returncode != 0:
+            return
+        scr_wfx = os.path.join(self.scratch_dir, 'DIRAC.wfx')
+        local_dirac_wfx = os.path.join(self.input_directory, 'DIRAC.wfx')
+        scr_meta = os.path.join(self.scratch_dir, 'PGA_WFX_META.txt')
+        scr_h5 = os.path.join(self.scratch_dir, 'CHECKPOINT.h5')
+        local_h5 = os.path.join(self.input_directory, self.output_name + '.h5')
+        local_chk_h5 = os.path.join(self.input_directory, 'CHECKPOINT.h5')
+        h5_source = (
+            scr_h5 if os.path.isfile(scr_h5)
+            else (local_h5 if os.path.isfile(local_h5)
+                  else (local_chk_h5 if os.path.isfile(local_chk_h5) else None))
+        )
+        wfx_fallback = scr_wfx if os.path.isfile(scr_wfx) else (local_dirac_wfx if os.path.isfile(local_dirac_wfx) else None)
+        dest_wfx = os.path.join(self.input_directory, self.output_name + '.wfx')
+
+        if not (self.wfx or wfx_fallback is not None):
+            return
+
+        converter_candidates = [
+            os.path.join(pam_directory, 'dirac_to_expanded_wfx.py'),
+            os.path.join(pam_directory, '..', 'utils', 'dirac_to_expanded_wfx.py'),
+            os.path.join(pam_directory, '../share/dirac', 'dirac_to_expanded_wfx.py'),
+        ]
+        converter = next((p for p in converter_candidates if os.path.isfile(p)), None)
+
+        py_candidates = [sys.executable, '/home/ecbrown/src/pyscf/env/bin/python', '/usr/bin/python3']
+        py_exe = sys.executable
+        for cand in py_candidates:
+            if cand and os.path.isfile(cand):
+                rc = subprocess.call(
+                    [cand, '-c', 'import h5py, numpy'],
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                )
+                if rc == 0:
+                    py_exe = cand
+                    break
+
+        if converter and h5_source:
+            cmd = [py_exe, converter, '--h5', h5_source, '--wfx', dest_wfx]
+            if self.output_file_full and os.path.isfile(self.output_file_full):
+                cmd.extend(['--out', self.output_file_full])
+            if os.path.isfile(scr_meta):
+                cmd.extend(['--meta', scr_meta])
+            if not self.verbose:
+                cmd.append('--quiet')
+            rc = subprocess.call(cmd)
+            if rc == 0 and os.path.isfile(dest_wfx):
+                return
+
+        if wfx_fallback is not None:
+            self.copy_file(wfx_fallback, dest_wfx)
+
     def archive_working_files(self):
         """
         archive (pack) working files at the end of the DIRAC program run
@@ -2168,6 +2254,7 @@ class pam_run(pam_enviroment):
         if self.pam_variables.verbose and os.path.isdir(self.pam_variables.scratch_dir):
             self.pam_variables.list_scratch_dir()
         self.pam_variables.save_files()
+        self.pam_variables.export_pga_wfx()
         self.pam_variables.remove_scratch_dir()
         return_code = self.pam_variables.exit_function()
         if self.pam_variables.verbose:

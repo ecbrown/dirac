@@ -7,6 +7,7 @@ file(COPY ${PROJECT_SOURCE_DIR}/utils/DIRACschema.txt    DESTINATION ${PROJECT_B
 file(COPY ${PROJECT_SOURCE_DIR}/utils/dirac_data.py      DESTINATION ${PROJECT_BINARY_DIR})
 file(COPY ${PROJECT_SOURCE_DIR}/utils/process_schema.py  DESTINATION ${PROJECT_BINARY_DIR})
 file(COPY ${PROJECT_SOURCE_DIR}/utils/merge_amf.py       DESTINATION ${PROJECT_BINARY_DIR})
+file(COPY ${PROJECT_SOURCE_DIR}/utils/dirac_to_expanded_wfx.py DESTINATION ${PROJECT_BINARY_DIR})
 message(STATUS "Copied data schema and python utilities into the build directory")
 
 foreach(

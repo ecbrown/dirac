@@ -310,6 +310,11 @@ C
          call fde_export_to_file(wf)
       END IF
 
+      IF (DOWFX) THEN
+         CALL TITLER('Output PGA-WFX-2.0 Expanded Wavefunction','*',118)
+         CALL PGA_EXPORT_WFX(WF)
+      END IF
+
 
 C
       call dealloc(WORK)

@@ -44,6 +44,7 @@ set(FREE_PRP_FORTRAN_SOURCES
    pamxqr.F90 
    dirac_rsp_utils.F90
    dirac_conmat_lao_utils.F90
+   pga_wfx_export.F90
 )
 
 if(CMAKE_Fortran_COMPILER_ID MATCHES XL)

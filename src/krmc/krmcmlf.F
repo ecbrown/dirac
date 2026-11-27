@@ -645,11 +645,9 @@ C
                      END IF
                   END IF
 C
-C                 Complex point groups
-C                 --------------------
+C                 Complex & Quaternion point groups
+C                 ---------------------------------
 C
-                  IF (.NOT.spinfr .AND. .NOT.levyle) THEN
-                  ! all IZ =2,3,4 terms are zero
                   IF (NZ .GE. 2) THEN
                      IF (TSYMM) THEN
                         IF (PSYMM) THEN
@@ -863,10 +861,77 @@ C
                   END IF ! NZ .GE. 2
 C
                   IF (NZ .EQ. 4) THEN
-                     CALL QUIT('*** ERROR in M2DNZ3 ***'
-     $                    //' NZ=4 not implemented - '
-     $                    //'we are seeking volunteers!')
-                     IF (TSYMM) THEN
+                     IF ((.NOT. TSYMM) .AND. PSYMM .AND. KSYMM) THEN
+                        VDUUUU(KK,LL,IJ,3,1) =
+     &                       VMUUUU(K,L,I,JTR,1)
+     &                       - VMUUUU(L,K,ITR,J,1)
+     &                       - VMUUUU(KTR,LTR,ITR,J,1)
+     &                       + VMUUUU(LTR,KTR,I,JTR,1)
+     &                       + VMUUUU(I,JTR,K,L,1)
+     &                       - VMUUUU(ITR,J,L,K,1)
+     &                       - VMUUUU(ITR,J,KTR,LTR,1)
+     &                       + VMUUUU(I,JTR,LTR,KTR,1)
+                        VDUUUU(KK,LL,IJ,4,1) =
+     &                       VMUUUU(K,L,I,JTR,2)
+     &                       + VMUUUU(L,K,ITR,J,2)
+     &                       + VMUUUU(KTR,LTR,ITR,J,2)
+     &                       + VMUUUU(LTR,KTR,I,JTR,2)
+     &                       + VMUUUU(I,JTR,K,L,2)
+     &                       + VMUUUU(ITR,J,L,K,2)
+     &                       + VMUUUU(ITR,J,KTR,LTR,2)
+     &                       + VMUUUU(I,JTR,LTR,KTR,2)
+                        VDUUUU(KK,LL,IJ,3,2) =
+     &                       VMUUUU(K,LTR,I,J,1)
+     &                       - VMUUUU(L,KTR,I,J,1)
+     &                       + VMUUUU(K,LTR,JTR,ITR,1)
+     &                       - VMUUUU(L,KTR,JTR,ITR,1)
+     &                       + VMUUUU(I,J,K,LTR,1)
+     &                       - VMUUUU(I,J,L,KTR,1)
+     &                       + VMUUUU(JTR,ITR,K,LTR,1)
+     &                       - VMUUUU(JTR,ITR,L,KTR,1)
+                        VDUUUU(KK,LL,IJ,4,2) =
+     &                       VMUUUU(K,LTR,I,J,2)
+     &                       - VMUUUU(L,KTR,I,J,2)
+     &                       + VMUUUU(K,LTR,JTR,ITR,2)
+     &                       - VMUUUU(L,KTR,JTR,ITR,2)
+     &                       + VMUUUU(I,J,K,LTR,2)
+     &                       - VMUUUU(I,J,L,KTR,2)
+     &                       + VMUUUU(JTR,ITR,K,LTR,2)
+     &                       - VMUUUU(JTR,ITR,L,KTR,2)
+                        VDUUUU(KK,LL,IJ,3,3) =
+     &                       VMUUUU(KTR,L,I,J,1)
+     &                       - VMUUUU(LTR,K,I,J,1)
+     &                       + VMUUUU(KTR,L,JTR,ITR,1)
+     &                       - VMUUUU(LTR,K,JTR,ITR,1)
+     &                       + VMUUUU(I,J,KTR,L,1)
+     &                       - VMUUUU(I,J,LTR,K,1)
+     &                       + VMUUUU(JTR,ITR,KTR,L,1)
+     &                       - VMUUUU(JTR,ITR,LTR,K,1)
+                        VDUUUU(KK,LL,IJ,4,3) =
+     &                       VMUUUU(KTR,L,I,J,2)
+     &                       - VMUUUU(LTR,K,I,J,2)
+     &                       + VMUUUU(KTR,L,JTR,ITR,2)
+     &                       - VMUUUU(LTR,K,JTR,ITR,2)
+     &                       + VMUUUU(I,J,KTR,L,2)
+     &                       - VMUUUU(I,J,LTR,K,2)
+     &                       + VMUUUU(JTR,ITR,KTR,L,2)
+     &                       - VMUUUU(JTR,ITR,LTR,K,2)
+                     ELSE IF ((.NOT. TSYMM) .AND. PSYMM .AND.
+     &                        (.NOT. KSYMM)) THEN
+                        VDUUUU(KK,LL,IJ,3,1) =
+     &                       VMUUUU(K,L,I,JTR,1) + VMUUUU(I,JTR,K,L,1)
+                        VDUUUU(KK,LL,IJ,4,1) =
+     &                       VMUUUU(K,L,I,JTR,2) + VMUUUU(I,JTR,K,L,2)
+                        VDUUUU(KK,LL,IJ,3,2) =
+     &                       VMUUUU(K,LTR,I,J,1) + VMUUUU(I,J,K,LTR,1)
+                        VDUUUU(KK,LL,IJ,4,2) =
+     &                       VMUUUU(K,LTR,I,J,2) + VMUUUU(I,J,K,LTR,2)
+                        VDUUUU(KK,LL,IJ,3,3) =
+     &                       VMUUUU(KTR,L,I,J,1) + VMUUUU(I,J,KTR,L,1)
+                        VDUUUU(KK,LL,IJ,4,3) =
+     &                       VMUUUU(KTR,L,I,J,2) + VMUUUU(I,J,KTR,L,2)
+                     ELSE IF (TSYMM .AND. (.NOT. PSYMM) .AND.
+     &                        (.NOT. KSYMM)) THEN
                         VDUUUU(KK,LL,IJ,3,1) =
      &                       VMUUUU(K,L,I,JTR,1) + VMUUUU(L,K,JTR,I,1)
                         VDUUUU(KK,LL,IJ,4,1) =
@@ -886,22 +951,12 @@ C
                         VDUUUU(KK,LL,IJ,4,2) = VMUUUU(K,LTR,I,J,2)
                         VDUUUU(KK,LL,IJ,3,3) = VMUUUU(KTR,L,I,J,1)
                         VDUUUU(KK,LL,IJ,4,3) = VMUUUU(KTR,L,I,J,2)
-                     ENDIF
+                     END IF
                   END IF ! NZ .eq. 4
-                  END IF ! (.NOT.spinfr .AND. .NOT.levyle)
-                         ! for which all IZ = 2,3,4 terms are zero
                END DO
             END DO
          END DO
       END DO
-C
-!     remove integrals that should be zero in spinfree calculations but
-!     are not due to numerical noise
-      if(spinfr.or.levyle)then
-        do i = 2,3
-          call dzero(VDUUUU(1,1,1,1,i),NASHT*NASHT*NNASHX*NZ)
-        end do
-      end if
 C
       IF (IPRINT .GE. 30) THEN
          CALL HEADER('M2DNZ3: VUUUU matrix in Dirac (NZ,3) format',-1)

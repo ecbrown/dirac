@@ -29,7 +29,7 @@
      &        ROTG, LONDON, SYMCON, NOORTH, DOPCT, MSUSCDIA, NOPCT,     & 
      &        PVC_SHIELD, PVC_SPINSPIN, PVC_SPINRO, PVC_EFG, DOSTEX,    &
      &        OPTROT, BXLAO, BYLAO, BZLAO, EFFDEN, EFFDE2,SEPTEP,       &
-     &        FULMAT,EXPPED, DONMQM,SPINRO, NQCCcart, HDF5IO
+     &        FULMAT,EXPPED, DONMQM,SPINRO, NQCCcart, HDF5IO, DOWFX
       COMMON /CBLPRP/ DOXLR, DOXPP, DOEXP, DOXQR, DIPOLE, EPOLAR,DOVDW, &
      &                MSUSCP, SHIELD, SPNSPN, EFG, NQCC, MGRAD, NSTDIA, &
      &                PVC, DOESR, ESRGTENS, ESR_HFCC, EFT, EFTNTL,      &
@@ -38,7 +38,7 @@
      &                PVC_SHIELD,PVC_SPINSPIN,PVC_SPINRO, PVC_EFG,      &
      &                DOSTEX,OPTROT, BXLAO, BYLAO, BZLAO, EFFDEN,       &
      &                EFFDE2,SEPTEP,FULMAT, EXPPED, DONMQM,SPINRO,      &
-     &                NQCCcart, HDF5IO
+     &                NQCCcart, HDF5IO, DOWFX
 
       INTEGER IPRPRP, IPEPOLAR(3, 2), IPSPNSPN(2, MXCOOR),              &
      &        IPDSO(MXCOOR*(MXCOOR+1)/2), NDSOIN, IPSHIELD(MXCOOR+3),   &

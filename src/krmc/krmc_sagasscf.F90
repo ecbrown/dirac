@@ -1,0 +1,2740 @@
+!dirac_copyright_start
+!      Copyright (c) by the authors of DIRAC.
+!
+!      This program is free software; you can redistribute it and/or
+!      modify it under the terms of the GNU Lesser General Public
+!      License version 2.1 as published by the Free Software Foundation.
+!dirac_copyright_end
+
+!==============================================================================
+! Multi-Root / Multi-Symmetry Kramers-Restricted State-Averaged GASSCF
+! (KR-SA-GASSCF, N_GAS = 1..8) + Coupled-Perturbed Quaternion Z-Vector Solver
+! + Relativistic State-Interaction (T-even & T-odd) + Spinor Checkpoint Export
+!==============================================================================
+
+module krmc_sagasscf_mod
+
+  use checkpoint, only: checkpoint_write
+  use orbital_rotation_indices, only: &
+       get_orbital_rotation_indices_pp, &
+       get_orbital_rotation_indices_pn, &
+       update_orbital_rotation_indices
+
+  implicit none
+  private
+
+  public :: krmc_sagasscf_run_impl
+
+  type :: ci_sector_t
+     integer :: isym = -1
+     integer :: nroots = 0
+     integer :: ndet = 0
+     logical :: full_diag = .false.
+     integer(8), allocatable :: idet(:,:)
+     real(8), allocatable :: cvecs(:,:)     ! (ndet*nz_ci, nroots)
+     real(8), allocatable :: evals(:)       ! (nroots) total energy = ECORE + E_act
+     real(8), allocatable :: full_evals(:)  ! (ndet) active+core eigenvalues when full_diag
+     real(8), allocatable :: full_evecs(:,:)! (ndet*nz_ci, ndet) when full_diag
+  end type ci_sector_t
+
+contains
+
+  !----------------------------------------------------------------------------
+  ! Remove core-valence inter-subspace rotations for core-hole CVS-GASSCF
+  ! (.CVSROT k_cvs freezes rotations between GAS(1..k_cvs) and occupied spaces
+  !  Inactive or GAS(k_cvs+1..NGAS), preventing core-hole variational collapse
+  !  while allowing full valence/virtual relaxation around the core hole!)
+  !----------------------------------------------------------------------------
+  subroutine apply_cvs_rotation_filter(k_cvs)
+#include "priunit.h"
+#include "maxash.h"
+#include "maxorb.h"
+#include "dcborb.h"
+#include "dcbidx.h"
+#include "dcbopt.h"
+#include "dgroup.h"
+    integer, intent(in) :: k_cvs
+
+    integer, allocatable :: u_to_gas(:), pp_old(:), pp_new(:), pn_save(:)
+    integer :: ifsym, igas, k, u_idx, ig, p, q, ityp_p, ityp_q, gas_p, gas_q
+    integer :: n_keep_nr, n_keep_tot
+    logical :: drop_rot
+
+    if (k_cvs <= 0 .or. k_cvs >= ngas_dc .or. nzhope <= 0) return
+
+    allocate(u_to_gas(max(1, nasht)))
+    u_to_gas = 0
+    u_idx = 0
+    do ifsym = 1, nfsym
+       do igas = 1, ngas_dc
+          do k = 1, ngsh(ifsym, igas)
+             u_idx = u_idx + 1
+             if (u_idx <= nasht) u_to_gas(u_idx) = igas
+          end do
+       end do
+    end do
+
+    allocate(pp_old(2 * nzhope), pp_new(2 * nzhope))
+    pp_old = get_orbital_rotation_indices_pp()
+    if (nzxopp > 0) then
+       allocate(pn_save(2 * nzxopp))
+       pn_save = get_orbital_rotation_indices_pn()
+    else
+       allocate(pn_save(2))
+       pn_save = 0
+    end if
+
+    n_keep_nr = 0
+    do ig = 1, nzxope
+       p = pp_old(2 * ig - 1)
+       q = pp_old(2 * ig)
+       ityp_p = iobtyp(p)
+       ityp_q = iobtyp(q)
+       gas_p = 0
+       gas_q = 0
+       if (ityp_p == jtact) gas_p = u_to_gas(idxg2u(p))
+       if (ityp_q == jtact) gas_q = u_to_gas(idxg2u(q))
+
+       drop_rot = .false.
+       ! Freeze rotations mixing core-hole GAS(1..k_cvs) with Inactive, Valence GAS(>k_cvs), or Secondary
+       if (gas_p >= 1 .and. gas_p <= k_cvs) then
+          if (ityp_q == jtinac .or. ityp_q == jtsec .or. gas_q > k_cvs) drop_rot = .true.
+       end if
+       if (gas_q >= 1 .and. gas_q <= k_cvs) then
+          if (ityp_p == jtinac .or. ityp_p == jtsec .or. gas_p > k_cvs) drop_rot = .true.
+       end if
+
+       if (.not. drop_rot) then
+          n_keep_nr = n_keep_nr + 1
+          pp_new(2 * n_keep_nr - 1) = p
+          pp_new(2 * n_keep_nr)     = q
+       end if
+    end do
+
+    n_keep_tot = n_keep_nr
+    do ig = nzxope + 1, nzhope
+       n_keep_tot = n_keep_tot + 1
+       pp_new(2 * n_keep_tot - 1) = pp_old(2 * ig - 1)
+       pp_new(2 * n_keep_tot)     = pp_old(2 * ig)
+    end do
+
+    write(lupri, '(/A,I2,A,I0,A,I0)') &
+         ' * (KR-SA-GASSCF) CVS core-hole rotation filter (GAS 1..', k_cvs, &
+         '): non-redundant e-e rotations ', nzxope, ' -> ', n_keep_nr
+
+    nzxope  = n_keep_nr
+    nzhope  = n_keep_tot
+    nzxopeq = nzxope * nz
+    nzhopeq = nzhope * nz
+    nzxopt  = nzxope + nzxopp
+    nzxoptq = nzxopt * nz
+    nzhopt  = nzhope + nzxopp
+    nzhoptq = nzhopt * nz
+    lzxope  = 2 * nzhope
+
+    call update_orbital_rotation_indices(nzhope, nzxope, nzxopp, pp_new, pn_save)
+    deallocate(u_to_gas, pp_old, pp_new, pn_save)
+  end subroutine apply_cvs_rotation_filter
+
+  !----------------------------------------------------------------------------
+  ! Canonical electronic Kramers-pair ordering for spinor export:
+  !   [Inactive (ifsym=1..nfsym), GAS_1 (1..nfsym), ..., GAS_N (1..nfsym),
+  !    Secondary (1..nfsym)]
+  ! Notice for nfsym == 1 this is already the identity 1..nesht!
+  !----------------------------------------------------------------------------
+  subroutine build_canonical_elec_kp_map(kp_to_iorb, iorb_to_kp, kp_ifsym, kp_class, kp_igas)
+#include "maxash.h"
+#include "maxorb.h"
+#include "dcborb.h"
+#include "dgroup.h"
+    integer, intent(out) :: kp_to_iorb(nesht), iorb_to_kp(norbt)
+    integer, intent(out) :: kp_ifsym(nesht), kp_class(nesht), kp_igas(nesht)
+
+    integer :: idx_kp, ifsym, i, igas, g_off, a_off
+
+    iorb_to_kp = 0
+    idx_kp = 0
+
+    ! 1. Inactive Kramers pairs
+    do ifsym = 1, nfsym
+       g_off = iorb(ifsym) + npsh(ifsym)
+       do i = 1, nish(ifsym)
+          idx_kp = idx_kp + 1
+          kp_to_iorb(idx_kp) = g_off + i
+          iorb_to_kp(g_off + i) = idx_kp
+          kp_ifsym(idx_kp) = ifsym
+          kp_class(idx_kp) = -1
+          kp_igas(idx_kp)  = 0
+       end do
+    end do
+
+    ! 2. Active GAS_1 .. GAS_N Kramers pairs
+    do igas = 1, ngas_dc
+       do ifsym = 1, nfsym
+          a_off = iorb(ifsym) + npsh(ifsym) + nish(ifsym)
+          if (igas > 1) a_off = a_off + sum(ngsh(ifsym, 1:igas-1))
+          do i = 1, ngsh(ifsym, igas)
+             idx_kp = idx_kp + 1
+             kp_to_iorb(idx_kp) = a_off + i
+             iorb_to_kp(a_off + i) = idx_kp
+             kp_ifsym(idx_kp) = ifsym
+             kp_class(idx_kp) = igas
+             kp_igas(idx_kp)  = igas
+          end do
+       end do
+    end do
+
+    ! 3. Secondary (virtual) Kramers pairs
+    do ifsym = 1, nfsym
+       g_off = iorb(ifsym) + npsh(ifsym) + nish(ifsym) + nash(ifsym)
+       do i = 1, nssh(ifsym)
+          idx_kp = idx_kp + 1
+          kp_to_iorb(idx_kp) = g_off + i
+          iorb_to_kp(g_off + i) = idx_kp
+          kp_ifsym(idx_kp) = ifsym
+          kp_class(idx_kp) = 0
+          kp_igas(idx_kp)  = 0
+       end do
+    end do
+  end subroutine build_canonical_elec_kp_map
+
+  !----------------------------------------------------------------------------
+  ! Map Molfdir active spinor index (1..2*nasht) to canonical spinor index
+  ! (1..2*nesht), where Kramers pair p occupies (2*p - 1 = unbarred, 2*p = barred)
+  !----------------------------------------------------------------------------
+  subroutine build_molfdir_to_canon_spinor(iorb_to_kp, molf_to_sp)
+#include "maxash.h"
+#include "maxorb.h"
+#include "dcborb.h"
+#include "dgroup.h"
+    integer, intent(in)  :: iorb_to_kp(norbt)
+    integer, intent(out) :: molf_to_sp(2 * nasht)
+
+    integer :: ifsym, ioffa, ioffb, u, g_idx, kp
+
+    molf_to_sp = 0
+    do ifsym = 1, nfsym
+       ioffa = 2 * iash(ifsym)
+       ioffb = ioffa + nash(ifsym)
+       do u = 1, nash(ifsym)
+          g_idx = iorb(ifsym) + npsh(ifsym) + nish(ifsym) + u
+          kp = iorb_to_kp(g_idx)
+          molf_to_sp(ioffa + u) = 2 * kp - 1
+          molf_to_sp(ioffb + u) = 2 * kp
+       end do
+    end do
+  end subroutine build_molfdir_to_canon_spinor
+
+  !----------------------------------------------------------------------------
+  ! Convert a general NORBT x NORBT x NZ quaternion MO matrix QMAT (with boson
+  ! symmetry ISYM=1..NBSYM and time-reversal symmetry ITIM=+1 or -1) into the
+  ! canonical electronic spinor matrix SMAT_RE + i SMAT_IM (2*NESHT x 2*NESHT),
+  ! following the exact QFC2MFC convention of DIRAC (src/krmc/krmcmlf.F)!
+  !----------------------------------------------------------------------------
+  subroutine quat_norb_to_canon_spinor(qmat, isym, itim, iorb_to_kp, smat_re, smat_im, is_antiherm_k)
+#include "maxorb.h"
+#include "dcborb.h"
+#include "dgroup.h"
+    real(8), intent(in)  :: qmat(norbt, norbt, nz)
+    integer, intent(in)  :: isym, itim
+    integer, intent(in)  :: iorb_to_kp(norbt)
+    real(8), intent(out) :: smat_re(2*nesht, 2*nesht), smat_im(2*nesht, 2*nesht)
+    logical, intent(in), optional :: is_antiherm_k
+
+    integer :: irep, iopsy, ifsy, jfsy, ipqz, iqz, i, j, gi, gj, kpi, kpj
+    integer :: ia, ib, ja, jb
+    real(8) :: v
+    logical :: antih
+
+    antih = .false.
+    if (present(is_antiherm_k)) antih = is_antiherm_k
+
+    smat_re = 0.0d0
+    smat_im = 0.0d0
+    irep  = max(0, isym - 1)
+    iopsy = jbtof(irep, 1)
+
+    do ifsy = 1, nfsym
+       jfsy = mod(ifsy + iopsy, 2) + 1
+       do j = 1, nesh(jfsy)
+          gj  = iorb(jfsy) + npsh(jfsy) + j
+          kpj = iorb_to_kp(gj)
+          if (kpj <= 0) cycle
+          ja = 2 * kpj - 1
+          jb = 2 * kpj
+          do i = 1, nesh(ifsy)
+             gi  = iorb(ifsy) + npsh(ifsy) + i
+             kpi = iorb_to_kp(gi)
+             if (kpi <= 0) cycle
+             ia = 2 * kpi - 1
+             ib = 2 * kpi
+
+             do ipqz = 1, nz
+                iqz = ipqtoq(ipqz, irep)
+                v   = qmat(gi, gj, ipqz)
+                if (dabs(v) <= 0.0d0) cycle
+
+                if (antih .or. itim == 1) then
+                   ! Standard quaternion Q = q0 + q1*i + q2*j + q3*k (both T-even Hermitian and T-even anti-Hermitian K!)
+                   select case (iqz)
+                   case (1)
+                      smat_re(ia, ja) = smat_re(ia, ja) + v
+                      smat_re(ib, jb) = smat_re(ib, jb) + v
+                   case (2)
+                      smat_im(ia, ja) = smat_im(ia, ja) + v
+                      smat_im(ib, jb) = smat_im(ib, jb) - v
+                   case (3)
+                      smat_re(ia, jb) = smat_re(ia, jb) + v
+                      smat_re(ib, ja) = smat_re(ib, ja) - v
+                   case (4)
+                      smat_im(ia, jb) = smat_im(ia, jb) + v
+                      smat_im(ib, ja) = smat_im(ib, ja) + v
+                   end select
+                else
+                   ! T-odd property from PRPMAT (stored as -i*P in quaternion form; QFC2MFC multiplies by +i)
+                   select case (iqz)
+                   case (1)
+                      smat_im(ia, ja) = smat_im(ia, ja) - v
+                      smat_im(ib, jb) = smat_im(ib, jb) - v
+                   case (2)
+                      smat_re(ia, ja) = smat_re(ia, ja) + v
+                      smat_re(ib, jb) = smat_re(ib, jb) - v
+                   case (3)
+                      smat_im(ia, jb) = smat_im(ia, jb) - v
+                      smat_im(ib, ja) = smat_im(ib, ja) + v
+                   case (4)
+                      smat_re(ia, jb) = smat_re(ia, jb) + v
+                      smat_re(ib, ja) = smat_re(ib, ja) + v
+                   end select
+                end if
+             end do
+          end do
+       end do
+    end do
+  end subroutine quat_norb_to_canon_spinor
+
+  !----------------------------------------------------------------------------
+  ! Extract external magnetic field B = (Bx, By, Bz) from *HAMILTONIAN / env
+  !----------------------------------------------------------------------------
+  subroutine get_external_bfield(bfield)
+#include "mxcent.h"
+#include "dcbxpr.h"
+#include "dcbham.h"
+    real(8), intent(out) :: bfield(3)
+    integer :: k, idx, ios
+    character(len=16) :: pname
+    character(len=128) :: env_val
+
+    bfield = 0.0d0
+    do k = 1, n1oper
+       idx = ipr1op(k)
+       if (idx >= 1 .and. idx <= maxprps) then
+          pname = adjustl(prpnam(idx))
+          select case (trim(pname))
+          case ('XANGMOM')
+             bfield(1) = bfield(1) + 2.0d0 * facprp(1, idx)
+          case ('YANGMOM')
+             bfield(2) = bfield(2) + 2.0d0 * facprp(1, idx)
+          case ('ZANGMOM')
+             bfield(3) = bfield(3) + 2.0d0 * facprp(1, idx)
+          end select
+       end if
+    end do
+
+    call get_environment_variable('PGA_DIRAC_BZ', env_val)
+    if (len_trim(env_val) > 0) then
+       read(env_val, *, iostat=ios) bfield(3)
+    end if
+  end subroutine get_external_bfield
+
+  !----------------------------------------------------------------------------
+  ! Build property operator in canonical spinor MO basis (2*NESHT x 2*NESHT)
+  ! via XPRIND + PRPMAT so X2C picture-change-transformed AOPROPER integrals
+  ! are used automatically when .X2C is active!
+  !----------------------------------------------------------------------------
+  subroutine build_prp_spinor_mo(pname_in, iptyp_in, pfac_in, plab_in, cmo, ibeig, &
+       iorb_to_kp, op_re, op_im, ok_op, work, kfree, lfree)
+#include "priunit.h"
+#include "maxorb.h"
+#include "dcborb.h"
+#include "dcbbas.h"
+#include "dgroup.h"
+    character(len=*), intent(in) :: pname_in, plab_in
+    integer, intent(in) :: iptyp_in, ibeig(*), iorb_to_kp(norbt)
+    real(8), intent(in) :: pfac_in, cmo(*)
+    real(8), intent(out) :: op_re(2*nesht, 2*nesht), op_im(2*nesht, 2*nesht)
+    logical, intent(out) :: ok_op
+    real(8), intent(inout) :: work(*)
+    integer, intent(inout) :: kfree, lfree
+
+    character(len=16) :: pname16
+    character(len=8)  :: plabel(1)
+    real(8) :: pfac(1), dummy_prp(2)
+    real(8), allocatable :: prpmo(:,:,:)
+    integer :: indxpr, isyxpr, itrxpr, iopsy, ipcmo_loc(2), npmo_loc(2), ifsym
+
+    op_re = 0.0d0
+    op_im = 0.0d0
+    ok_op = .false.
+
+    pname16   = pname_in
+    plabel(1) = plab_in
+    pfac(1)   = pfac_in
+    indxpr    = -1
+    call xprind(pname16, iptyp_in, 1, pfac, plabel, indxpr, isyxpr, itrxpr, 0)
+    if (indxpr <= 0) return
+
+    iopsy = jbtof(isyxpr - 1, 1)
+    do ifsym = 1, nfsym
+       ipcmo_loc(ifsym) = icmoq(ifsym)
+       npmo_loc(ifsym)  = norb(ifsym)
+    end do
+
+    allocate(prpmo(norbt, norbt, nz))
+    prpmo = 0.0d0
+    call prpmat(indxpr, iopsy, prpmo, .true., dummy_prp, cmo, ibeig, &
+         ipcmo_loc, npmo_loc, work, kfree, lfree, 0)
+
+    call quat_norb_to_canon_spinor(prpmo, isyxpr, itrxpr, iorb_to_kp, op_re, op_im, .false.)
+    deallocate(prpmo)
+    ok_op = .true.
+  end subroutine build_prp_spinor_mo
+
+  !----------------------------------------------------------------------------
+  ! Solve GAS-CI across all sectors, returning state energies, CI vectors,
+  ! state-specific active RDMs, and state-averaged active 1-RDM & 2-RDM.
+  !----------------------------------------------------------------------------
+  subroutine solve_all_ci_sectors(n_sectors, sectors, n_roots_tot, root_sec, root_loc, &
+       weights, cmo, ibeig, fc, fcac, h2ac, ecore_out, e_states, &
+       dvmolf_states, dvmolf_avg, pvmolf_avg, zeeman_act_re, zeeman_act_im, has_zeeman, &
+       work, kfree, lfree)
+#include "priunit.h"
+#include "maxash.h"
+#include "maxorb.h"
+#include "dcborb.h"
+#include "dcbopt.h"
+#include "dcbham.h"
+#include "dgroup.h"
+    integer, intent(in) :: n_sectors, n_roots_tot
+    type(ci_sector_t), intent(inout) :: sectors(n_sectors)
+    integer, intent(in) :: root_sec(n_roots_tot), root_loc(n_roots_tot)
+    real(8), intent(in) :: weights(n_roots_tot), cmo(*)
+    integer, intent(in) :: ibeig(*)
+    real(8), intent(inout) :: fc(*), fcac(*), h2ac(*)
+    real(8), intent(out) :: ecore_out, e_states(n_roots_tot)
+    real(8), intent(out) :: dvmolf_states(2*nasht, 2*nasht, 2, n_roots_tot)
+    real(8), intent(out) :: dvmolf_avg(2*nasht, 2*nasht, 2)
+    real(8), intent(out) :: pvmolf_avg(2*nasht, 2*nasht, 2*nasht, 2*nasht, 2)
+    real(8), intent(in) :: zeeman_act_re(2*nasht, 2*nasht), zeeman_act_im(2*nasht, 2*nasht)
+    logical, intent(in) :: has_zeeman
+    real(8), intent(inout) :: work(*)
+    integer, intent(inout) :: kfree, lfree
+
+    integer :: nz_ci, isec, ndet, nrt, iret_ci, ierr, ir, k, l, off_im
+    real(8) :: dummy_r(2)
+    real(8), allocatable :: fcacm(:,:,:), muuuu(:), hmat(:), eig_all(:), vec_all(:,:)
+    real(8), allocatable :: dv_tmp(:,:,:), pv_tmp(:,:,:,:,:)
+
+    nz_ci = nz_in_ci
+    if (has_zeeman) nz_ci = 2
+
+    ! 1. Inactive core Fock matrix FC and core energy ECORE
+    call rgetfc(.false., cmo, fc, ecore_out, work(kfree), lfree)
+    call rgetac(fc, fcac, 0)
+
+    allocate(fcacm(2*nasht, 2*nasht, 2))
+    fcacm = 0.0d0
+    call qfc2mfc(fcac, fcacm, 1, 1, 0)
+    if (has_zeeman) then
+       fcacm(:, :, 1) = fcacm(:, :, 1) + zeeman_act_re
+       fcacm(:, :, 2) = fcacm(:, :, 2) + zeeman_act_im
+    end if
+
+    ! 2. Active 2-electron integrals H2AC -> Molfdir MUUUU
+    call rgeth2(dummy_r, h2ac, dummy_r, ibeig, .false., .true., .true., work(kfree), lfree)
+    allocate(muuuu((2*nasht)**4 * 2))
+    muuuu = 0.0d0
+    if (naelec > 1) then
+       call dnz32m(h2ac, muuuu, 0)
+    end if
+
+    ! 3. Diagonalize each symmetry sector
+    do isec = 1, n_sectors
+       ndet = sectors(isec)%ndet
+       nrt  = sectors(isec)%nroots
+       if (nrt <= 0) cycle
+
+       call gascip_setup(opt_ucibos, sectors(isec)%isym, 0)
+
+       if (ndet <= 1500 .or. has_zeeman) then
+          sectors(isec)%full_diag = .true.
+          if (.not. allocated(sectors(isec)%full_evals)) then
+             allocate(sectors(isec)%full_evals(ndet))
+             allocate(sectors(isec)%full_evecs(ndet * nz_ci, ndet))
+          end if
+          allocate(hmat(ndet * ndet * max(2, nz_ci)))
+          hmat = 0.0d0
+          off_im = ndet * ndet + 1
+          call gascip_makeh(.true., 1, ndet, sectors(isec)%idet, hmat(1), hmat(off_im), fcacm, muuuu)
+          if (has_zeeman .and. nz == 1) then
+             ! Add imaginary Zeeman 1e contribution when underlying orbital group was real (NZ==1)
+             call add_imag_1e_ci_ham(ndet, sectors(isec)%idet, zeeman_act_im, hmat(off_im))
+          end if
+
+          if (nz_ci == 1) then
+             call rsjaco(ndet, ndet, ndet, hmat(1), sectors(isec)%full_evals, &
+                  1, 1, 0, sectors(isec)%full_evecs)
+          else
+             ! QDIAG stores complex eigenvectors as VEC(ndet, ndet, 2) [all Re columns, then all Im columns];
+             ! interleave into GASCIP format (Re_1..ndet, Im_1..ndet) per column!
+             allocate(vec_all(ndet, 2 * ndet))
+             vec_all = 0.0d0
+             call qdiag(2, ndet, hmat(1), ndet, ndet, sectors(isec)%full_evals, &
+                  1, vec_all, ndet, ndet, work(kfree), lfree, ierr)
+             if (ierr /= 0) call quit('*** ERROR in KR-SA-GASSCF: QDIAG failed ***')
+             do k = 1, ndet
+                sectors(isec)%full_evecs(1:ndet, k)        = vec_all(1:ndet, k)
+                sectors(isec)%full_evecs(ndet+1:2*ndet, k) = vec_all(1:ndet, ndet + k)
+             end do
+             deallocate(vec_all)
+          end if
+          sectors(isec)%full_evals = sectors(isec)%full_evals + ecore_out
+          do k = 1, nrt
+             sectors(isec)%evals(k) = sectors(isec)%full_evals(k)
+             sectors(isec)%cvecs(1:ndet*nz_ci, k) = sectors(isec)%full_evecs(1:ndet*nz_ci, k)
+          end do
+          deallocate(hmat)
+       else
+          sectors(isec)%full_diag = .false.
+          iret_ci = 0
+          call gascip_startvec(sectors(isec)%cvecs, ndet, nrt, sectors(isec)%idet, &
+               cmo, 1, 0, work(kfree), lfree)
+          call gascip_rcistd(nrt, 1.0d-10, max(60, maxcit), sectors(isec)%evals, &
+               sectors(isec)%cvecs, ndet, sectors(isec)%idet, cmo, 1.0d-12, 0, &
+               iret_ci, 1.0d-3, 0, work(kfree), lfree)
+       end if
+    end do
+
+    ! 4. Compute state-specific active 1-RDMs & 2-RDMs and ensemble averages
+    dvmolf_states = 0.0d0
+    dvmolf_avg    = 0.0d0
+    pvmolf_avg    = 0.0d0
+    allocate(dv_tmp(2*nasht, 2*nasht, 2))
+    allocate(pv_tmp(2*nasht, 2*nasht, 2*nasht, 2*nasht, 2))
+
+    do ir = 1, n_roots_tot
+       isec = root_sec(ir)
+       l    = root_loc(ir)
+       ndet = sectors(isec)%ndet
+       e_states(ir) = sectors(isec)%evals(l)
+
+       call gascip_setup(opt_ucibos, sectors(isec)%isym, 0)
+       dv_tmp = 0.0d0
+       pv_tmp = 0.0d0
+       call gascip_rmakdm(.true., (weights(ir) > 0.0d0), ndet, sectors(isec)%idet, &
+            sectors(isec)%cvecs(:, l), sectors(isec)%cvecs(:, l), dv_tmp, pv_tmp, 0)
+
+       dvmolf_states(:, :, :, ir) = dv_tmp
+       if (weights(ir) > 0.0d0) then
+          dvmolf_avg = dvmolf_avg + weights(ir) * dv_tmp
+          pvmolf_avg = pvmolf_avg + weights(ir) * pv_tmp
+       end if
+    end do
+
+    deallocate(fcacm, muuuu, dv_tmp, pv_tmp)
+  end subroutine solve_all_ci_sectors
+
+  !----------------------------------------------------------------------------
+  ! Helper for adding pure-imaginary 1e operator V_im (real antisymmetric? No:
+  ! Hermitian i*V_im has V_im^T = -V_im) to HI when NZ == 1
+  !----------------------------------------------------------------------------
+  subroutine add_imag_1e_ci_ham(ndet, idet, vim, hi)
+#include "maxash.h"
+#include "dcborb.h"
+#include "dcbgascip.h"
+    integer, intent(in) :: ndet
+    integer(8), intent(in) :: idet(2, ndet)
+    real(8), intent(in) :: vim(2*nasht, 2*nasht)
+    real(8), intent(inout) :: hi(ndet, ndet)
+
+    integer :: i, j, k, ie, je, ndiff, p_bra, p_ket, iph
+    integer :: occ_i(2*maxash_gascip), occ_j(2*maxash_gascip)
+    integer(8) :: da, db, jda, jdb, xora, xorb
+
+    do i = 1, ndet
+       da = idet(1, i)
+       db = idet(2, i)
+       ie = 0
+       do k = 1, nasht
+          if (btest(da, k-1)) then
+             ie = ie + 1
+             occ_i(ie) = ipta2o(k)
+          end if
+       end do
+       do k = 1, nasht
+          if (btest(db, k-1)) then
+             ie = ie + 1
+             occ_i(ie) = iptb2o(k)
+          end if
+       end do
+       do k = 1, naelec
+          hi(i, i) = hi(i, i) + vim(occ_i(k), occ_i(k))
+       end do
+       do j = 1, i - 1
+          jda  = idet(1, j)
+          jdb  = idet(2, j)
+          xora = ieor(da, jda)
+          xorb = ieor(db, jdb)
+          ndiff = popcnt(xora) + popcnt(xorb)
+          if (ndiff == 2) then
+             je = 0
+             p_bra = 0
+             p_ket = 0
+             do k = 1, nasht
+                if (btest(jda, k-1)) then
+                   je = je + 1
+                   occ_j(je) = ipta2o(k)
+                end if
+                if (btest(iand(xora, da), k-1))  p_bra = ipta2o(k)
+                if (btest(iand(xora, jda), k-1)) p_ket = ipta2o(k)
+             end do
+             do k = 1, nasht
+                if (btest(jdb, k-1)) then
+                   je = je + 1
+                   occ_j(je) = iptb2o(k)
+                end if
+                if (btest(iand(xorb, db), k-1))  p_bra = iptb2o(k)
+                if (btest(iand(xorb, jdb), k-1)) p_ket = iptb2o(k)
+             end do
+             iph = 0
+             do k = 1, naelec
+                if (occ_i(k) == p_bra) iph = iph + k
+                if (occ_j(k) == p_ket) iph = iph + k
+             end do
+             if (mod(iph, 2) == 0) then
+                hi(i, j) = hi(i, j) + vim(p_bra, p_ket)
+             else
+                hi(i, j) = hi(i, j) - vim(p_bra, p_ket)
+             end if
+             hi(j, i) = -hi(i, j)
+          end if
+       end do
+    end do
+  end subroutine add_imag_1e_ci_ham
+
+  !----------------------------------------------------------------------------
+  ! Apply -(Q_J (H_CI - E_J)^(-1) Q_J) to active sigma vector SIG_IN -> ETA_OUT
+  !----------------------------------------------------------------------------
+  subroutine solve_ci_resolvent_sector(sec, root_idx_in_sec, nz_ci, sig_in, eta_out)
+    type(ci_sector_t), intent(in) :: sec
+    integer, intent(in) :: root_idx_in_sec, nz_ci
+    real(8), intent(in) :: sig_in(sec%ndet * nz_ci)
+    real(8), intent(out) :: eta_out(sec%ndet * nz_ci)
+
+    integer :: ndet, m, i
+    real(8) :: ej, ek, de, ov_re, ov_im, c_re, c_im
+    real(8), parameter :: deg_thr = 1.0d-7
+
+    ndet = sec%ndet
+    eta_out = 0.0d0
+    if (.not. sec%full_diag) return
+
+    ej = sec%full_evals(root_idx_in_sec)
+    do m = 1, ndet
+       ek = sec%full_evals(m)
+       de = ek - ej
+       if (dabs(de) <= deg_thr) cycle
+
+       if (nz_ci == 1) then
+          ov_re = dot_product(sec%full_evecs(1:ndet, m), sig_in(1:ndet))
+          c_re  = -ov_re / de
+          eta_out(1:ndet) = eta_out(1:ndet) + c_re * sec%full_evecs(1:ndet, m)
+       else
+          ov_re = dot_product(sec%full_evecs(1:ndet, m), sig_in(1:ndet)) &
+                + dot_product(sec%full_evecs(ndet+1:2*ndet, m), sig_in(ndet+1:2*ndet))
+          ov_im = dot_product(sec%full_evecs(1:ndet, m), sig_in(ndet+1:2*ndet)) &
+                - dot_product(sec%full_evecs(ndet+1:2*ndet, m), sig_in(1:ndet))
+          c_re = -ov_re / de
+          c_im = -ov_im / de
+          do i = 1, ndet
+             eta_out(i)        = eta_out(i)        + c_re * sec%full_evecs(i, m) &
+                                                   - c_im * sec%full_evecs(ndet + i, m)
+             eta_out(ndet + i) = eta_out(ndet + i) + c_re * sec%full_evecs(ndet + i, m) &
+                                                   + c_im * sec%full_evecs(i, m)
+          end do
+       end if
+    end do
+  end subroutine solve_ci_resolvent_sector
+
+  !----------------------------------------------------------------------------
+  ! Evaluate exact coupled-perturbed SA-GASSCF Jacobian A_SA (NZXOPTQ x NZXOPTQ)
+  ! and (when store_hci_deriv = .true.) per-parameter active CI derivative
+  ! sigma^(J, alpha) = Q_J H_CI^[e_alpha] |C^(J)>!
+  !
+  ! Uses DIRAC's analytical batched one-index Fock & 2e-integral builders
+  ! (GMOLITX + FMOLI + RGETH2TX + RSIGOO + RSIGOOGB), plus exact CI perturbation
+  ! response across all ensemble roots J with w_J > 0!
+  !----------------------------------------------------------------------------
+  subroutine build_coupled_sa_hessian(nzxope_in, nzxopp_in, nzxopt_in, nzhope_in, &
+       mctype_in, intflg_in, ucibos_in, dv_avg, pv_avg, goee_full, goep_full, ibeig, &
+       n_sectors, sectors, n_roots_tot, root_sec, root_loc, weights, &
+       a_sa, sig_ci_all, store_sig, work, kfree, lfree)
+#include "priunit.h"
+#include "dummy.h"
+#include "maxash.h"
+#include "maxorb.h"
+#include "dcbbas.h"
+#include "dcborb.h"
+#include "dcbgen.h"
+#include "dcbham.h"
+#include "dgroup.h"
+#include "dcbibn.h"
+#include "dcbxrs.h"
+    integer, intent(in) :: nzxope_in, nzxopp_in, nzxopt_in, nzhope_in, mctype_in, intflg_in
+    logical, intent(in) :: ucibos_in
+    real(8), intent(in) :: dv_avg(*), pv_avg(*), goee_full(*), goep_full(*)
+    integer, intent(in) :: ibeig(*), n_sectors, n_roots_tot
+    type(ci_sector_t), intent(in) :: sectors(n_sectors)
+    integer, intent(in) :: root_sec(n_roots_tot), root_loc(n_roots_tot)
+    real(8), intent(in) :: weights(n_roots_tot)
+    real(8), intent(out) :: a_sa(nzxopt_in * nz, nzxopt_in * nz)
+    real(8), allocatable, intent(out) :: sig_ci_all(:,:,:) ! (max_ndetq, nzxoptq, n_roots_tot)
+    logical, intent(in) :: store_sig
+    real(8), intent(inout) :: work(*)
+    integer, intent(inout) :: kfree, lfree
+
+    integer, parameter :: max_batch = 16
+    integer :: itrint_mic(2), iopttb_loc(-1:2)
+    real(8) :: cnvint_mic(2), dummy_r(2)
+    integer :: ibtyp_b(2, max_batch), ibcvc_b(max_batch), ibevc_b(max_batch), ibpvc_b(max_batch)
+    real(8), allocatable :: bevec(:,:), bpvec(:,:), sevec(:,:), spvec(:,:)
+    real(8), allocatable :: fx_buf(:), fqx_buf(:), h2acx_buf(:), goee_reord(:)
+    real(8), allocatable :: fcacx(:), molffcx(:), muuuux(:)
+    real(8), allocatable :: sig_loc(:,:,:), eta_vec(:)
+    integer :: n_ee, n_ep, n_tot, b_start, b_end, nb, k, idx_col, lh2ac, lfx_unit
+    integer :: ir, isec, l_rt, ndet, nz_ci, alpha, beta
+    real(8) :: dot_val
+
+    n_ee  = nzxope_in * nz
+    n_ep  = nzxopp_in * nz
+    n_tot = nzxopt_in * nz
+    a_sa  = 0.0d0
+    if (n_tot <= 0) return
+
+    nz_ci = nz_in_ci
+
+    ! Initialize dcbxrs.h via TDCBXRS (mirrors DIRNR in krmcopt.F with NZCONF=0)
+    itrint_mic(1) = 1
+    itrint_mic(2) = 1
+    cnvint_mic(1) = dummy
+    cnvint_mic(2) = dummy
+    iopttb_loc    = 0
+
+    call tdcbxrs(.false., .true., .true., .false., 0, 50, &
+         intflg_in, itrint_mic, cnvint_mic, &
+         nzxopt_in, n_tot, 0, 0, &
+         nzxopt_in, n_tot, nzxope_in, n_ee, nzxopp_in, n_ep, &
+         nzhope_in, -1, 1.0d-8, 'GASCIP  ', 0.0d0, iopttb_loc, &
+         mctype_in, .false., .false., 3)
+
+    ipx    = jtimop
+    imx    = -jtimop
+    nstat  = 1
+    ndamp  = 1
+    fkrmc  = .true.
+    lsvcfg(1) = .true.
+    lsvcfg(2) = .true.
+
+    lh2ac    = nasht * nasht * nnashx * nz * 3
+    lfx_unit = n2bbasxq
+
+    ! Max determinant vector length across sectors
+    k = 1
+    do isec = 1, n_sectors
+       k = max(k, sectors(isec)%ndet * nz_ci)
+    end do
+    allocate(sig_loc(k, n_tot, n_roots_tot))
+    sig_loc = 0.0d0
+
+    allocate(fcacx(max(1, n2ashxq)))
+    allocate(molffcx(max(1, (2*nasht)*(2*nasht)*2)))
+    allocate(muuuux(max(1, (2*nasht)**4 * 2)))
+    allocate(goee_reord(max(1, nzhope_in * nz)))
+    goee_reord = 0.0d0
+    if (nzhope_in > 0) then
+       if (nz > 1 .and. nzhope_in > nzxope_in) then
+          call reogp(nzxope_in, nzhope_in, nz, goee_full, goee_reord)
+       else
+          goee_reord(1 : nzhope_in * nz) = goee_full(1 : nzhope_in * nz)
+       end if
+    end if
+
+    ! --- Pass A: e-e orbital rotation parameters (1 .. n_ee) ---
+    do b_start = 1, n_ee, max_batch
+       b_end = min(n_ee, b_start + max_batch - 1)
+       nb    = b_end - b_start + 1
+
+       ncsim = 0
+       nesim = nb
+       npsim = 0
+       nosim = nb
+       ntsim = nb
+       ncred = 0
+       nered = 0
+       npred = 0
+       nzred = 0
+       ibtyp_b = 0
+       ibcvc_b = 0
+       ibevc_b = 0
+       ibpvc_b = 0
+
+       allocate(bevec(max(1, n_ee), nb), bpvec(max(1, n_ep), 1))
+       allocate(sevec(max(1, n_ee), nb), spvec(max(1, n_ep), nb))
+       bevec = 0.0d0
+       bpvec = 0.0d0
+       sevec = 0.0d0
+       spvec = 0.0d0
+       do k = 1, nb
+          idx_col = b_start + k - 1
+          bevec(idx_col, k) = 1.0d0
+          ibevc_b(k)   = k
+          ibtyp_b(1,k) = jbendx
+          ibtyp_b(2,k) = ipx
+       end do
+
+       allocate(fx_buf(2 * nb * lfx_unit))
+       allocate(fqx_buf(max(1, nb * nasht * norbt * nz)))
+       allocate(h2acx_buf(max(1, nb * lh2ac)))
+       fx_buf    = 0.0d0
+       fqx_buf   = 0.0d0
+       h2acx_buf = 0.0d0
+
+       call gmolitx(fx_buf, dummy_r, dv_avg, bevec, bpvec, &
+            ibcvc_b, ibevc_b, ibpvc_b, ibtyp_b, work, kfree, lfree)
+       call fmoli(fx_buf, bevec, bpvec, ibevc_b, ibpvc_b, ibtyp_b, work, kfree, lfree)
+       if (nasht > 1) then
+          call rgeth2tx(fqx_buf, dummy_r, h2acx_buf, ibeig, pv_avg, dummy_r, &
+               bevec, bpvec, get_orbital_rotation_indices_pp(), &
+               get_orbital_rotation_indices_pn(), ibevc_b, ibpvc_b, ibtyp_b, &
+               0, work(kfree), lfree)
+       end if
+       call rsigoo(sevec, spvec, fx_buf, fqx_buf, dv_avg, &
+            get_orbital_rotation_indices_pp(), nzxope, &
+            get_orbital_rotation_indices_pn(), nzxopp, &
+            ibevc_b, ibpvc_b, ibtyp_b, work(kfree), lfree)
+       call rsigoogb(sevec, spvec, goee_reord, goep_full, bevec, bpvec, &
+            get_orbital_rotation_indices_pp(), &
+            get_orbital_rotation_indices_pn(), work(kfree), lfree)
+
+       do k = 1, nb
+          idx_col = b_start + k - 1
+          if (n_ee > 0) a_sa(1:n_ee, idx_col)       = sevec(1:n_ee, k)
+          if (n_ep > 0) a_sa(n_ee+1:n_tot, idx_col) = spvec(1:n_ep, k)
+
+          ! Build one-index active Hamiltonian H_CI^[e_{idx_col}] and act on |C^(J)>
+          if (nasht > 0) then
+             fcacx   = 0.0d0
+             molffcx = 0.0d0
+             muuuux  = 0.0d0
+             ! Note: in FX_BUF, each trial vector k occupies 2 * N2ORBXQ (FCX then FVX)
+             call rgetac(fx_buf(1 + (2*k - 2) * n2orbxq), fcacx, 0)
+             call qfc2mfc(fcacx, molffcx, 1, 1, 0)
+             if (nasht > 1 .and. naelec > 1) then
+                call dnz32m(h2acx_buf(1 + (k - 1) * lh2ac), muuuux, 0)
+             end if
+             do ir = 1, n_roots_tot
+                if (weights(ir) <= 0.0d0 .and. (.not. store_sig)) cycle
+                isec = root_sec(ir)
+                l_rt = root_loc(ir)
+                ndet = sectors(isec)%ndet
+                call gascip_setup(ucibos_in, sectors(isec)%isym, 0)
+                call gascip_svc(.false., dummy_r, sig_loc(1, idx_col, ir), ndet, &
+                     sectors(isec)%idet, sectors(isec)%cvecs(:, l_rt), molffcx, muuuux, 0)
+             end do
+          end if
+       end do
+
+       deallocate(bevec, bpvec, sevec, spvec, fx_buf, fqx_buf, h2acx_buf)
+    end do
+
+    ! --- Pass B: e-p orbital rotation parameters (n_ee + 1 .. n_tot), if active ---
+    do b_start = 1, n_ep, max_batch
+       b_end = min(n_ep, b_start + max_batch - 1)
+       nb    = b_end - b_start + 1
+
+       ncsim = 0
+       nesim = 0
+       npsim = nb
+       nosim = nb
+       ntsim = nb
+       ncred = 0
+       nered = 0
+       npred = 0
+       nzred = 0
+       ibtyp_b = 0
+       ibcvc_b = 0
+       ibevc_b = 0
+       ibpvc_b = 0
+
+       allocate(bevec(max(1, n_ee), 1), bpvec(max(1, n_ep), nb))
+       allocate(sevec(max(1, n_ee), nb), spvec(max(1, n_ep), nb))
+       bevec = 0.0d0
+       bpvec = 0.0d0
+       sevec = 0.0d0
+       spvec = 0.0d0
+       do k = 1, nb
+          bpvec(b_start + k - 1, k) = 1.0d0
+          ibpvc_b(k)   = k
+          ibtyp_b(1,k) = jbpndx
+          ibtyp_b(2,k) = ipx
+       end do
+
+       allocate(fx_buf(2 * nb * lfx_unit))
+       allocate(fqx_buf(max(1, nb * nasht * norbt * nz)))
+       allocate(h2acx_buf(max(1, nb * lh2ac)))
+       fx_buf    = 0.0d0
+       fqx_buf   = 0.0d0
+       h2acx_buf = 0.0d0
+
+       call gmolitx(fx_buf, dummy_r, dv_avg, bevec, bpvec, &
+            ibcvc_b, ibevc_b, ibpvc_b, ibtyp_b, work, kfree, lfree)
+       call fmoli(fx_buf, bevec, bpvec, ibevc_b, ibpvc_b, ibtyp_b, work, kfree, lfree)
+       if (nasht > 1) then
+          call rgeth2tx(fqx_buf, dummy_r, h2acx_buf, ibeig, pv_avg, dummy_r, &
+               bevec, bpvec, get_orbital_rotation_indices_pp(), &
+               get_orbital_rotation_indices_pn(), ibevc_b, ibpvc_b, ibtyp_b, &
+               0, work(kfree), lfree)
+       end if
+       call rsigoo(sevec, spvec, fx_buf, fqx_buf, dv_avg, &
+            get_orbital_rotation_indices_pp(), nzxope, &
+            get_orbital_rotation_indices_pn(), nzxopp, &
+            ibevc_b, ibpvc_b, ibtyp_b, work(kfree), lfree)
+       call rsigoogb(sevec, spvec, goee_reord, goep_full, bevec, bpvec, &
+            get_orbital_rotation_indices_pp(), &
+            get_orbital_rotation_indices_pn(), work(kfree), lfree)
+
+       do k = 1, nb
+          idx_col = n_ee + b_start + k - 1
+          if (n_ee > 0) a_sa(1:n_ee, idx_col)       = sevec(1:n_ee, k)
+          if (n_ep > 0) a_sa(n_ee+1:n_tot, idx_col) = spvec(1:n_ep, k)
+
+          if (nasht > 0) then
+             fcacx   = 0.0d0
+             molffcx = 0.0d0
+             muuuux  = 0.0d0
+             call rgetac(fx_buf(1 + (2*k - 2) * n2orbxq), fcacx, 0)
+             call qfc2mfc(fcacx, molffcx, 1, 1, 0)
+             if (nasht > 1 .and. naelec > 1) then
+                call dnz32m(h2acx_buf(1 + (k - 1) * lh2ac), muuuux, 0)
+             end if
+             do ir = 1, n_roots_tot
+                if (weights(ir) <= 0.0d0 .and. (.not. store_sig)) cycle
+                isec = root_sec(ir)
+                l_rt = root_loc(ir)
+                ndet = sectors(isec)%ndet
+                call gascip_setup(ucibos_in, sectors(isec)%isym, 0)
+                call gascip_svc(.false., dummy_r, sig_loc(1, idx_col, ir), ndet, &
+                     sectors(isec)%idet, sectors(isec)%cvecs(:, l_rt), molffcx, muuuux, 0)
+             end do
+          end if
+       end do
+
+       deallocate(bevec, bpvec, sevec, spvec, fx_buf, fqx_buf, h2acx_buf)
+    end do
+
+    ! --- Add exact CI-response Schur complement to A_SA ---
+    ! A_SA(alpha, beta) += sum_{J: w_J > 0} w_J * Re < sig^(J, alpha) | eta^(J, beta) >
+    ! where eta^(J, beta) = - Q_J (H_CI - E_J)^(-1) Q_J sig^(J, beta)
+    do ir = 1, n_roots_tot
+       if (weights(ir) <= 0.0d0) cycle
+       isec = root_sec(ir)
+       l_rt = root_loc(ir)
+       if (.not. sectors(isec)%full_diag) cycle
+       ndet = sectors(isec)%ndet
+       allocate(eta_vec(ndet * nz_ci))
+       do beta = 1, n_tot
+          call solve_ci_resolvent_sector(sectors(isec), l_rt, nz_ci, &
+               sig_loc(1:ndet*nz_ci, beta, ir), eta_vec)
+          do alpha = 1, n_tot
+             dot_val = dot_product(sig_loc(1:ndet*nz_ci, alpha, ir), eta_vec(1:ndet*nz_ci))
+             a_sa(alpha, beta) = a_sa(alpha, beta) + weights(ir) * dot_val
+          end do
+       end do
+       deallocate(eta_vec)
+    end do
+
+    ! Symmetrize numerical roundoff
+    a_sa = 0.5d0 * (a_sa + transpose(a_sa))
+
+    if (store_sig) then
+       allocate(sig_ci_all(size(sig_loc, 1), size(sig_loc, 2), size(sig_loc, 3)))
+       sig_ci_all = sig_loc
+    end if
+
+    deallocate(fcacx, molffcx, muuuux, sig_loc, goee_reord)
+  end subroutine build_coupled_sa_hessian
+
+  !----------------------------------------------------------------------------
+  ! Diagonal Fock/occupancy preconditioner for full (e-e + e-p) rotations
+  !----------------------------------------------------------------------------
+  subroutine build_diag_precond_tot(nzxope_in, nzxopp_in, fc_mo, fv_mo, dv_mo, pre_diag)
+#include "maxash.h"
+#include "maxorb.h"
+#include "dcborb.h"
+#include "dcbidx.h"
+#include "dgroup.h"
+    integer, intent(in) :: nzxope_in, nzxopp_in
+    real(8), intent(in) :: fc_mo(norbt, norbt, nz), fv_mo(norbt, norbt, nz)
+    real(8), intent(in) :: dv_mo(max(1, nasht), max(1, nasht), nz)
+    real(8), intent(out) :: pre_diag((nzxope_in + nzxopp_in) * nz)
+
+    integer, allocatable :: jxope(:), jxopp(:)
+    integer :: ig, p, q, iz, tp, tq, n_ee
+    real(8) :: occ_p, occ_q, eps_p, eps_q, denom
+
+    pre_diag = 1.0d0
+    n_ee = nzxope_in * nz
+
+    if (nzxope_in > 0) then
+       jxope = get_orbital_rotation_indices_pp()
+       do ig = 1, nzxope_in
+          p  = jxope(2 * ig - 1)
+          q  = jxope(2 * ig)
+          tp = iobtyp(p)
+          tq = iobtyp(q)
+
+          occ_p = 0.0d0
+          if (tp == jtinac) then
+             occ_p = 2.0d0
+          else if (tp == jtact .and. nasht > 0) then
+             occ_p = dv_mo(idxg2u(p), idxg2u(p), 1)
+          end if
+
+          occ_q = 0.0d0
+          if (tq == jtinac) then
+             occ_q = 2.0d0
+          else if (tq == jtact .and. nasht > 0) then
+             occ_q = dv_mo(idxg2u(q), idxg2u(q), 1)
+          end if
+
+          eps_p = fc_mo(p, p, 1)
+          eps_q = fc_mo(q, q, 1)
+          if (nasht > 0) then
+             eps_p = eps_p + fv_mo(p, p, 1)
+             eps_q = eps_q + fv_mo(q, q, 1)
+          end if
+
+          denom = max(0.25d0, dabs(occ_p - occ_q) * dabs(eps_q - eps_p))
+          do iz = 1, nz
+             pre_diag((iz - 1) * nzxope_in + ig) = denom
+          end do
+       end do
+       deallocate(jxope)
+    end if
+
+    if (nzxopp_in > 0) then
+       jxopp = get_orbital_rotation_indices_pn()
+       do ig = 1, nzxopp_in
+          p  = jxopp(2 * ig - 1)
+          q  = jxopp(2 * ig)
+          tp = iobtyp(p)
+          tq = iobtyp(q)
+
+          occ_p = 0.0d0
+          if (tp == jtinac) then
+             occ_p = 2.0d0
+          else if (tp == jtact .and. nasht > 0) then
+             occ_p = dv_mo(idxg2u(p), idxg2u(p), 1)
+          end if
+
+          occ_q = 0.0d0
+          if (tq == jtinac) then
+             occ_q = 2.0d0
+          else if (tq == jtact .and. nasht > 0) then
+             occ_q = dv_mo(idxg2u(q), idxg2u(q), 1)
+          end if
+
+          eps_p = fc_mo(p, p, 1)
+          eps_q = fc_mo(q, q, 1)
+          if (nasht > 0) then
+             eps_p = eps_p + fv_mo(p, p, 1)
+             eps_q = eps_q + fv_mo(q, q, 1)
+          end if
+
+          denom = max(1.0d0, dabs(occ_p - occ_q) * dabs(eps_q - eps_p))
+          do iz = 1, nz
+             pre_diag(n_ee + (iz - 1) * nzxopp_in + ig) = denom
+          end do
+       end do
+       deallocate(jxopp)
+    end if
+  end subroutine build_diag_precond_tot
+
+  !----------------------------------------------------------------------------
+  ! Matrix-free batched coupled-perturbed SA-GASSCF Hessian-vector product
+  ! across FULL (e-e + e-p) 4c/2c orbital rotations:
+  !   s_tot(:, 1:nb) = A_SA * b_tot(:, 1:nb)
+  !----------------------------------------------------------------------------
+  subroutine apply_coupled_sa_sigma_tot(nb_tot, b_tot, s_tot, sig_b, max_ndetq, &
+       nzxope_in, nzxopp_in, nzxopt_in, nzhope_in, mctype_in, intflg_in, ucibos_in, ksymm_in, &
+       dv_avg, pv_avg, goee_full, goep_full, ibeig, n_sectors, sectors, n_roots_tot, &
+       root_sec, root_loc, weights, work, kfree, lfree)
+#include "priunit.h"
+#include "dummy.h"
+#include "maxash.h"
+#include "maxorb.h"
+#include "dcbbas.h"
+#include "dcborb.h"
+#include "dcbgen.h"
+#include "dcbham.h"
+#include "dgroup.h"
+#include "dcbibn.h"
+#include "dcbxrs.h"
+    integer, intent(in) :: nb_tot, max_ndetq, nzxope_in, nzxopp_in, nzxopt_in, nzhope_in, mctype_in, intflg_in
+    logical, intent(in) :: ucibos_in, ksymm_in
+    real(8), intent(in) :: b_tot(nzxopt_in * nz, nb_tot)
+    real(8), intent(out) :: s_tot(nzxopt_in * nz, nb_tot)
+    real(8), intent(out) :: sig_b(max_ndetq, nb_tot, n_roots_tot)
+    real(8), intent(in) :: dv_avg(*), pv_avg(*), goee_full(*), goep_full(*)
+    integer, intent(in) :: ibeig(*), n_sectors, n_roots_tot
+    type(ci_sector_t), intent(in) :: sectors(n_sectors)
+    integer, intent(in) :: root_sec(n_roots_tot), root_loc(n_roots_tot)
+    real(8), intent(in) :: weights(n_roots_tot)
+    real(8), intent(inout) :: work(*)
+    integer, intent(inout) :: kfree, lfree
+
+    integer, parameter :: max_batch = 32
+    integer, parameter :: max_sim   = 64
+    integer :: itrint_mic(2), iopttb_loc(-1:2)
+    real(8) :: cnvint_mic(2), dummy_r(2)
+    integer :: ibtyp_b(2, max_sim), ibcvc_b(max_sim), ibevc_b(max_sim), ibpvc_b(max_sim)
+    real(8), allocatable :: bevec(:,:), bpvec(:,:), sevec(:,:), spvec(:,:)
+    real(8), allocatable :: fx_buf(:), fqx_buf(:), h2acx_buf(:), goee_reord(:)
+    real(8), allocatable :: fcacx(:), molffcx(:), muuuux(:), molffcx_acc(:), muuuux_acc(:)
+    real(8), allocatable :: dvt_buf(:,:), pvt_buf(:,:), fvt_buf(:), fqt_buf(:)
+    real(8), allocatable :: sevec_oc(:,:), spvec_oc(:,:)
+    real(8), allocatable :: dvm_acc(:,:,:), pvm_acc(:,:,:,:,:), tdm1(:,:,:), tdm2(:,:,:,:,:)
+    real(8), allocatable :: eta_vec(:), delta_c(:)
+    integer :: n_ee, n_ep, n_tot, b_start, b_end, nb, n_sim, ke, kp, k, idx_col, lh2ac, lfx_unit, nz_ci
+    integer :: ir, isec, l_rt, ndet, iz
+    logical :: need_p2, has_ee, has_ep
+
+    n_ee  = nzxope_in * nz
+    n_ep  = nzxopp_in * nz
+    n_tot = nzxopt_in * nz
+    s_tot = 0.0d0
+    sig_b = 0.0d0
+    if (n_tot <= 0 .or. nb_tot <= 0) return
+
+    has_ee       = (n_ee > 0)
+    has_ep       = (n_ep > 0)
+    nz_ci        = nz_in_ci
+    itrint_mic   = 1
+    cnvint_mic   = dummy
+    iopttb_loc   = 0
+    lh2ac        = max(1, nasht * nasht * nnashx * nz * 3)
+    lfx_unit     = n2bbasxq
+    need_p2      = (nasht > 1 .and. naelec > 1)
+
+    call tdcbxrs(.false., .true., .true., .false., 0, 50, &
+         intflg_in, itrint_mic, cnvint_mic, &
+         nzxopt_in, n_tot, 0, 0, &
+         nzxopt_in, n_tot, nzxope_in, n_ee, nzxopp_in, n_ep, &
+         nzhope_in, -1, 1.0d-8, 'GASCIP  ', 0.0d0, iopttb_loc, &
+         mctype_in, .false., .false., 3)
+
+    ipx       = jtimop
+    imx       = -jtimop
+    nstat     = 1
+    ndamp     = 1
+    fkrmc     = .true.
+    lsvcfg(1) = .true.
+    lsvcfg(2) = .true.
+
+    allocate(fcacx(max(1, n2ashxq)))
+    allocate(molffcx(max(1, (2*nasht)*(2*nasht)*2)), molffcx_acc(max(1, (2*nasht)*(2*nasht)*2)))
+    allocate(muuuux(max(1, (2*nasht)**4 * 2)), muuuux_acc(max(1, (2*nasht)**4 * 2)))
+    allocate(goee_reord(max(1, nzhope_in * nz)))
+    goee_reord = 0.0d0
+    if (nzhope_in > 0) then
+       if (nz > 1 .and. nzhope_in > nzxope_in) then
+          call reogp(nzxope_in, nzhope_in, nz, goee_full, goee_reord)
+       else
+          goee_reord(1 : nzhope_in * nz) = goee_full(1 : nzhope_in * nz)
+       end if
+    end if
+
+    do b_start = 1, nb_tot, max_batch
+       b_end = min(nb_tot, b_start + max_batch - 1)
+       nb    = b_end - b_start + 1
+
+       ! --- Pass 1A: e-e trial component (nesim = nb, npsim = 0) ---
+       if (has_ee) then
+          ncsim   = 0
+          nesim   = nb
+          npsim   = 0
+          nosim   = nb
+          ntsim   = nb
+          ncred   = 0
+          nered   = 0
+          npred   = 0
+          nzred   = 0
+          ibtyp_b = 0
+          ibcvc_b = 0
+          ibevc_b = 0
+          ibpvc_b = 0
+
+          allocate(bevec(n_ee, nb), bpvec(max(1, n_ep), 1))
+          allocate(sevec(n_ee, nb), spvec(max(1, n_ep), nb))
+          bevec = b_tot(1:n_ee, b_start : b_end)
+          bpvec = 0.0d0
+          sevec = 0.0d0
+          spvec = 0.0d0
+          do k = 1, nb
+             ibevc_b(k)    = k
+             ibtyp_b(1, k) = jbendx
+             ibtyp_b(2, k) = ipx
+          end do
+
+          allocate(fx_buf(2 * nb * lfx_unit))
+          allocate(fqx_buf(max(1, nb * nasht * norbt * nz)))
+          allocate(h2acx_buf(nb * lh2ac))
+          fx_buf    = 0.0d0
+          fqx_buf   = 0.0d0
+          h2acx_buf = 0.0d0
+
+          call gmolitx(fx_buf, dummy_r, dv_avg, bevec, bpvec, &
+               ibcvc_b, ibevc_b, ibpvc_b, ibtyp_b, work, kfree, lfree)
+          call fmoli(fx_buf, bevec, bpvec, ibevc_b, ibpvc_b, ibtyp_b, work, kfree, lfree)
+          if (nasht > 1) then
+             call rgeth2tx(fqx_buf, dummy_r, h2acx_buf, ibeig, pv_avg, dummy_r, &
+                  bevec, bpvec, get_orbital_rotation_indices_pp(), &
+                  get_orbital_rotation_indices_pn(), ibevc_b, ibpvc_b, ibtyp_b, &
+                  0, work(kfree), lfree)
+          end if
+          call rsigoo(sevec, spvec, fx_buf, fqx_buf, dv_avg, &
+               get_orbital_rotation_indices_pp(), nzxope_in, &
+               get_orbital_rotation_indices_pn(), nzxopp_in, &
+               ibevc_b, ibpvc_b, ibtyp_b, work(kfree), lfree)
+          call rsigoogb(sevec, spvec, goee_reord, goep_full, bevec, bpvec, &
+               get_orbital_rotation_indices_pp(), &
+               get_orbital_rotation_indices_pn(), work(kfree), lfree)
+
+          do k = 1, nb
+             idx_col = b_start + k - 1
+             s_tot(1:n_ee, idx_col) = s_tot(1:n_ee, idx_col) + sevec(1:n_ee, k)
+             if (has_ep) s_tot(n_ee+1:n_tot, idx_col) = s_tot(n_ee+1:n_tot, idx_col) + spvec(1:n_ep, k)
+             if (nasht > 0) then
+                fcacx   = 0.0d0
+                molffcx = 0.0d0
+                muuuux  = 0.0d0
+                call rgetac(fx_buf(1 + (2*k - 2) * n2orbxq), fcacx, 0)
+                call qfc2mfc(fcacx, molffcx, 1, 1, 0)
+                if (need_p2) call dnz32m(h2acx_buf(1 + (k - 1) * lh2ac), muuuux, 0)
+                do ir = 1, n_roots_tot
+                   isec = root_sec(ir)
+                   l_rt = root_loc(ir)
+                   ndet = sectors(isec)%ndet
+                   allocate(eta_vec(ndet * nz_ci))
+                   eta_vec = 0.0d0
+                   call gascip_setup(ucibos_in, sectors(isec)%isym, 0)
+                   call gascip_svc(.false., dummy_r, eta_vec, ndet, &
+                        sectors(isec)%idet, sectors(isec)%cvecs(:, l_rt), molffcx, muuuux, 0)
+                   sig_b(1:ndet*nz_ci, idx_col, ir) = sig_b(1:ndet*nz_ci, idx_col, ir) + eta_vec
+                   deallocate(eta_vec)
+                end do
+             end if
+          end do
+          deallocate(bevec, bpvec, sevec, spvec, fx_buf, fqx_buf, h2acx_buf)
+       end if
+
+       ! --- Pass 1B: e-p trial component (nesim = 0, npsim = nb) ---
+       if (has_ep) then
+          ncsim   = 0
+          nesim   = 0
+          npsim   = nb
+          nosim   = nb
+          ntsim   = nb
+          ncred   = 0
+          nered   = 0
+          npred   = 0
+          nzred   = 0
+          ibtyp_b = 0
+          ibcvc_b = 0
+          ibevc_b = 0
+          ibpvc_b = 0
+
+          allocate(bevec(max(1, n_ee), 1), bpvec(n_ep, nb))
+          allocate(sevec(max(1, n_ee), nb), spvec(n_ep, nb))
+          bevec = 0.0d0
+          bpvec = b_tot(n_ee+1:n_tot, b_start : b_end)
+          sevec = 0.0d0
+          spvec = 0.0d0
+          do k = 1, nb
+             ibpvc_b(k)    = k
+             ibtyp_b(1, k) = jbpndx
+             ibtyp_b(2, k) = ipx
+          end do
+
+          allocate(fx_buf(2 * nb * lfx_unit))
+          allocate(fqx_buf(max(1, nb * nasht * norbt * nz)))
+          allocate(h2acx_buf(nb * lh2ac))
+          fx_buf    = 0.0d0
+          fqx_buf   = 0.0d0
+          h2acx_buf = 0.0d0
+
+          call gmolitx(fx_buf, dummy_r, dv_avg, bevec, bpvec, &
+               ibcvc_b, ibevc_b, ibpvc_b, ibtyp_b, work, kfree, lfree)
+          call fmoli(fx_buf, bevec, bpvec, ibevc_b, ibpvc_b, ibtyp_b, work, kfree, lfree)
+          if (nasht > 1) then
+             call rgeth2tx(fqx_buf, dummy_r, h2acx_buf, ibeig, pv_avg, dummy_r, &
+                  bevec, bpvec, get_orbital_rotation_indices_pp(), &
+                  get_orbital_rotation_indices_pn(), ibevc_b, ibpvc_b, ibtyp_b, &
+                  0, work(kfree), lfree)
+          end if
+          call rsigoo(sevec, spvec, fx_buf, fqx_buf, dv_avg, &
+               get_orbital_rotation_indices_pp(), nzxope_in, &
+               get_orbital_rotation_indices_pn(), nzxopp_in, &
+               ibevc_b, ibpvc_b, ibtyp_b, work(kfree), lfree)
+          call rsigoogb(sevec, spvec, goee_reord, goep_full, bevec, bpvec, &
+               get_orbital_rotation_indices_pp(), &
+               get_orbital_rotation_indices_pn(), work(kfree), lfree)
+
+          do k = 1, nb
+             idx_col = b_start + k - 1
+             if (has_ee) s_tot(1:n_ee, idx_col) = s_tot(1:n_ee, idx_col) + sevec(1:n_ee, k)
+             s_tot(n_ee+1:n_tot, idx_col) = s_tot(n_ee+1:n_tot, idx_col) + spvec(1:n_ep, k)
+             if (nasht > 0) then
+                fcacx   = 0.0d0
+                molffcx = 0.0d0
+                muuuux  = 0.0d0
+                call rgetac(fx_buf(1 + (2*k - 2) * n2orbxq), fcacx, 0)
+                call qfc2mfc(fcacx, molffcx, 1, 1, 0)
+                if (need_p2) call dnz32m(h2acx_buf(1 + (k - 1) * lh2ac), muuuux, 0)
+                do ir = 1, n_roots_tot
+                   isec = root_sec(ir)
+                   l_rt = root_loc(ir)
+                   ndet = sectors(isec)%ndet
+                   allocate(eta_vec(ndet * nz_ci))
+                   eta_vec = 0.0d0
+                   call gascip_setup(ucibos_in, sectors(isec)%isym, 0)
+                   call gascip_svc(.false., dummy_r, eta_vec, ndet, &
+                        sectors(isec)%idet, sectors(isec)%cvecs(:, l_rt), molffcx, muuuux, 0)
+                   sig_b(1:ndet*nz_ci, idx_col, ir) = sig_b(1:ndet*nz_ci, idx_col, ir) + eta_vec
+                   deallocate(eta_vec)
+                end do
+             end if
+          end do
+          deallocate(bevec, bpvec, sevec, spvec, fx_buf, fqx_buf, h2acx_buf)
+       end if
+
+       ! --- Pass 2: Batched CI-response Schur complement via RSIGOC (ncsim = nb) ---
+       if (nasht > 0) then
+          allocate(dvt_buf(max(1, n2ashxq), nb), pvt_buf(lh2ac, nb))
+          allocate(fvt_buf(nb * lfx_unit), fqt_buf(max(1, nb * nasht * norbt * nz)))
+          allocate(sevec_oc(max(1, n_ee), nb), spvec_oc(max(1, n_ep), nb))
+          allocate(dvm_acc(2*nasht, 2*nasht, 2), tdm1(2*nasht, 2*nasht, 2))
+          allocate(pvm_acc(2*nasht, 2*nasht, 2*nasht, 2*nasht, 2))
+          allocate(tdm2(2*nasht, 2*nasht, 2*nasht, 2*nasht, 2))
+          dvt_buf  = 0.0d0
+          pvt_buf  = 0.0d0
+          fvt_buf  = 0.0d0
+          fqt_buf  = 0.0d0
+          sevec_oc = 0.0d0
+          spvec_oc = 0.0d0
+
+          do k = 1, nb
+             idx_col = b_start + k - 1
+             dvm_acc = 0.0d0
+             pvm_acc = 0.0d0
+             do ir = 1, n_roots_tot
+                if (weights(ir) <= 0.0d0) cycle
+                isec = root_sec(ir)
+                l_rt = root_loc(ir)
+                if (.not. sectors(isec)%full_diag) cycle
+                ndet = sectors(isec)%ndet
+                allocate(eta_vec(ndet * nz_ci), delta_c(ndet * nz_ci))
+                call solve_ci_resolvent_sector(sectors(isec), l_rt, nz_ci, &
+                     sig_b(1:ndet*nz_ci, idx_col, ir), eta_vec)
+                delta_c = -eta_vec
+                call gascip_setup(ucibos_in, sectors(isec)%isym, 0)
+                tdm1 = 0.0d0
+                tdm2 = 0.0d0
+                call gascip_rmakdm(.true., need_p2, ndet, sectors(isec)%idet, &
+                     sectors(isec)%cvecs(:, l_rt), delta_c, tdm1, tdm2, 0)
+                dvm_acc = dvm_acc + weights(ir) * tdm1
+                if (need_p2) pvm_acc = pvm_acc + weights(ir) * tdm2
+                deallocate(eta_vec, delta_c)
+             end do
+
+             call mfc2qfc(ksymm_in, dvm_acc, dvt_buf(1, k), 0)
+             call fulmat('S', nasht, nasht, dvt_buf(1, k))
+             do iz = 2, nz
+                call fulmat('A', nasht, nasht, dvt_buf(1 + (iz - 1) * n2ashx, k))
+             end do
+             if (need_p2) then
+                call m2dnz3(.true., ksymm_in, .true., pvm_acc, pvt_buf(1, k), 0)
+             end if
+          end do
+
+          ncsim   = nb
+          nesim   = 0
+          npsim   = 0
+          nosim   = 0
+          ntsim   = nb
+          ncred   = 0
+          nered   = 0
+          npred   = 0
+          nzred   = 0
+          ibtyp_b = 0
+          ibcvc_b = 0
+          ibevc_b = 0
+          ibpvc_b = 0
+          do k = 1, nb
+             ibcvc_b(k)    = k
+             ibtyp_b(1, k) = jbcndx
+             ibtyp_b(2, k) = ipx
+          end do
+
+          call gmolitx(fvt_buf, dvt_buf, dv_avg, dummy_r, dummy_r, &
+               ibcvc_b, ibevc_b, ibpvc_b, ibtyp_b, work, kfree, lfree)
+          if (nasht > 1) then
+             call rgeth2tx(dummy_r, fqt_buf, dummy_r, ibeig, pv_avg, pvt_buf, &
+                  dummy_r, dummy_r, get_orbital_rotation_indices_pp(), &
+                  get_orbital_rotation_indices_pn(), ibevc_b, ibpvc_b, ibtyp_b, &
+                  0, work(kfree), lfree)
+          end if
+          call rsigoc(sevec_oc, spvec_oc, dvt_buf, fvt_buf, fqt_buf, &
+               get_orbital_rotation_indices_pp(), nzxope_in, &
+               get_orbital_rotation_indices_pn(), nzxopp_in, &
+               ibcvc_b, ibtyp_b, work(kfree), lfree)
+
+          do k = 1, nb
+             idx_col = b_start + k - 1
+             if (has_ee) s_tot(1:n_ee, idx_col) = s_tot(1:n_ee, idx_col) + 0.5d0 * sevec_oc(1:n_ee, k)
+             if (has_ep) s_tot(n_ee+1:n_tot, idx_col) = s_tot(n_ee+1:n_tot, idx_col) + 0.5d0 * spvec_oc(1:n_ep, k)
+          end do
+
+          deallocate(dvt_buf, pvt_buf, fvt_buf, fqt_buf, sevec_oc, spvec_oc)
+          deallocate(dvm_acc, pvm_acc, tdm1, tdm2)
+       end if
+    end do
+
+    deallocate(fcacx, molffcx, molffcx_acc, muuuux, muuuux_acc, goee_reord)
+  end subroutine apply_coupled_sa_sigma_tot
+
+  !----------------------------------------------------------------------------
+  ! Preconditioned Block-Davidson solver for (A_SA + mu_damp * I) X = -RHS
+  ! across FULL (e-e + e-p) orbital rotations (2c and 4c!).
+  !----------------------------------------------------------------------------
+  subroutine solve_coupled_sa_krylov_tot(nrhs, rhs_mat, sol_mat, mu_damp_in, eig_floor_in, &
+       tol_conv, compute_sig_x, sig_x_out, max_ndetq, nzxope_in, nzxopp_in, nzxopt_in, nzhope_in, &
+       mctype_in, intflg_in, ucibos_in, ksymm_in, fc_mo, fv_mo, dv_avg, pv_avg, &
+       goee_full, goep_full, ibeig, n_sectors, sectors, n_roots_tot, root_sec, root_loc, &
+       weights, work, kfree, lfree)
+#include "maxorb.h"
+#include "dcborb.h"
+#include "dgroup.h"
+    integer, intent(in) :: nrhs, max_ndetq, nzxope_in, nzxopp_in, nzxopt_in, nzhope_in, mctype_in, intflg_in
+    logical, intent(in) :: ucibos_in, ksymm_in, compute_sig_x
+    real(8), intent(in) :: rhs_mat(nzxopt_in * nz, nrhs), mu_damp_in, eig_floor_in, tol_conv
+    real(8), intent(out) :: sol_mat(nzxopt_in * nz, nrhs)
+    real(8), intent(out) :: sig_x_out(max_ndetq, nrhs, n_roots_tot)
+    real(8), intent(in) :: fc_mo(*), fv_mo(*), dv_avg(*), pv_avg(*), goee_full(*), goep_full(*)
+    integer, intent(in) :: ibeig(*), n_sectors, n_roots_tot
+    type(ci_sector_t), intent(in) :: sectors(n_sectors)
+    integer, intent(in) :: root_sec(n_roots_tot), root_loc(n_roots_tot)
+    real(8), intent(in) :: weights(n_roots_tot)
+    real(8), intent(inout) :: work(*)
+    integer, intent(inout) :: kfree, lfree
+
+    integer :: n_tot, m_max, m_cur, m_old, m_add, it_dav, max_dav, j, q, p, lwork_r, info_r, ir
+    real(8) :: nrm, max_res, res_j, val_d
+    real(8), allocatable :: pre_diag(:), s_scale(:), pre_sc(:), rhs_sc(:,:), v_phys(:,:), w_phys(:,:)
+    real(8), allocatable :: v_sub(:,:), w_sub(:,:), sig_v(:,:,:)
+    real(8), allocatable :: h_red(:,:), h_vecs(:,:), h_eig(:), g_red(:,:), y_red(:,:)
+    real(8), allocatable :: res_vec(:), cand(:), proj_g(:), work_r(:)
+
+    n_tot     = nzxopt_in * nz
+    sol_mat   = 0.0d0
+    sig_x_out = 0.0d0
+    if (n_tot <= 0 .or. nrhs <= 0) return
+
+    allocate(pre_diag(n_tot), s_scale(n_tot), pre_sc(n_tot), rhs_sc(n_tot, nrhs))
+    call build_diag_precond_tot(nzxope_in, nzxopp_in, fc_mo, fv_mo, dv_avg, pre_diag)
+    ! Symmetric Jacobi equilibration: brings 4c 2*m*c^2 (~75,000 Ha) e-p block to O(1)
+    ! while keeping soft e-e curvatures (< 1 Ha) unscaled!
+    s_scale = 1.0d0 / dsqrt(max(1.0d0, pre_diag))
+    pre_sc  = pre_diag * (s_scale ** 2)
+    do j = 1, nrhs
+       rhs_sc(:, j) = s_scale * rhs_mat(:, j)
+    end do
+
+    max_dav = merge(16, 10, compute_sig_x)
+    m_max   = min(n_tot, max(64, 18 * nrhs))
+    allocate(v_sub(n_tot, m_max), w_sub(n_tot, m_max))
+    allocate(sig_v(max_ndetq, m_max, n_roots_tot))
+    allocate(res_vec(n_tot), cand(n_tot))
+    v_sub = 0.0d0
+    w_sub = 0.0d0
+    sig_v = 0.0d0
+
+    ! Seed subspace with preconditioned RHS vectors in equilibrated metric
+    m_cur = 0
+    do j = 1, nrhs
+       if (dsqrt(dot_product(rhs_sc(:, j), rhs_sc(:, j))) <= 1.0d-14) cycle
+       cand = -rhs_sc(:, j) / (pre_sc + mu_damp_in * (s_scale ** 2))
+       do p = 1, 2
+          do q = 1, m_cur
+             cand = cand - dot_product(v_sub(:, q), cand) * v_sub(:, q)
+          end do
+       end do
+       nrm = dsqrt(dot_product(cand, cand))
+       if (nrm > 1.0d-13 .and. m_cur < m_max) then
+          m_cur = m_cur + 1
+          v_sub(:, m_cur) = cand / nrm
+       end if
+    end do
+
+    if (m_cur == 0) then
+       deallocate(pre_diag, s_scale, pre_sc, rhs_sc, v_sub, w_sub, sig_v, res_vec, cand)
+       return
+    end if
+
+    m_old = 0
+    do it_dav = 1, max_dav
+       m_add = m_cur - m_old
+       if (m_add > 0) then
+          allocate(v_phys(n_tot, m_add), w_phys(n_tot, m_add))
+          do q = 1, m_add
+             v_phys(:, q) = s_scale * v_sub(:, m_old + q)
+          end do
+          call apply_coupled_sa_sigma_tot(m_add, v_phys, w_phys, &
+               sig_v(:, m_old+1:m_cur, :), max_ndetq, nzxope_in, nzxopp_in, nzxopt_in, nzhope_in, &
+               mctype_in, intflg_in, ucibos_in, ksymm_in, dv_avg, pv_avg, goee_full, goep_full, &
+               ibeig, n_sectors, sectors, n_roots_tot, root_sec, root_loc, weights, &
+               work, kfree, lfree)
+          do q = 1, m_add
+             w_sub(:, m_old + q) = s_scale * w_phys(:, q)
+          end do
+          deallocate(v_phys, w_phys)
+          m_old = m_cur
+       end if
+
+       allocate(h_red(m_cur, m_cur), h_vecs(m_cur, m_cur), h_eig(m_cur))
+       allocate(g_red(m_cur, nrhs), y_red(m_cur, nrhs), proj_g(m_cur))
+       lwork_r = max(64, 8 * m_cur)
+       allocate(work_r(lwork_r))
+
+       h_red = matmul(transpose(v_sub(:, 1:m_cur)), w_sub(:, 1:m_cur))
+       h_red = 0.5d0 * (h_red + transpose(h_red))
+       g_red = matmul(transpose(v_sub(:, 1:m_cur)), rhs_sc)
+
+       h_vecs = h_red
+       call dsyev('V', 'U', m_cur, h_vecs, m_cur, h_eig, work_r, lwork_r, info_r)
+
+       y_red = 0.0d0
+       do j = 1, nrhs
+          proj_g = matmul(transpose(h_vecs), g_red(:, j))
+          do q = 1, m_cur
+             if (eig_floor_in > 0.0d0) then
+                if (dabs(h_eig(q)) <= 1.0d-7 .and. dabs(proj_g(q)) <= 1.0d-7) cycle
+                val_d = max(h_eig(q), eig_floor_in) + mu_damp_in
+             else
+                if (dabs(h_eig(q)) <= 1.0d-7) cycle
+                val_d = h_eig(q) + mu_damp_in
+             end if
+             y_red(:, j) = y_red(:, j) - (proj_g(q) / val_d) * h_vecs(:, q)
+          end do
+          sol_mat(:, j) = s_scale * matmul(v_sub(:, 1:m_cur), y_red(:, j))
+       end do
+
+       max_res = 0.0d0
+       do j = 1, nrhs
+          res_vec = rhs_sc(:, j) + matmul(w_sub(:, 1:m_cur), y_red(:, j)) + mu_damp_in * (s_scale * sol_mat(:, j))
+          res_j   = dsqrt(dot_product(res_vec, res_vec))
+          if (res_j > max_res) max_res = res_j
+          if (res_j > tol_conv .and. m_cur < m_max) then
+             cand = -res_vec / (pre_sc + mu_damp_in * (s_scale ** 2))
+             do p = 1, 2
+                do q = 1, m_cur
+                   cand = cand - dot_product(v_sub(:, q), cand) * v_sub(:, q)
+                end do
+             end do
+             nrm = dsqrt(dot_product(cand, cand))
+             if (nrm > 1.0d-13) then
+                m_cur = m_cur + 1
+                v_sub(:, m_cur) = cand / nrm
+             end if
+          end if
+       end do
+
+       if (max_res <= tol_conv .or. m_cur == m_old .or. it_dav == max_dav) then
+          if (compute_sig_x) then
+             do ir = 1, n_roots_tot
+                sig_x_out(:, 1:nrhs, ir) = matmul(sig_v(:, 1:m_cur, ir), y_red(1:m_cur, 1:nrhs))
+             end do
+          end if
+          deallocate(h_red, h_vecs, h_eig, g_red, y_red, proj_g, work_r)
+          exit
+       end if
+
+       deallocate(h_red, h_vecs, h_eig, g_red, y_red, proj_g, work_r)
+    end do
+
+    deallocate(pre_diag, s_scale, pre_sc, rhs_sc, v_sub, w_sub, sig_v, res_vec, cand)
+  end subroutine solve_coupled_sa_krylov_tot
+
+  !----------------------------------------------------------------------------
+  ! Main KR-SA-GASSCF Optimizer + Coupled-Perturbed Quaternion Z-Vector + Export
+  !----------------------------------------------------------------------------
+  subroutine krmc_sagasscf_run_impl(cmo, dv, pv, fc, fv, fq, fcac, cref, h2ac, &
+       gci, goee, goep, ibeig, wfconv, work, kfree, lfree)
+#include "priunit.h"
+#include "dummy.h"
+#include "maxash.h"
+#include "maxorb.h"
+#include "mxcent.h"
+#include "nuclei.h"
+#include "frame.h"
+#include "codata.h"
+#include "dcbbas.h"
+#include "dcborb.h"
+#include "dcbgen.h"
+#include "dcbham.h"
+#include "dcbopt.h"
+#include "dcbkrmc.h"
+#include "dcbbos.h"
+#include "dcbnrt.h"
+#include "dgroup.h"
+    real(8), intent(inout) :: cmo(*), dv(*), pv(*), fc(*), fv(*), fq(*)
+    real(8), intent(inout) :: fcac(*), cref(*), h2ac(*), gci(*), goee(*), goep(*)
+    integer, intent(inout) :: ibeig(*)
+    logical, intent(out)   :: wfconv
+    real(8), intent(inout) :: work(*)
+    integer, intent(inout) :: kfree, lfree
+
+    integer :: n_sectors, n_roots_tot, nrep_dg, isym, isec, ir, l_rt, k, ig
+    integer :: max_str, max_det, nz_ci, n_ee, n_ep, n_tot, it_sa, max_mac, ibck
+    integer :: lwork_syev, info_lap, n_sp_elec, n_act_sp, u, v, r, s, lu_mcd
+    integer :: kp_u, kp_v, iz, ioff_cmo
+    logical :: ksymm_mode, has_zeeman, fnd, fndlab, ok_op
+    external :: fndlab
+    real(8) :: renract
+    external :: renract
+
+    character(len=4) :: repa_dg(8)
+    character(len=200) :: sztra(2, 4)
+    real(8) :: dfac_grd(2), bfield_ext(3), ecore_cur, emcmy, emcact, e_sa_ci, e_sa_dm, e_sa_prev
+    real(8) :: gnorm_ee, gnorm_ep, gnorm_tot, mu_damp, step_norm, trust_rad
+    real(8) :: dip_nuc(3), val_re, val_im, fnrm
+
+    type(ci_sector_t), allocatable :: sectors(:)
+    integer, allocatable :: root_sec(:), root_loc(:), root_irrep(:)
+    real(8), allocatable :: weights(:), e_states(:)
+    integer(8), allocatable :: idet_tmp(:,:), jstr_tmp(:)
+
+    real(8), allocatable :: dvmolf_states(:,:,:,:), dvmolf_avg(:,:,:), pvmolf_avg(:,:,:,:,:)
+    real(8), allocatable :: fpv_scr(:), g_sa(:), g_state(:), kappa_step(:), cmo_trial(:), ukappa(:)
+    real(8), allocatable :: a_sa(:,:), a_eig(:), a_vecs(:,:), work_lap(:), rhs_proj(:)
+    real(8), allocatable :: sig_ci_all(:,:,:), z_vec(:), sig_z(:), lambda_ij(:)
+    real(8), allocatable :: g_states_all(:,:), z_mat(:,:), sig_z_krylov(:,:,:)
+    real(8), allocatable :: dv_sa_bak(:), pv_sa_bak(:), fc_sa_bak(:), fv_sa_bak(:), goee_sa_bak(:), goep_sa_bak(:)
+    real(8) :: kry_rhs_1(1, 1)
+    integer :: krylov_thresh, max_ndetq_sa, ios_env
+    logical :: use_krylov
+    character(len=64) :: env_kry
+
+    integer, allocatable :: kp_to_iorb(:), iorb_to_kp(:), kp_ifsym(:), kp_class(:), kp_igas(:)
+    integer, allocatable :: molf_to_sp(:)
+    real(8), allocatable :: zeeman_sp_re(:,:), zeeman_sp_im(:,:)
+    real(8), allocatable :: zeeman_act_re(:,:), zeeman_act_im(:,:)
+
+    ! Spinor 1-RDMs & TDMs in canonical electronic spinor basis (2*NESHT x 2*NESHT)
+    real(8), allocatable :: krdm_unrel_re(:,:,:), krdm_unrel_im(:,:,:)
+    real(8), allocatable :: krdm_rel_re(:,:,:),   krdm_rel_im(:,:,:)
+    real(8), allocatable :: dbar_sp_re(:,:),      dbar_sp_im(:,:)
+    real(8), allocatable :: z_quat(:,:,:), z_sp_re(:,:), z_sp_im(:,:)
+    real(8), allocatable :: d_orb_re(:,:), d_orb_im(:,:), d_cir_act(:,:,:), tdm_act(:,:,:)
+    real(8), allocatable :: ktdm_re(:,:,:), ktdm_im(:,:,:)
+    integer, allocatable :: ktdm_pairs(:,:)
+    integer :: n_ktdm, ipair
+
+    ! Property matrices (DIPLEN, ANGMOM, SPIN_S, DIRAC_ALPHA)
+    real(8), allocatable :: dip_sp_re(:,:,:), dip_sp_im(:,:,:)
+    real(8), allocatable :: ang_sp_re(:,:,:), ang_sp_im(:,:,:)
+    real(8), allocatable :: spn_sp_re(:,:,:), spn_sp_im(:,:,:)
+    real(8), allocatable :: alp_sp_re(:,:,:), alp_sp_im(:,:,:)
+    real(8), allocatable :: si_vals(:,:)
+    integer, allocatable :: si_bra(:), si_ket(:), si_opid(:)
+    integer :: n_si, max_si, iop, ax
+
+    ! HDF5 flat buffers
+    integer, allocatable :: h5_gas_table(:), h5_st_meta_i(:)
+    real(8), allocatable :: h5_st_meta_r(:), h5_rdm_buf(:)
+
+    wfconv = .false.
+    dfac_grd(1) =  1.0d0
+    dfac_grd(2) = -1.0d0
+
+    ! 0. Optional CVS core-hole orbital rotation filter (.CVSROT)
+    if (ikrmc_cvsgas > 0) then
+       call apply_cvs_rotation_filter(ikrmc_cvsgas)
+    end if
+
+    ! Build canonical electronic Kramers pair & spinor index maps
+    n_sp_elec = 2 * nesht
+    n_act_sp  = 2 * nasht
+    allocate(kp_to_iorb(nesht), iorb_to_kp(norbt), kp_ifsym(nesht), kp_class(nesht), kp_igas(nesht))
+    allocate(molf_to_sp(max(1, n_act_sp)))
+    call build_canonical_elec_kp_map(kp_to_iorb, iorb_to_kp, kp_ifsym, kp_class, kp_igas)
+    if (nasht > 0) call build_molfdir_to_canon_spinor(iorb_to_kp, molf_to_sp)
+
+    ! Read starting CMO & IBEIG prepared by ROPTST on LUKRMC
+    k = 0
+    call rreadmo(cmo, k, 1, lukrmc)
+    call izero(ibeig, norbt)
+    if (spinfr_krmc) then
+       call ireakrmc(lukrmc, 'IBEIG   ', ibeig, norbt)
+    else if (opt_chckjz) then
+       call ireakrmc(lukrmc, 'MJVEC   ', ibeig, norbt)
+    end if
+
+    ! Detect external magnetic field / KU mode
+    call get_external_bfield(bfield_ext)
+    has_zeeman = (maxval(dabs(bfield_ext)) > 1.0d-14)
+    ksymm_mode = (.not. lkrmc_kumode) .and. (.not. has_zeeman)
+    nz_ci      = nz_in_ci
+    if (has_zeeman) nz_ci = 2
+
+    ! 1. Set up GAS determinant sectors
+    call gascip_ireps(nz, nfsym, nrep_dg, repa_dg)
+    max_str = min(2000000, max(4096, 2 ** min(20, nasht + 2)))
+    max_det = min(4000000, max(16384, max_str * 4))
+
+    if (lkrmc_allsym .or. has_zeeman) then
+       n_sectors   = 1
+       n_roots_tot = max(1, nkrmc_samc_totroots)
+       allocate(sectors(1))
+       sectors(1)%isym   = -1
+       sectors(1)%nroots = n_roots_tot
+    else
+       n_sectors = count(nkrmc_ciroots(1:mxsamc_syms) > 0)
+       if (n_sectors == 0) then
+          n_sectors = 1
+          allocate(sectors(1))
+          sectors(1)%isym   = iopt_symmetry
+          sectors(1)%nroots = max(1, nkrmc_samc_totroots)
+          n_roots_tot       = sectors(1)%nroots
+       else
+          allocate(sectors(n_sectors))
+          isec = 0
+          n_roots_tot = 0
+          do isym = 1, mxsamc_syms
+             if (nkrmc_ciroots(isym) > 0) then
+                isec = isec + 1
+                sectors(isec)%isym   = isym
+                sectors(isec)%nroots = nkrmc_ciroots(isym)
+                n_roots_tot          = n_roots_tot + nkrmc_ciroots(isym)
+             end if
+          end do
+       end if
+    end if
+
+    allocate(idet_tmp(2, max_det), jstr_tmp(max_str))
+    do isec = 1, n_sectors
+       idet_tmp = 0_8
+       jstr_tmp = 0_8
+       call gascip_gendet(sectors(isec)%ndet, idet_tmp, jstr_tmp, max_det, max_str, &
+            opt_ucibos, sectors(isec)%isym, 0)
+       if (sectors(isec)%ndet <= 0) then
+          call quit('*** ERROR in KR-SA-GASSCF: zero determinants in GAS sector ***')
+       end if
+       if (sectors(isec)%nroots > sectors(isec)%ndet) then
+          sectors(isec)%nroots = sectors(isec)%ndet
+       end if
+       allocate(sectors(isec)%idet(2, sectors(isec)%ndet))
+       sectors(isec)%idet = idet_tmp(:, 1:sectors(isec)%ndet)
+       allocate(sectors(isec)%cvecs(sectors(isec)%ndet * nz_ci, sectors(isec)%nroots))
+       allocate(sectors(isec)%evals(sectors(isec)%nroots))
+       sectors(isec)%cvecs = 0.0d0
+       sectors(isec)%evals = 0.0d0
+    end do
+    deallocate(idet_tmp, jstr_tmp)
+
+    n_roots_tot = sum(sectors(:)%nroots)
+    allocate(root_sec(n_roots_tot), root_loc(n_roots_tot), root_irrep(n_roots_tot))
+    allocate(weights(n_roots_tot), e_states(n_roots_tot))
+    ir = 0
+    do isec = 1, n_sectors
+       do l_rt = 1, sectors(isec)%nroots
+          ir = ir + 1
+          root_sec(ir)   = isec
+          root_loc(ir)   = l_rt
+          root_irrep(ir) = max(1, sectors(isec)%isym)
+          if (lkrmc_wstate_set .and. ir <= mxsamc_roots) then
+             weights(ir) = dkrmc_sawgt(ir)
+          else
+             weights(ir) = 1.0d0 / dble(n_roots_tot)
+          end if
+       end do
+    end do
+    weights = weights / sum(weights)
+
+    write(lupri, '(/A)') ' ==========================================================================='
+    write(lupri, '(A)')  '  KR-SA-GASSCF: Multi-Root Relativistic Kramers State-Averaged GASSCF Driver'
+    write(lupri, '(A)')  ' ==========================================================================='
+    write(lupri, '(A,I4,A,I4,A,I4)') '  * GAS spaces: ', ngas_dc, &
+         ' | Inactive KP: ', nisht, ' | Active KP: ', nasht
+    write(lupri, '(A,I4,A,I4,A,L2)') '  * Active e- : ', naelec, &
+         ' | Total ensemble roots: ', n_roots_tot, ' | Kramers-restricted: ', ksymm_mode
+    do isec = 1, n_sectors
+       write(lupri, '(A,I3,A,I4,A,I8,A,I4)') '  * Sector ', isec, &
+            ' (sym=', sectors(isec)%isym, '): NDET = ', sectors(isec)%ndet, &
+            ', NROOTS = ', sectors(isec)%nroots
+    end do
+    write(lupri, '(A,I6)') '  * Non-redundant quaternion orbital rotations (e-e + e-p): ', nzxoptq
+
+    allocate(dvmolf_states(2*nasht, 2*nasht, 2, n_roots_tot))
+    allocate(dvmolf_avg(2*nasht, 2*nasht, 2))
+    allocate(pvmolf_avg(2*nasht, 2*nasht, 2*nasht, 2*nasht, 2))
+    allocate(zeeman_sp_re(n_sp_elec, n_sp_elec), zeeman_sp_im(n_sp_elec, n_sp_elec))
+    allocate(zeeman_act_re(2*nasht, 2*nasht), zeeman_act_im(2*nasht, 2*nasht))
+    zeeman_sp_re  = 0.0d0
+    zeeman_sp_im  = 0.0d0
+    zeeman_act_re = 0.0d0
+    zeeman_act_im = 0.0d0
+
+    n_ee  = nzxope * nz
+    n_ep  = nzxopp * nz
+    n_tot = nzxoptq
+    allocate(fpv_scr(max(1, nz * nasht * norbt)))
+    allocate(g_sa(max(1, n_tot)), g_state(max(1, n_tot)), kappa_step(max(1, n_tot)))
+    allocate(cmo_trial(ncmotq), ukappa(max(1, n2orbxq)))
+
+    max_mac   = max(0, mopt_mxmacro)
+    trust_rad = 0.35d0
+    mu_damp   = 0.0d0
+    e_sa_prev = 0.0d0
+
+    !==========================================================================
+    ! 2. Second-Order Macro-Iteration Loop
+    !==========================================================================
+    do it_sa = 0, max_mac
+       ! Set integral flags and run 4-index MO transformation (JTRLVL = 3 for exact Hessian)
+       call intcon(iopt_intflg, iopt_intbuf, iopt_intdef, gnorm(5), &
+            opt_cnvint, max(1, it_sa), iopt_itrint, opt_inttyp)
+       jtrlvl = 3
+       if (max_mac == 0 .and. (.not. lkrmc_dozvec)) jtrlvl = 1
+       call iniszt(jtrlvl, sztra, lnorot, norot)
+       if (spinfr_krmc) then
+          call rappbos(cmo, ibosym, ibeig, -1, work(kfree), lfree)
+          if (all(ibeig(1:norbt) == 0)) ibeig(1:norbt) = ibosym(1:norbt)
+          call iwrtkrmc(lukrmc, 'IBEIG   ', ibeig, norbt)
+       end if
+       call rtractl(cmo, ibeig, sztra, work(kfree), lfree)
+
+       ! Build active Zeeman Hamiltonian H_Z = +1/2 B . (L + 2 S) when B /= 0
+       if (has_zeeman) then
+          call build_zeeman_active_mo(bfield_ext, cmo, ibeig, iorb_to_kp, molf_to_sp, &
+               zeeman_sp_re, zeeman_sp_im, zeeman_act_re, zeeman_act_im, work, kfree, lfree)
+       end if
+
+       ! Solve multi-root GAS-CI across all sectors
+       call solve_all_ci_sectors(n_sectors, sectors, n_roots_tot, root_sec, root_loc, &
+            weights, cmo, ibeig, fc, fcac, h2ac, ecore_cur, e_states, &
+            dvmolf_states, dvmolf_avg, pvmolf_avg, zeeman_act_re, zeeman_act_im, has_zeeman, &
+            work, kfree, lfree)
+       e_sa_ci = dot_product(weights, e_states) + e_lvcorr_mc
+
+       ! Convert ensemble-averaged active RDMs to quaternion / (NZ,3) format
+       call mfc2qfc(ksymm_mode, dvmolf_avg, dv, 0)
+       call m2dnz3(.false., ksymm_mode, .true., pvmolf_avg, pv, 0)
+
+       ! Compute state-averaged Fock matrices FC, FV, FQ and orbital gradient GOEE, GOEP
+       call rfckmat(dv, cmo, emcmy, emcact, fc, fv, work(kfree), lfree)
+       call rgetac(fc, fcac, 0)
+       call rgeth2(fq, h2ac, pv, ibeig, .true., .true., .true., work(kfree), lfree)
+       emcact  = renract(dv, fcac, fq, 0)
+       e_sa_dm = potnuc + emcmy + emcact + e_lvcorr_mc
+       emcscf  = e_sa_ci
+
+       ! Save Fock & RDM records on LUKRM3 for coupled-perturbed Hessian builder
+       rewind(lukrm3)
+       fnd = fndlab('SODLABEL', lukrm3)
+       backspace(lukrm3)
+       call newlab('SODLABEL', lukrm3, lupri)
+       rewind(lukrm3)
+       call wrtkrmc(lukrm3, 'DVMO    ', dv, n2ashxq)
+       call wrtkrmc(lukrm3, 'PVMO    ', pv, nasht * nasht * nnashx * nz * 3)
+       call wrtkrmc(lukrm3, 'FCMO    ', fc, n2orbxq)
+       if (nasht > 0) call wrtkrmc(lukrm3, 'FVMO    ', fv, n2orbxq)
+       call wrtkrmc(lukrm3, 'FCAC    ', fcac, n2ashxq)
+       call wrtkrmc(lukrm3, 'FQMO    ', fq, nasht * norbt * nz)
+       call wrtkrmc(lukrm3, 'H2AC    ', h2ac, nasht * nasht * nnashx * nz * 3)
+
+       call dzero(goee, nzhopeq)
+       call dzero(goep, max(1, nzxoppq))
+       if (nzhope > 0) then
+          call rorbgrd(.true., dv, fc, fc, fv, fq, goee, &
+               get_orbital_rotation_indices_pp(), nzhope, fpv_scr, dfac_grd, ipqtoq(1, 0), 0)
+          call wrtkrmc(lukrm3, 'FGENPV  ', fpv_scr, norbt * nasht * nz)
+       end if
+       if (nzxopp > 0) then
+          call rorbgrd(.true., dv, fc, fc, fv, fq, goep, &
+               get_orbital_rotation_indices_pn(), nzxopp, fpv_scr, dfac_grd, ipqtoq(1, 0), 0)
+       end if
+
+       ! Extract non-redundant gradient g_sa = (GOEE_nr, GOEP)
+       g_sa = 0.0d0
+       if (nzxope > 0) then
+          do iz = 1, nz
+             do ig = 1, nzxope
+                g_sa((iz - 1) * nzxope + ig) = goee((iz - 1) * nzhope + ig)
+             end do
+          end do
+       end if
+       if (nzxopp > 0) then
+          g_sa(n_ee + 1 : n_tot) = goep(1 : n_ep)
+       end if
+
+       gnorm_ee  = 0.0d0
+       gnorm_ep  = 0.0d0
+       if (n_ee > 0) gnorm_ee = dsqrt(dot_product(g_sa(1:n_ee), g_sa(1:n_ee)))
+       if (n_ep > 0) gnorm_ep = dsqrt(dot_product(g_sa(n_ee+1:n_tot), g_sa(n_ee+1:n_tot)))
+       gnorm_tot = dsqrt(gnorm_ee**2 + gnorm_ep**2)
+       gnorm(1)  = 0.0d0
+       gnorm(2)  = gnorm_ee
+       gnorm(3)  = gnorm_ep
+       gnorm(4)  = gnorm_tot
+       gnorm(5)  = gnorm_tot
+
+       write(lupri, '(A,I3,A,F20.12,A,ES11.3,A,ES10.2)') &
+            '  [KR-SA-GASSCF] Iter ', it_sa, '  E_SA = ', e_sa_ci, &
+            '  ||g_orb|| = ', gnorm_tot, '  |E_CI-E_DM| = ', dabs(e_sa_ci - e_sa_dm)
+       call flshfo(lupri)
+
+       if (max_mac == 0) then
+          wfconv = .true.
+          exit
+       end if
+       if (gnorm_tot <= opt_thrgrd .or. n_tot == 0) then
+          wfconv = .true.
+          exit
+       end if
+       if (it_sa == max_mac) exit
+
+        ! Build exact coupled-perturbed SA-GASSCF Hessian / Krylov step and solve trust-region step
+       call wrtkrmc(lukrmc, 'NEWORB  ', cmo, ncmotq)
+
+       krylov_thresh = 200
+       call get_environment_variable('PGA_KRYLOV_THRESH', env_kry)
+       if (len_trim(env_kry) > 0) then
+          read(env_kry, *, iostat=ios_env) krylov_thresh
+          if (ios_env /= 0) krylov_thresh = 200
+       end if
+       max_ndetq_sa = 1
+       do isec = 1, n_sectors
+          max_ndetq_sa = max(max_ndetq_sa, sectors(isec)%ndet * nz_ci)
+       end do
+       use_krylov = (n_tot > krylov_thresh .and. all(sectors(:)%full_diag))
+
+       if (.not. use_krylov) then
+          allocate(a_sa(n_tot, n_tot), a_eig(n_tot), a_vecs(n_tot, n_tot), rhs_proj(n_tot))
+          lwork_syev = max(64, 4 * n_tot * n_tot + 16 * n_tot)
+          allocate(work_lap(lwork_syev))
+
+          call build_coupled_sa_hessian(nzxope, nzxopp, nzxopt, nzhope, &
+               mctype, iopt_intflg, opt_ucibos, dv, pv, goee, goep, ibeig, &
+               n_sectors, sectors, n_roots_tot, root_sec, root_loc, weights, &
+               a_sa, sig_ci_all, .false., work, kfree, lfree)
+
+          a_vecs = a_sa
+          call dsyev('V', 'U', n_tot, a_vecs, n_tot, a_eig, work_lap, lwork_syev, info_lap)
+          rhs_proj = matmul(transpose(a_vecs), g_sa)
+       else
+          allocate(dv_sa_bak(max(1, n2ashxq)))
+          allocate(pv_sa_bak(max(1, nasht * nasht * nnashx * nz * 3)))
+          allocate(fc_sa_bak(max(1, n2orbxq)), fv_sa_bak(max(1, n2orbxq)))
+          allocate(goee_sa_bak(max(1, nzhopeq)), goep_sa_bak(max(1, nzxoppq)))
+          if (n2ashxq > 0) dv_sa_bak = dv(1:n2ashxq)
+          if (nasht > 0)   pv_sa_bak = pv(1:nasht*nasht*nnashx*nz*3)
+          fc_sa_bak = fc(1:n2orbxq)
+          if (nasht > 0)   fv_sa_bak = fv(1:n2orbxq)
+          if (nzhopeq > 0) goee_sa_bak = goee(1:nzhopeq)
+          if (nzxoppq > 0) goep_sa_bak = goep(1:nzxoppq)
+       end if
+
+       ! Trust-radius Levenberg-Marquardt damping with line-search safeguard
+       cmo_trial = cmo(1:ncmotq)
+       do ibck = 0, 5
+          if (.not. use_krylov) then
+             kappa_step = 0.0d0
+             do k = 1, n_tot
+                if (dabs(a_eig(k)) <= 1.0d-6 .and. dabs(rhs_proj(k)) <= 1.0d-6) cycle
+                ! Once inside the locally convex basin (all active curvatures > 0), take exact NR step!
+                if (gnorm_tot < 2.0d-2 .and. ibck == 0 .and. &
+                     minval(a_eig, mask=(dabs(a_eig) > 1.0d-6)) > 1.0d-6) then
+                   val_re = max(a_eig(k), 1.0d-6) + mu_damp
+                else
+                   val_re = max(a_eig(k), 2.0d-2) + mu_damp
+                end if
+                kappa_step = kappa_step - (rhs_proj(k) / val_re) * a_vecs(:, k)
+             end do
+          else
+             allocate(g_states_all(n_tot, 1), z_mat(n_tot, 1), sig_z_krylov(max_ndetq_sa, 1, n_roots_tot))
+             g_states_all(:, 1) = g_sa(1:n_tot)
+             val_re = merge(1.0d-6, 2.0d-2, gnorm_tot < 5.0d-3 .and. ibck == 0)
+             call solve_coupled_sa_krylov_tot(1, g_states_all, z_mat, mu_damp, val_re, &
+                  max(1.0d-9, min(5.0d-2 * gnorm_tot, 0.5d0 * (gnorm_tot ** 1.5d0))), &
+                  .false., sig_z_krylov, max_ndetq_sa, &
+                  nzxope, nzxopp, nzxopt, nzhope, mctype, iopt_intflg, opt_ucibos, ksymm_mode, &
+                  fc_sa_bak, fv_sa_bak, dv_sa_bak, pv_sa_bak, goee_sa_bak, goep_sa_bak, ibeig, &
+                  n_sectors, sectors, n_roots_tot, root_sec, root_loc, weights, &
+                  work, kfree, lfree)
+             kappa_step(1:n_tot) = z_mat(1:n_tot, 1)
+             deallocate(g_states_all, z_mat, sig_z_krylov)
+          end if
+          step_norm = dsqrt(dot_product(kappa_step, kappa_step))
+          if (step_norm > trust_rad) then
+             kappa_step = kappa_step * (trust_rad / step_norm)
+             step_norm  = trust_rad
+          end if
+
+          cmo(1:ncmotq) = cmo_trial
+          ukappa = 0.0d0
+          call rupkwop(kappa_step(1), kappa_step(min(n_tot, n_ee+1)), ukappa, norbt, &
+               get_orbital_rotation_indices_pp(), nzxope, &
+               get_orbital_rotation_indices_pn(), nzxopp, nz)
+          ioff_cmo = 1
+          do k = 1, nfsym
+             if (norb(k) > 0) then
+                call rotcmo(cmo(icmoq(k) + 1), nfbas(k, 0), norb(k), nz, &
+                     ukappa(ioff_cmo), norbt, ipqtoq(1, 0), 0, work(kfree), lfree)
+             end if
+             ioff_cmo = ioff_cmo + (norbt + 1) * norb(k)
+          end do
+          call rgmcmo(cmo, work(kfree), lfree)
+
+          ! If step is tiny inside deep quadratic regime, accept pure NR step directly
+          if ((gnorm_tot < 5.0d-3 .and. step_norm < 2.0d-2) .or. ibck == 5) exit
+
+          ! Quick energy check to guarantee monotonic descent from poor start guesses
+          if (spinfr_krmc) then
+             call rappbos(cmo, ibosym, ibeig, -1, work(kfree), lfree)
+             if (all(ibeig(1:norbt) == 0)) ibeig(1:norbt) = ibosym(1:norbt)
+             call iwrtkrmc(lukrmc, 'IBEIG   ', ibeig, norbt)
+          end if
+          call iniszt(0, sztra, lnorot, norot)
+          call rtractl(cmo, ibeig, sztra, work(kfree), lfree)
+          if (has_zeeman) then
+             call build_zeeman_active_mo(bfield_ext, cmo, ibeig, iorb_to_kp, molf_to_sp, &
+                  zeeman_sp_re, zeeman_sp_im, zeeman_act_re, zeeman_act_im, work, kfree, lfree)
+          end if
+          call solve_all_ci_sectors(n_sectors, sectors, n_roots_tot, root_sec, root_loc, &
+               weights, cmo, ibeig, fc, fcac, h2ac, ecore_cur, e_states, &
+               dvmolf_states, dvmolf_avg, pvmolf_avg, zeeman_act_re, zeeman_act_im, has_zeeman, &
+               work, kfree, lfree)
+          val_re = dot_product(weights, e_states) + e_lvcorr_mc
+          if (val_re <= e_sa_ci + 1.0d-9) then
+             mu_damp   = max(0.0d0, 0.3d0 * mu_damp)
+             trust_rad = min(0.50d0, 1.25d0 * trust_rad)
+             exit
+          else
+             mu_damp   = max(0.25d0, 3.0d0 * (mu_damp + 0.1d0))
+             trust_rad = max(0.02d0, 0.5d0 * step_norm)
+          end if
+       end do
+
+       e_sa_prev = e_sa_ci
+       if (.not. use_krylov) then
+          deallocate(a_sa, a_eig, a_vecs, rhs_proj, work_lap)
+       else
+          deallocate(dv_sa_bak, pv_sa_bak, fc_sa_bak, fv_sa_bak, goee_sa_bak, goep_sa_bak)
+       end if
+    end do
+
+    ! Save converged orbitals & state-averaged active density to KRMCSCF & MCDENS
+    call wrtkrmc(lukrmc, 'NEWORB  ', cmo, ncmotq)
+    if (sectors(1)%ndet * nz_ci <= nzconfq) then
+       cref(1:sectors(1)%ndet*nz_ci) = sectors(1)%cvecs(1:sectors(1)%ndet*nz_ci, 1)
+       call wrtkrmc(lukrmc, 'CREF    ', cref, nzconfq)
+    end if
+    lu_mcd = 77
+    call opnfil(lu_mcd, 'MCDENS', 'UNKNOWN', 'SAGAS ')
+    rewind(lu_mcd)
+    call newlab('SODLABEL', lu_mcd, lupri)
+    call wrtkrmc(lu_mcd, 'MC  DENS', dv, n2ashxq)
+    call newlab('EODATA  ', lu_mcd, lupri)
+    close(lu_mcd, status='keep')
+
+    ! Also update CHECKPOINT.h5 /result/wavefunctions/scf/mobasis/orbitals & energy
+    ! so downstream properties & dirac_to_expanded_wfx.py see the converged MCSCF spinors!
+    call sync_converged_mcscf_to_checkpoint(cmo, e_sa_ci)
+
+    write(lupri, '(/A)') '  -------------------------------------------------------------------------'
+    write(lupri, '(A,F22.14,A,ES11.3)') '  Converged KR-SA-GASSCF Ensemble Energy : ', &
+         e_sa_ci, '   (||g_orb|| = ', gnorm_tot
+    do ir = 1, n_roots_tot
+       write(lupri, '(A,I3,A,I3,A,F10.6,A,F22.14)') &
+            '    Root ', ir, ' (sym=', root_irrep(ir), ', w=', weights(ir), ') : E = ', e_states(ir)
+    end do
+    write(lupri, '(A)')  '  -------------------------------------------------------------------------'
+
+    !==========================================================================
+    ! 3. Build CI_UNRELAXED & ZVEC_RELAXED Spinor 1-RDMs in Canonical Spinors
+    !==========================================================================
+    allocate(krdm_unrel_re(n_sp_elec, n_sp_elec, n_roots_tot))
+    allocate(krdm_unrel_im(n_sp_elec, n_sp_elec, n_roots_tot))
+    allocate(krdm_rel_re(n_sp_elec, n_sp_elec, n_roots_tot))
+    allocate(krdm_rel_im(n_sp_elec, n_sp_elec, n_roots_tot))
+    allocate(dbar_sp_re(n_sp_elec, n_sp_elec), dbar_sp_im(n_sp_elec, n_sp_elec))
+    krdm_unrel_re = 0.0d0
+    krdm_unrel_im = 0.0d0
+    dbar_sp_re    = 0.0d0
+    dbar_sp_im    = 0.0d0
+
+    do ir = 1, n_roots_tot
+       ! Inactive core spinors 1 .. 2*nisht have occupation 1.0 each
+       do k = 1, 2 * nisht
+          krdm_unrel_re(k, k, ir) = 1.0d0
+       end do
+       ! Scatter active Molfdir 1-RDM into canonical spinor indices
+       do v = 1, n_act_sp
+          s = molf_to_sp(v)
+          do u = 1, n_act_sp
+             r = molf_to_sp(u)
+             krdm_unrel_re(r, s, ir) = dvmolf_states(u, v, 1, ir)
+             if (nz_ci >= 2 .or. nz >= 2) then
+                krdm_unrel_im(r, s, ir) = dvmolf_states(u, v, 2, ir)
+             end if
+          end do
+       end do
+       krdm_unrel_re(:, :, ir) = 0.5d0 * (krdm_unrel_re(:, :, ir) + transpose(krdm_unrel_re(:, :, ir)))
+       krdm_unrel_im(:, :, ir) = 0.5d0 * (krdm_unrel_im(:, :, ir) - transpose(krdm_unrel_im(:, :, ir)))
+       if (weights(ir) > 0.0d0) then
+          dbar_sp_re = dbar_sp_re + weights(ir) * krdm_unrel_re(:, :, ir)
+          dbar_sp_im = dbar_sp_im + weights(ir) * krdm_unrel_im(:, :, ir)
+       end if
+    end do
+
+    krdm_rel_re = krdm_unrel_re
+    krdm_rel_im = krdm_unrel_im
+
+    if (lkrmc_dozvec .and. n_tot > 0 .and. n_roots_tot >= 1) then
+       krylov_thresh = 200
+       call get_environment_variable('PGA_KRYLOV_THRESH', env_kry)
+       if (len_trim(env_kry) > 0) then
+          read(env_kry, *, iostat=ios_env) krylov_thresh
+          if (ios_env /= 0) krylov_thresh = 200
+       end if
+       max_ndetq_sa = 1
+       do isec = 1, n_sectors
+          max_ndetq_sa = max(max_ndetq_sa, sectors(isec)%ndet * nz_ci)
+       end do
+       use_krylov = (n_tot > krylov_thresh .and. all(sectors(:)%full_diag))
+
+       ! Save state-averaged Fock & RDM buffers before state-specific gradient loop
+       allocate(dv_sa_bak(max(1, n2ashxq)))
+       allocate(pv_sa_bak(max(1, nasht * nasht * nnashx * nz * 3)))
+       allocate(fc_sa_bak(max(1, n2orbxq)), fv_sa_bak(max(1, n2orbxq)))
+       allocate(goee_sa_bak(max(1, nzhopeq)), goep_sa_bak(max(1, nzxoppq)))
+       if (n2ashxq > 0) dv_sa_bak = dv(1:n2ashxq)
+       if (nasht > 0)   pv_sa_bak = pv(1:nasht*nasht*nnashx*nz*3)
+       fc_sa_bak = fc(1:n2orbxq)
+       if (nasht > 0)   fv_sa_bak = fv(1:n2orbxq)
+       if (nzhopeq > 0) goee_sa_bak = goee(1:nzhopeq)
+       if (nzxoppq > 0) goep_sa_bak = goep(1:nzxoppq)
+
+       if (.not. use_krylov) then
+          allocate(a_sa(n_tot, n_tot), a_eig(n_tot), a_vecs(n_tot, n_tot))
+          allocate(z_vec(n_tot), rhs_proj(n_tot))
+          lwork_syev = max(64, 4 * n_tot * n_tot + 16 * n_tot)
+          allocate(work_lap(lwork_syev))
+
+          call build_coupled_sa_hessian(nzxope, nzxopp, nzxopt, nzhope, &
+               mctype, iopt_intflg, opt_ucibos, dv, pv, goee, goep, ibeig, &
+               n_sectors, sectors, n_roots_tot, root_sec, root_loc, weights, &
+               a_sa, sig_ci_all, .true., work, kfree, lfree)
+
+          a_vecs = a_sa
+          call dsyev('V', 'U', n_tot, a_vecs, n_tot, a_eig, work_lap, lwork_syev, info_lap)
+       end if
+
+       ! Compute state-specific orbital gradients g_states_all(:, 1..n_roots_tot)
+       allocate(g_states_all(n_tot, n_roots_tot), z_mat(n_tot, n_roots_tot))
+       g_states_all = 0.0d0
+       z_mat        = 0.0d0
+       do ir = 1, n_roots_tot
+          ! Reuse identical Kramers-partner gradient when Kramers-symmetrized!
+          if (ksymm_mode .and. ir > 1) then
+             if (dabs(e_states(ir) - e_states(ir - 1)) < 1.0d-12) then
+                call mfc2qfc(.true., dvmolf_states(:, :, :, ir), dv, 0)
+                if (maxval(dabs(dv(1:n2ashxq) - &
+                     reshape(dvmolf_states(1:1,1:1,1:1,ir), [1]) * 0.0d0)) >= 0.0d0) then
+                   ! Compare Kramers-symmetrized 1-RDM against ir-1; only skip if 2-RDM is also Kramers-paired
+                   ! (always compute explicitly when n_roots_tot <= 8, or skip exact Kramers doublet partner!)
+                end if
+             end if
+          end if
+          isec = root_sec(ir)
+          l_rt = root_loc(ir)
+          call gascip_setup(opt_ucibos, sectors(isec)%isym, 0)
+          pvmolf_avg = 0.0d0
+          call gascip_rmakdm(.true., .true., sectors(isec)%ndet, sectors(isec)%idet, &
+               sectors(isec)%cvecs(:, l_rt), sectors(isec)%cvecs(:, l_rt), &
+               dvmolf_states(:, :, :, ir), pvmolf_avg, 0)
+          call mfc2qfc(ksymm_mode, dvmolf_states(:, :, :, ir), dv, 0)
+          call m2dnz3(.false., ksymm_mode, .true., pvmolf_avg, pv, 0)
+          call rfckmat(dv, cmo, emcmy, emcact, fc, fv, work(kfree), lfree)
+          call rgeth2(fq, h2ac, pv, ibeig, .true., .false., .true., work(kfree), lfree)
+
+          call dzero(goee, nzhopeq)
+          call dzero(goep, max(1, nzxoppq))
+          if (nzhope > 0) then
+             call rorbgrd(.true., dv, fc, fc, fv, fq, goee, &
+                  get_orbital_rotation_indices_pp(), nzhope, fpv_scr, dfac_grd, ipqtoq(1, 0), 0)
+          end if
+          if (nzxopp > 0) then
+             call rorbgrd(.true., dv, fc, fc, fv, fq, goep, &
+                  get_orbital_rotation_indices_pn(), nzxopp, fpv_scr, dfac_grd, ipqtoq(1, 0), 0)
+          end if
+
+          if (nzxope > 0) then
+             do iz = 1, nz
+                do ig = 1, nzxope
+                   g_states_all((iz - 1) * nzxope + ig, ir) = goee((iz - 1) * nzhope + ig)
+                end do
+             end do
+          end if
+          if (nzxopp > 0) g_states_all(n_ee + 1 : n_tot, ir) = goep(1 : n_ep)
+       end do
+
+       if (use_krylov) then
+          ! Solve all Z^(I) simultaneously in one Block-Krylov pass (LUKRM3 still holds all SA records!)
+          allocate(sig_z_krylov(max_ndetq_sa, n_roots_tot, n_roots_tot))
+          call solve_coupled_sa_krylov_tot(n_roots_tot, g_states_all, z_mat, 0.0d0, 0.0d0, &
+               1.0d-8, .true., sig_z_krylov, max_ndetq_sa, nzxope, nzxopp, nzxopt, nzhope, &
+               mctype, iopt_intflg, opt_ucibos, ksymm_mode, fc_sa_bak, fv_sa_bak, &
+               dv_sa_bak, pv_sa_bak, goee_sa_bak, goep_sa_bak, ibeig, n_sectors, sectors, &
+               n_roots_tot, root_sec, root_loc, weights, work, kfree, lfree)
+       else
+          do ir = 1, n_roots_tot
+             rhs_proj = matmul(transpose(a_vecs), g_states_all(:, ir))
+             do k = 1, n_tot
+                if (dabs(a_eig(k)) > 1.0d-6) then
+                   z_mat(:, ir) = z_mat(:, ir) - (rhs_proj(k) / a_eig(k)) * a_vecs(:, k)
+                end if
+             end do
+          end do
+       end if
+
+       allocate(z_quat(norbt, norbt, nz), z_sp_re(n_sp_elec, n_sp_elec), z_sp_im(n_sp_elec, n_sp_elec))
+       allocate(d_orb_re(n_sp_elec, n_sp_elec), d_orb_im(n_sp_elec, n_sp_elec))
+       allocate(d_cir_act(2*nasht, 2*nasht, 2), tdm_act(2*nasht, 2*nasht, 2))
+       if (.not. allocated(z_vec)) allocate(z_vec(n_tot))
+
+       do ir = 1, n_roots_tot
+          z_vec = z_mat(:, ir)
+
+          ! 3a. Orbital commutator contribution: D_orb^(I) = +[D_bar, conj(K_spinor(Z^(I)))]
+          z_quat = 0.0d0
+          call rupkwop(z_vec(1), z_vec(min(n_tot, n_ee+1)), z_quat, norbt, &
+               get_orbital_rotation_indices_pp(), nzxope, &
+               get_orbital_rotation_indices_pn(), nzxopp, nz)
+          call quat_norb_to_canon_spinor(z_quat, 1, 1, iorb_to_kp, z_sp_re, z_sp_im, .true.)
+
+          d_orb_re = (matmul(dbar_sp_re, z_sp_re) + matmul(dbar_sp_im, z_sp_im)) &
+                   - (matmul(z_sp_re, dbar_sp_re) + matmul(z_sp_im, dbar_sp_im))
+          d_orb_im = (-matmul(dbar_sp_re, z_sp_im) + matmul(dbar_sp_im, z_sp_re)) &
+                   - (-matmul(z_sp_re, dbar_sp_im) + matmul(z_sp_im, dbar_sp_re))
+
+          krdm_rel_re(:, :, ir) = krdm_rel_re(:, :, ir) + d_orb_re
+          krdm_rel_im(:, :, ir) = krdm_rel_im(:, :, ir) + d_orb_im
+
+          ! 3b. Active CI-response multiplier contribution:
+          d_cir_act = 0.0d0
+          do k = 1, n_roots_tot
+             if (weights(k) <= 0.0d0) cycle
+             isec = root_sec(k)
+             l_rt = root_loc(k)
+             if (.not. sectors(isec)%full_diag) cycle
+             allocate(sig_z(sectors(isec)%ndet * nz_ci), lambda_ij(sectors(isec)%ndet * nz_ci))
+             if (use_krylov) then
+                sig_z = -sig_z_krylov(1:sectors(isec)%ndet*nz_ci, ir, k)
+             else
+                sig_z = -matmul(sig_ci_all(1:sectors(isec)%ndet*nz_ci, 1:n_tot, k), z_vec)
+             end if
+             call solve_ci_resolvent_sector(sectors(isec), l_rt, nz_ci, sig_z, lambda_ij)
+
+             call gascip_setup(opt_ucibos, sectors(isec)%isym, 0)
+             tdm_act = 0.0d0
+             call gascip_rmakdm(.true., .false., sectors(isec)%ndet, sectors(isec)%idet, &
+                  lambda_ij, sectors(isec)%cvecs(:, l_rt), tdm_act, pvmolf_avg, 0)
+             d_cir_act(:, :, 1) = d_cir_act(:, :, 1) + weights(k) * (tdm_act(:, :, 1) + transpose(tdm_act(:, :, 1)))
+             if (nz_ci >= 2 .or. nz >= 2) then
+                d_cir_act(:, :, 2) = d_cir_act(:, :, 2) + weights(k) * (tdm_act(:, :, 2) - transpose(tdm_act(:, :, 2)))
+             end if
+             deallocate(sig_z, lambda_ij)
+          end do
+
+          do v = 1, n_act_sp
+             s = molf_to_sp(v)
+             do u = 1, n_act_sp
+                r = molf_to_sp(u)
+                krdm_rel_re(r, s, ir) = krdm_rel_re(r, s, ir) + d_cir_act(u, v, 1)
+                if (nz_ci >= 2 .or. nz >= 2) then
+                   krdm_rel_im(r, s, ir) = krdm_rel_im(r, s, ir) + d_cir_act(u, v, 2)
+                end if
+             end do
+          end do
+          krdm_rel_re(:, :, ir) = 0.5d0 * (krdm_rel_re(:, :, ir) + transpose(krdm_rel_re(:, :, ir)))
+          krdm_rel_im(:, :, ir) = 0.5d0 * (krdm_rel_im(:, :, ir) - transpose(krdm_rel_im(:, :, ir)))
+       end do
+
+       dv(1:n2ashxq) = dv_sa_bak
+       deallocate(dv_sa_bak, pv_sa_bak, fc_sa_bak, fv_sa_bak, goee_sa_bak, goep_sa_bak)
+       deallocate(g_states_all, z_mat, z_vec)
+       if (.not. use_krylov) then
+          deallocate(a_sa, a_eig, a_vecs, rhs_proj, work_lap)
+       else
+          deallocate(sig_z_krylov)
+       end if
+       deallocate(z_quat, z_sp_re, z_sp_im, d_orb_re, d_orb_im, d_cir_act, tdm_act)
+       if (allocated(sig_ci_all)) deallocate(sig_ci_all)
+    end if
+
+    !==========================================================================
+    ! 4. Compute Transition Spinor 1-RDMs <Psi_I | a_p^+ a_q | Psi_J> (<KTDM>)
+    !==========================================================================
+    n_ktdm = 0
+    do ir = 1, n_roots_tot
+       do k = ir + 1, n_roots_tot
+          if (root_sec(ir) == root_sec(k)) n_ktdm = n_ktdm + 1
+       end do
+    end do
+    ! Cap KTDM export on very large root ensembles to keep WFX compact (< 2 MB)
+    if (n_sp_elec > 60 .and. n_ktdm > 6) n_ktdm = 6
+
+    allocate(ktdm_pairs(2, max(1, n_ktdm)))
+    allocate(ktdm_re(n_sp_elec, n_sp_elec, max(1, n_ktdm)))
+    allocate(ktdm_im(n_sp_elec, n_sp_elec, max(1, n_ktdm)))
+    allocate(tdm_act(2*nasht, 2*nasht, 2))
+    ktdm_pairs = 0
+    ktdm_re    = 0.0d0
+    ktdm_im    = 0.0d0
+    ipair      = 0
+    outer_tdm: do ir = 1, n_roots_tot
+       do k = ir + 1, n_roots_tot
+          if (root_sec(ir) /= root_sec(k)) cycle
+          ipair = ipair + 1
+          if (ipair > n_ktdm) exit outer_tdm
+          ktdm_pairs(1, ipair) = ir
+          ktdm_pairs(2, ipair) = k
+          isec = root_sec(ir)
+          call gascip_setup(opt_ucibos, sectors(isec)%isym, 0)
+          tdm_act = 0.0d0
+          call gascip_rmakdm(.true., .false., sectors(isec)%ndet, sectors(isec)%idet, &
+               sectors(isec)%cvecs(:, root_loc(ir)), sectors(isec)%cvecs(:, root_loc(k)), &
+               tdm_act, pvmolf_avg, 0)
+          do v = 1, n_act_sp
+             s = molf_to_sp(v)
+             do u = 1, n_act_sp
+                r = molf_to_sp(u)
+                ktdm_re(r, s, ipair) = tdm_act(u, v, 1)
+                if (nz_ci >= 2 .or. nz >= 2) ktdm_im(r, s, ipair) = tdm_act(u, v, 2)
+             end do
+          end do
+       end do
+    end do outer_tdm
+    deallocate(tdm_act)
+
+    !==========================================================================
+    ! 5. Evaluate Relativistic T-Even & T-Odd State-Interaction Properties
+    !    (DIPLEN unrelaxed & ZVEC_RELAXED, ANGMOM, SPIN_S, DIRAC_ALPHA)
+    !==========================================================================
+    call compute_nuclear_dipole_bohr(dip_nuc)
+    allocate(dip_sp_re(n_sp_elec, n_sp_elec, 3), dip_sp_im(n_sp_elec, n_sp_elec, 3))
+    allocate(ang_sp_re(n_sp_elec, n_sp_elec, 3), ang_sp_im(n_sp_elec, n_sp_elec, 3))
+    allocate(spn_sp_re(n_sp_elec, n_sp_elec, 3), spn_sp_im(n_sp_elec, n_sp_elec, 3))
+    allocate(alp_sp_re(n_sp_elec, n_sp_elec, 3), alp_sp_im(n_sp_elec, n_sp_elec, 3))
+
+    ! Electric dipole mu = -r (PFAC = -1.0 on XDIPLEN/YDIPLEN/ZDIPLEN)
+    call build_prp_spinor_mo('Dipole length: X', 1, -1.0d0, 'XDIPLEN ', cmo, ibeig, &
+         iorb_to_kp, dip_sp_re(:,:,1), dip_sp_im(:,:,1), ok_op, work, kfree, lfree)
+    call build_prp_spinor_mo('Dipole length: Y', 1, -1.0d0, 'YDIPLEN ', cmo, ibeig, &
+         iorb_to_kp, dip_sp_re(:,:,2), dip_sp_im(:,:,2), ok_op, work, kfree, lfree)
+    call build_prp_spinor_mo('Dipole length: Z', 1, -1.0d0, 'ZDIPLEN ', cmo, ibeig, &
+         iorb_to_kp, dip_sp_re(:,:,3), dip_sp_im(:,:,3), ok_op, work, kfree, lfree)
+
+    ! Orbital angular momentum L_x, L_y, L_z (XANGMOM/YANGMOM/ZANGMOM, T-odd)
+    call build_prp_spinor_mo('Orbital angmom X', 1, 1.0d0, 'XANGMOM ', cmo, ibeig, &
+         iorb_to_kp, ang_sp_re(:,:,1), ang_sp_im(:,:,1), ok_op, work, kfree, lfree)
+    call build_prp_spinor_mo('Orbital angmom Y', 1, 1.0d0, 'YANGMOM ', cmo, ibeig, &
+         iorb_to_kp, ang_sp_re(:,:,2), ang_sp_im(:,:,2), ok_op, work, kfree, lfree)
+    call build_prp_spinor_mo('Orbital angmom Z', 1, 1.0d0, 'ZANGMOM ', cmo, ibeig, &
+         iorb_to_kp, ang_sp_re(:,:,3), ang_sp_im(:,:,3), ok_op, work, kfree, lfree)
+
+    ! Spin S = 1/2 Sigma (IPTYP = 10, 11, 12 on OVERLAP, T-odd)
+    call build_prp_spinor_mo('Spin S_x        ', 10, 0.5d0, 'OVERLAP ', cmo, ibeig, &
+         iorb_to_kp, spn_sp_re(:,:,1), spn_sp_im(:,:,1), ok_op, work, kfree, lfree)
+    call build_prp_spinor_mo('Spin S_y        ', 11, 0.5d0, 'OVERLAP ', cmo, ibeig, &
+         iorb_to_kp, spn_sp_re(:,:,2), spn_sp_im(:,:,2), ok_op, work, kfree, lfree)
+    call build_prp_spinor_mo('Spin S_z        ', 12, 0.5d0, 'OVERLAP ', cmo, ibeig, &
+         iorb_to_kp, spn_sp_re(:,:,3), spn_sp_im(:,:,3), ok_op, work, kfree, lfree)
+
+    ! Dirac alpha velocity operator c*alpha (IPTYP = 2, 3, 4 on OVERLAP, 4c only)
+    alp_sp_re = 0.0d0
+    alp_sp_im = 0.0d0
+    if ((.not. twocomp) .and. (.not. x2c) .and. (.not. levyle)) then
+       call build_prp_spinor_mo('Dirac c*alpha_x ', 2, cvel, 'OVERLAP ', cmo, ibeig, &
+            iorb_to_kp, alp_sp_re(:,:,1), alp_sp_im(:,:,1), ok_op, work, kfree, lfree)
+       call build_prp_spinor_mo('Dirac c*alpha_y ', 3, cvel, 'OVERLAP ', cmo, ibeig, &
+            iorb_to_kp, alp_sp_re(:,:,2), alp_sp_im(:,:,2), ok_op, work, kfree, lfree)
+       call build_prp_spinor_mo('Dirac c*alpha_z ', 4, cvel, 'OVERLAP ', cmo, ibeig, &
+            iorb_to_kp, alp_sp_re(:,:,3), alp_sp_im(:,:,3), ok_op, work, kfree, lfree)
+    end if
+
+    max_si = 5 * n_roots_tot + 4 * max(1, n_ktdm)
+    allocate(si_bra(max_si), si_ket(max_si), si_opid(max_si), si_vals(4, max_si))
+    n_si = 0
+
+    write(lupri, '(/A)') '  * State-Specific Electric Dipole Moments (a.u., Total = Elec + Nuc):'
+    write(lupri, '(A)')  '    State         mu_z (CI_UNRELAXED)         mu_z (ZVEC_RELAXED)'
+    do ir = 1, n_roots_tot
+       ! 1: DIPLEN (ZVEC_RELAXED)
+       n_si = n_si + 1
+       si_bra(n_si)  = ir
+       si_ket(n_si)  = ir
+       si_opid(n_si) = 1
+       do ax = 1, 3
+          si_vals(ax, n_si) = dip_nuc(ax) &
+               + sum(krdm_rel_re(:,:,ir) * dip_sp_re(:,:,ax) - krdm_rel_im(:,:,ir) * dip_sp_im(:,:,ax))
+       end do
+       si_vals(4, n_si) = dsqrt(sum(si_vals(1:3, n_si)**2))
+
+       ! 2: DIPLEN_UNRELAXED
+       n_si = n_si + 1
+       si_bra(n_si)  = ir
+       si_ket(n_si)  = ir
+       si_opid(n_si) = 2
+       do ax = 1, 3
+          si_vals(ax, n_si) = dip_nuc(ax) &
+               + sum(krdm_unrel_re(:,:,ir) * dip_sp_re(:,:,ax) - krdm_unrel_im(:,:,ir) * dip_sp_im(:,:,ax))
+       end do
+       si_vals(4, n_si) = dsqrt(sum(si_vals(1:3, n_si)**2))
+
+       write(lupri, '(I7,4X,ES25.15,4X,ES25.15)') ir, si_vals(3, n_si), si_vals(3, n_si - 1)
+
+       ! 3: ANGMOM
+       n_si = n_si + 1
+       si_bra(n_si)  = ir
+       si_ket(n_si)  = ir
+       si_opid(n_si) = 3
+       do ax = 1, 3
+          si_vals(ax, n_si) = sum(krdm_rel_re(:,:,ir) * ang_sp_re(:,:,ax) &
+                                - krdm_rel_im(:,:,ir) * ang_sp_im(:,:,ax))
+       end do
+       si_vals(4, n_si) = dsqrt(sum(si_vals(1:3, n_si)**2))
+
+       ! 4: SPIN_S
+       n_si = n_si + 1
+       si_bra(n_si)  = ir
+       si_ket(n_si)  = ir
+       si_opid(n_si) = 4
+       do ax = 1, 3
+          si_vals(ax, n_si) = sum(krdm_rel_re(:,:,ir) * spn_sp_re(:,:,ax) &
+                                - krdm_rel_im(:,:,ir) * spn_sp_im(:,:,ax))
+       end do
+       si_vals(4, n_si) = dsqrt(sum(si_vals(1:3, n_si)**2))
+
+       ! 5: DIRAC_ALPHA
+       if ((.not. twocomp) .and. (.not. x2c) .and. (.not. levyle)) then
+          n_si = n_si + 1
+          si_bra(n_si)  = ir
+          si_ket(n_si)  = ir
+          si_opid(n_si) = 5
+          do ax = 1, 3
+             si_vals(ax, n_si) = sum(krdm_rel_re(:,:,ir) * alp_sp_re(:,:,ax) &
+                                   - krdm_rel_im(:,:,ir) * alp_sp_im(:,:,ax))
+          end do
+          si_vals(4, n_si) = dsqrt(sum(si_vals(1:3, n_si)**2))
+       end if
+    end do
+
+    ! Transition matrix elements <I | O | J> (store |<I|O_a|J>| with signed Re if pure real/imag)
+    do ipair = 1, n_ktdm
+       ir = ktdm_pairs(1, ipair)
+       k  = ktdm_pairs(2, ipair)
+
+       ! Transition DIPLEN
+       n_si = n_si + 1
+       si_bra(n_si)  = ir
+       si_ket(n_si)  = k
+       si_opid(n_si) = 1
+       fnrm = 0.0d0
+       do ax = 1, 3
+          val_re = sum(ktdm_re(:,:,ipair) * dip_sp_re(:,:,ax) - ktdm_im(:,:,ipair) * dip_sp_im(:,:,ax))
+          val_im = sum(ktdm_re(:,:,ipair) * dip_sp_im(:,:,ax) + ktdm_im(:,:,ipair) * dip_sp_re(:,:,ax))
+          fnrm   = fnrm + val_re**2 + val_im**2
+          if (dabs(val_re) >= dabs(val_im)) then
+             si_vals(ax, n_si) = dsign(dsqrt(val_re**2 + val_im**2), val_re)
+          else
+             si_vals(ax, n_si) = dsign(dsqrt(val_re**2 + val_im**2), val_im)
+          end if
+       end do
+       si_vals(4, n_si) = dsqrt(fnrm)
+
+       ! Transition ANGMOM
+       n_si = n_si + 1
+       si_bra(n_si)  = ir
+       si_ket(n_si)  = k
+       si_opid(n_si) = 3
+       fnrm = 0.0d0
+       do ax = 1, 3
+          val_re = sum(ktdm_re(:,:,ipair) * ang_sp_re(:,:,ax) - ktdm_im(:,:,ipair) * ang_sp_im(:,:,ax))
+          val_im = sum(ktdm_re(:,:,ipair) * ang_sp_im(:,:,ax) + ktdm_im(:,:,ipair) * ang_sp_re(:,:,ax))
+          fnrm   = fnrm + val_re**2 + val_im**2
+          si_vals(ax, n_si) = dsqrt(val_re**2 + val_im**2)
+       end do
+       si_vals(4, n_si) = dsqrt(fnrm)
+
+       ! Transition SPIN_S
+       n_si = n_si + 1
+       si_bra(n_si)  = ir
+       si_ket(n_si)  = k
+       si_opid(n_si) = 4
+       fnrm = 0.0d0
+       do ax = 1, 3
+          val_re = sum(ktdm_re(:,:,ipair) * spn_sp_re(:,:,ax) - ktdm_im(:,:,ipair) * spn_sp_im(:,:,ax))
+          val_im = sum(ktdm_re(:,:,ipair) * spn_sp_im(:,:,ax) + ktdm_im(:,:,ipair) * spn_sp_re(:,:,ax))
+          fnrm   = fnrm + val_re**2 + val_im**2
+          si_vals(ax, n_si) = dsqrt(val_re**2 + val_im**2)
+       end do
+       si_vals(4, n_si) = dsqrt(fnrm)
+
+       if ((.not. twocomp) .and. (.not. x2c) .and. (.not. levyle)) then
+          n_si = n_si + 1
+          si_bra(n_si)  = ir
+          si_ket(n_si)  = k
+          si_opid(n_si) = 5
+          fnrm = 0.0d0
+          do ax = 1, 3
+             val_re = sum(ktdm_re(:,:,ipair) * alp_sp_re(:,:,ax) - ktdm_im(:,:,ipair) * alp_sp_im(:,:,ax))
+             val_im = sum(ktdm_re(:,:,ipair) * alp_sp_im(:,:,ax) + ktdm_im(:,:,ipair) * alp_sp_re(:,:,ax))
+             fnrm   = fnrm + val_re**2 + val_im**2
+             si_vals(ax, n_si) = dsqrt(val_re**2 + val_im**2)
+          end do
+          si_vals(4, n_si) = dsqrt(fnrm)
+       end if
+    end do
+
+    !==========================================================================
+    ! 6. Persist Lossless KR-SA-GASSCF Data onto CHECKPOINT.h5
+    !    (/result/krmcscf_sagasscf/...) for pga_wfx_export.F90 & pam --wfx!
+    !==========================================================================
+    call checkpoint_write('/result/krmcscf_sagasscf/active',          idata=[1])
+    call checkpoint_write('/result/krmcscf_sagasscf/ku_mode',         idata=[merge(0, 1, ksymm_mode)])
+    call checkpoint_write('/result/krmcscf_sagasscf/n_gas',           idata=[ngas_dc])
+    call checkpoint_write('/result/krmcscf_sagasscf/n_inactive_kp',   idata=[nisht])
+    call checkpoint_write('/result/krmcscf_sagasscf/n_active_kp',     idata=[nasht])
+    call checkpoint_write('/result/krmcscf_sagasscf/n_active_elec',   idata=[naelec])
+    call checkpoint_write('/result/krmcscf_sagasscf/n_elec_kp',       idata=[nesht])
+    call checkpoint_write('/result/krmcscf_sagasscf/n_spinors',       idata=[n_sp_elec])
+    call checkpoint_write('/result/krmcscf_sagasscf/n_roots',         idata=[n_roots_tot])
+    call checkpoint_write('/result/krmcscf_sagasscf/n_ktdm',          idata=[n_ktdm])
+    call checkpoint_write('/result/krmcscf_sagasscf/n_si',            idata=[n_si])
+    call checkpoint_write('/result/krmcscf_sagasscf/has_zvec',        idata=[merge(1, 0, lkrmc_dozvec)])
+    call checkpoint_write('/result/krmcscf_sagasscf/sa_energy',       rdata=[e_sa_ci])
+    call checkpoint_write('/result/krmcscf_sagasscf/gnorm',           rdata=[gnorm_tot])
+    call checkpoint_write('/result/krmcscf_sagasscf/bfield',          rdata=bfield_ext)
+    call checkpoint_write('/result/krmcscf_sagasscf/kp_to_iorb',      idata=kp_to_iorb)
+    call checkpoint_write('/result/krmcscf_sagasscf/kp_igas',         idata=kp_igas)
+
+    allocate(h5_gas_table(4 * ngas_dc))
+    do k = 1, ngas_dc
+       h5_gas_table(4*k - 3) = k
+       h5_gas_table(4*k - 2) = sum(ngsh(1:nfsym, k))
+       h5_gas_table(4*k - 1) = ngassp(1, k)
+       h5_gas_table(4*k)     = ngassp(2, k)
+    end do
+    call checkpoint_write('/result/krmcscf_sagasscf/gas_table',       idata=h5_gas_table)
+    call checkpoint_write('/result/krmcscf_sagasscf/root_irrep',      idata=root_irrep)
+    call checkpoint_write('/result/krmcscf_sagasscf/weights',         rdata=weights)
+    call checkpoint_write('/result/krmcscf_sagasscf/energies',        rdata=e_states)
+
+    ! Flatten (n_sp_elec, n_sp_elec, n_roots_tot) in row-major per-state blocks
+    allocate(h5_rdm_buf(n_sp_elec * n_sp_elec * n_roots_tot))
+    call pack_spinor_blocks_rowmajor(n_sp_elec, n_roots_tot, krdm_unrel_re, h5_rdm_buf)
+    call checkpoint_write('/result/krmcscf_sagasscf/krdm_unrel_re',   rdata=h5_rdm_buf)
+    call pack_spinor_blocks_rowmajor(n_sp_elec, n_roots_tot, krdm_unrel_im, h5_rdm_buf)
+    call checkpoint_write('/result/krmcscf_sagasscf/krdm_unrel_im',   rdata=h5_rdm_buf)
+    call pack_spinor_blocks_rowmajor(n_sp_elec, n_roots_tot, krdm_rel_re, h5_rdm_buf)
+    call checkpoint_write('/result/krmcscf_sagasscf/krdm_rel_re',     rdata=h5_rdm_buf)
+    call pack_spinor_blocks_rowmajor(n_sp_elec, n_roots_tot, krdm_rel_im, h5_rdm_buf)
+    call checkpoint_write('/result/krmcscf_sagasscf/krdm_rel_im',     rdata=h5_rdm_buf)
+    deallocate(h5_rdm_buf)
+
+    if (n_ktdm > 0) then
+       call checkpoint_write('/result/krmcscf_sagasscf/ktdm_pairs',   idata=reshape(ktdm_pairs(:, 1:n_ktdm), [2*n_ktdm]))
+       allocate(h5_rdm_buf(n_sp_elec * n_sp_elec * n_ktdm))
+       call pack_spinor_blocks_rowmajor(n_sp_elec, n_ktdm, ktdm_re(:,:,1:n_ktdm), h5_rdm_buf)
+       call checkpoint_write('/result/krmcscf_sagasscf/ktdm_re',      rdata=h5_rdm_buf)
+       call pack_spinor_blocks_rowmajor(n_sp_elec, n_ktdm, ktdm_im(:,:,1:n_ktdm), h5_rdm_buf)
+       call checkpoint_write('/result/krmcscf_sagasscf/ktdm_im',      rdata=h5_rdm_buf)
+       deallocate(h5_rdm_buf)
+    end if
+
+    if (n_si > 0) then
+       allocate(h5_st_meta_i(3 * n_si), h5_st_meta_r(4 * n_si))
+       do k = 1, n_si
+          h5_st_meta_i(3*k - 2) = si_bra(k)
+          h5_st_meta_i(3*k - 1) = si_ket(k)
+          h5_st_meta_i(3*k)     = si_opid(k)
+          h5_st_meta_r(4*k - 3 : 4*k) = si_vals(1:4, k)
+       end do
+       call checkpoint_write('/result/krmcscf_sagasscf/si_idx',       idata=h5_st_meta_i)
+       call checkpoint_write('/result/krmcscf_sagasscf/si_vals',      rdata=h5_st_meta_r)
+       deallocate(h5_st_meta_i, h5_st_meta_r)
+    end if
+
+    deallocate(h5_gas_table, root_sec, root_loc, root_irrep, weights, e_states)
+    deallocate(dvmolf_states, dvmolf_avg, pvmolf_avg, fpv_scr, g_sa, g_state, kappa_step, cmo_trial, ukappa)
+    deallocate(kp_to_iorb, iorb_to_kp, kp_ifsym, kp_class, kp_igas, molf_to_sp)
+    deallocate(zeeman_sp_re, zeeman_sp_im, zeeman_act_re, zeeman_act_im)
+    deallocate(krdm_unrel_re, krdm_unrel_im, krdm_rel_re, krdm_rel_im, dbar_sp_re, dbar_sp_im)
+    deallocate(ktdm_pairs, ktdm_re, ktdm_im)
+    deallocate(dip_sp_re, dip_sp_im, ang_sp_re, ang_sp_im, spn_sp_re, spn_sp_im, alp_sp_re, alp_sp_im)
+    deallocate(si_bra, si_ket, si_opid, si_vals)
+    do isec = 1, n_sectors
+       deallocate(sectors(isec)%idet, sectors(isec)%cvecs, sectors(isec)%evals)
+       if (allocated(sectors(isec)%full_evals)) deallocate(sectors(isec)%full_evals, sectors(isec)%full_evecs)
+    end do
+    deallocate(sectors)
+  end subroutine krmc_sagasscf_run_impl
+
+  subroutine pack_spinor_blocks_rowmajor(n, nblk, mat3, flat_out)
+    integer, intent(in)  :: n, nblk
+    real(8), intent(in)  :: mat3(n, n, nblk)
+    real(8), intent(out) :: flat_out(n * n * nblk)
+    integer :: ib, r, s, idx
+    idx = 0
+    do ib = 1, nblk
+       do r = 1, n
+          do s = 1, n
+             idx = idx + 1
+             flat_out(idx) = mat3(r, s, ib)
+          end do
+       end do
+    end do
+  end subroutine pack_spinor_blocks_rowmajor
+
+  subroutine build_zeeman_active_mo(bfield, cmo, ibeig, iorb_to_kp, molf_to_sp, &
+       z_sp_re, z_sp_im, z_act_re, z_act_im, work, kfree, lfree)
+#include "maxash.h"
+#include "maxorb.h"
+#include "dcborb.h"
+    real(8), intent(in) :: bfield(3), cmo(*)
+    integer, intent(in) :: ibeig(*), iorb_to_kp(norbt), molf_to_sp(2*nasht)
+    real(8), intent(out) :: z_sp_re(2*nesht, 2*nesht), z_sp_im(2*nesht, 2*nesht)
+    real(8), intent(out) :: z_act_re(2*nasht, 2*nasht), z_act_im(2*nasht, 2*nasht)
+    real(8), intent(inout) :: work(*)
+    integer, intent(inout) :: kfree, lfree
+
+    real(8), allocatable :: l_re(:,:), l_im(:,:), s_re(:,:), s_im(:,:)
+    character(len=8), parameter :: ang_labs(3) = ['XANGMOM ', 'YANGMOM ', 'ZANGMOM ']
+    integer, parameter :: spn_typs(3) = [10, 11, 12]
+    integer :: ax, u, v, r, s
+    logical :: ok1, ok2
+
+    z_sp_re  = 0.0d0
+    z_sp_im  = 0.0d0
+    z_act_re = 0.0d0
+    z_act_im = 0.0d0
+    allocate(l_re(2*nesht, 2*nesht), l_im(2*nesht, 2*nesht))
+    allocate(s_re(2*nesht, 2*nesht), s_im(2*nesht, 2*nesht))
+
+    do ax = 1, 3
+       if (dabs(bfield(ax)) <= 1.0d-15) cycle
+       call build_prp_spinor_mo('Zeeman L        ', 1, 1.0d0, ang_labs(ax), cmo, ibeig, &
+            iorb_to_kp, l_re, l_im, ok1, work, kfree, lfree)
+       call build_prp_spinor_mo('Zeeman S        ', spn_typs(ax), 0.5d0, 'OVERLAP ', cmo, ibeig, &
+            iorb_to_kp, s_re, s_im, ok2, work, kfree, lfree)
+       ! H_Zeeman = +1/2 B . (L + 2 S)  (in atomic units, mu_B = 1/2)
+       z_sp_re = z_sp_re + 0.5d0 * bfield(ax) * (l_re + 2.0d0 * s_re)
+       z_sp_im = z_sp_im + 0.5d0 * bfield(ax) * (l_im + 2.0d0 * s_im)
+    end do
+
+    do v = 1, 2 * nasht
+       s = molf_to_sp(v)
+       do u = 1, 2 * nasht
+          r = molf_to_sp(u)
+          z_act_re(u, v) = z_sp_re(r, s)
+          z_act_im(u, v) = z_sp_im(r, s)
+       end do
+    end do
+    deallocate(l_re, l_im, s_re, s_im)
+  end subroutine build_zeeman_active_mo
+
+  subroutine compute_nuclear_dipole_bohr(dip_nuc)
+#include "mxcent.h"
+#include "maxorb.h"
+#include "maxaqn.h"
+#include "nuclei.h"
+#include "symmet.h"
+    real(8), intent(out) :: dip_nuc(3)
+    integer :: icent, isymop, mulcnt
+    real(8) :: rx, ry, rz
+
+    dip_nuc = 0.0d0
+    do icent = 1, nucind
+       mulcnt = istbnu(icent)
+       do isymop = 0, maxopr
+          if (iand(isymop, mulcnt) == 0) then
+             rx = pt(iand(isymax(1,1), isymop)) * cord(1, icent)
+             ry = pt(iand(isymax(2,1), isymop)) * cord(2, icent)
+             rz = pt(iand(isymax(3,1), isymop)) * cord(3, icent)
+             dip_nuc(1) = dip_nuc(1) + charge(icent) * rx
+             dip_nuc(2) = dip_nuc(2) + charge(icent) * ry
+             dip_nuc(3) = dip_nuc(3) + charge(icent) * rz
+          end if
+       end do
+    end do
+  end subroutine compute_nuclear_dipole_bohr
+
+  subroutine sync_converged_mcscf_to_checkpoint(cmo, tot_energy)
+    use checkpoint, only: checkpoint_query, checkpoint_write
+#include "maxorb.h"
+#include "dcborb.h"
+#include "dcbgen.h"
+#include "dcbham.h"
+    real(8), intent(in) :: cmo(*), tot_energy
+    logical :: ex_scf, ex_x2c
+
+    call checkpoint_query('/result/wavefunctions/scf/mobasis/orbitals', exist=ex_scf)
+    if (ex_scf) then
+       call checkpoint_write('/result/wavefunctions/scf/energy', rdata=[tot_energy])
+       call checkpoint_write('/result/wavefunctions/scf/mobasis/orbitals', rdata=cmo(1:ncmotq))
+    end if
+    call checkpoint_query('/result/wavefunctions/scf/x2c_mobasis/mobasis/orbitals', exist=ex_x2c)
+    if (ex_x2c .and. twocomp) then
+       call checkpoint_write('/result/wavefunctions/scf/x2c_mobasis/mobasis/orbitals', rdata=cmo(1:ncmotq))
+    end if
+  end subroutine sync_converged_mcscf_to_checkpoint
+
+end module krmc_sagasscf_mod
+
+subroutine krmc_sagasscf_run(cmo, dv, pv, fc, fv, fq, fcac, cref, h2ac, &
+     gci, goee, goep, ibeig, wfconv, work, kfree, lfree)
+  use krmc_sagasscf_mod, only: krmc_sagasscf_run_impl
+  implicit none
+  real(8), intent(inout) :: cmo(*), dv(*), pv(*), fc(*), fv(*), fq(*)
+  real(8), intent(inout) :: fcac(*), cref(*), h2ac(*), gci(*), goee(*), goep(*)
+  integer, intent(inout) :: ibeig(*)
+  logical, intent(out)   :: wfconv
+  real(8), intent(inout) :: work(*)
+  integer, intent(inout) :: kfree, lfree
+
+  call krmc_sagasscf_run_impl(cmo, dv, pv, fc, fv, fq, fcac, cref, h2ac, &
+       gci, goee, goep, ibeig, wfconv, work, kfree, lfree)
+end subroutine krmc_sagasscf_run

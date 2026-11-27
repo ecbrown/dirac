@@ -16,6 +16,8 @@ symmetry         composite single    optional    # point group symmetry informat
 operators        composite single    optional    # matrix representations of operators
 wavefunctions    composite single    optional    # results for each wave function that was optimized
 hamiltonian      composite single    optional    # results from hamiltonian transformations
+krmcscf_sagasscf composite single    optional    # multi-root KR-SA-GASSCF RDMs, TDMs, and Z-vector results
+x2c_pct          composite single    optional    # pre-X2C 4c small-component basis and picture-change map
 *end
 
 *molecule
@@ -130,4 +132,52 @@ mobasis          composite single    optional    # Molecular orbitals
 *x2c
 method           string    single    optional    # Descriptive string of the method used, e.g. molecular X2C
 ao_matrices      composite single    optional    # AO representations of operators
+*end
+
+*krmcscf_sagasscf
+active           integer   single    optional    # 1 when KR-SA-GASSCF driver ran
+ku_mode          integer   single    optional    # 0 for KR, 1 for KU / finite magnetic field
+n_gas            integer   single    optional    # number of GAS subspaces (1..8)
+n_inactive_kp    integer   single    optional    # number of inactive Kramers pairs
+n_active_kp      integer   single    optional    # number of active Kramers pairs
+n_active_elec    integer   single    optional    # number of active electrons
+n_elec_kp        integer   single    optional    # total electronic Kramers pairs
+n_spinors        integer   single    optional    # total electronic spinors (2 * n_elec_kp)
+n_roots          integer   single    optional    # total ensemble spinor roots
+n_ktdm           integer   single    optional    # number of exported transition 1-RDM pairs
+n_si             integer   single    optional    # number of state-interaction operator entries
+has_zvec         integer   single    optional    # 1 when coupled-perturbed Z-vector 1-RDMs are present
+sa_energy        real      single    optional    # state-averaged ensemble energy
+gnorm            real      single    optional    # converged quaternion orbital gradient norm
+bfield           real      array     optional    # external magnetic field (Bx, By, Bz) in a.u.
+kp_to_iorb       integer   array     optional    # canonical Kramers pair to DIRAC orbital index map
+kp_igas          integer   array     optional    # GAS subspace index per canonical Kramers pair
+gas_table        integer   array     optional    # flattened (iGAS, nKP, cumMin, cumMax) table
+root_irrep       integer   array     optional    # double-group irrep index per root
+weights          real      array     optional    # normalized state-averaging weights
+energies         real      array     optional    # state total energies (Ha)
+krdm_unrel_re    real      array     optional    # unrelaxed spinor 1-RDM real blocks
+krdm_unrel_im    real      array     optional    # unrelaxed spinor 1-RDM imag blocks
+krdm_rel_re      real      array     optional    # Z-vector relaxed spinor 1-RDM real blocks
+krdm_rel_im      real      array     optional    # Z-vector relaxed spinor 1-RDM imag blocks
+ktdm_pairs       integer   array     optional    # (bra, ket) pairs for transition 1-RDMs
+ktdm_re          real      array     optional    # transition spinor 1-RDM real blocks
+ktdm_im          real      array     optional    # transition spinor 1-RDM imag blocks
+si_idx           integer   array     optional    # (bra, ket, op_id) state-interaction index triples
+si_vals          real      array     optional    # (x, y, z, frob) state-interaction matrix elements
+*end
+
+*x2c_pct
+active            integer  single    optional    # 1 when X2C picture-change checkpoint data was saved
+nfsym             integer  single    optional    # number of fermion irreps
+nz                integer  single    optional    # quaternion dimension in SO basis
+nzc1              integer  single    optional    # quaternion dimension in C1 basis
+nao_4c_c1         integer  single    optional    # total 4c (L+S) C1 AO count
+nao_l_c1          integer  single    optional    # Large-component C1 AO count
+nao_s_c1          integer  single    optional    # Small-component RKB C1 AO count
+naosh_all         integer  array     optional    # 4c AO counts per fermion irrep
+naosh_l           integer  array     optional    # Large AO counts per fermion irrep
+pct_so            real     array     optional    # X2C pctmtAO transformation matrix
+c1coef_map        real     array     optional    # exact R-linear 4c C1COEF map
+orbitals_4c_pc_C1 real     array     optional    # reconstructed 4c picture-change spinors in C1 basis
 *end
