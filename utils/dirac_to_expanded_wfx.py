@@ -1031,6 +1031,16 @@ def convert_dirac_to_expanded_wfx(
                 si_idx_sg = np.zeros((0, 3), dtype=int)
                 si_vals_sg = np.zeros((0, 4), dtype=np.float64)
 
+            k2rdm_sg = None
+            k2rdm_map_sg = None
+            if "has_kdm2" in sg and int(sg["has_kdm2"][0]) == 1:
+                n_act_k2 = int(sg["kdm2_n_act"][0])
+                k2rdm_map_sg = np.asarray(sg["kdm2_act_map"][:], dtype=int)
+                shp_k2 = (n_rt_sg, n_act_k2, n_act_k2, n_act_k2, n_act_k2)
+                k2_re_sg = np.asarray(sg["kdm2_act_re"][:], dtype=np.float64).reshape(shp_k2)
+                k2_im_sg = np.asarray(sg["kdm2_act_im"][:], dtype=np.float64).reshape(shp_k2)
+                k2rdm_sg = k2_re_sg + 1j * k2_im_sg
+
             sagas_data = {
                 "ku_mode": bool(int(sg["ku_mode"][0]) == 1),
                 "n_gas": n_gas_sg,
@@ -1054,6 +1064,8 @@ def convert_dirac_to_expanded_wfx(
                 "ktdm": ktdm_re_sg + 1j * ktdm_im_sg,
                 "si_idx": si_idx_sg,
                 "si_vals": si_vals_sg,
+                "k2rdm": k2rdm_sg,
+                "k2rdm_map": k2rdm_map_sg,
             }
 
     # Reshape C1 orbitals: Fortran order (nao_c1, nmo_total, nz_c1) -> pad to 4 quaternion units
@@ -1544,6 +1556,27 @@ def convert_dirac_to_expanded_wfx(
                 w("</KTDM Block>")
             w("</Kramers Transition Spinor 1-RDMs>")
 
+    # <Kramers State Specific Active 2-RDMs> (only when DIRAC ran with DIRAC_PGA_EXPORT_2RDM=1)
+    if sagas_data is not None and sagas_data.get("k2rdm") is not None:
+        k2 = sagas_data["k2rdm"]
+        n_act_k2 = k2.shape[1]
+        w("<Kramers State Specific Active 2-RDMs>")
+        w(f" {sagas_data['n_roots']}  {n_act_k2}  {n_spinors}")
+        w("<Active Spinor Map>")
+        w(" ".join(str(int(v)) for v in sagas_data["k2rdm_map"]))
+        w("</Active Spinor Map>")
+        for r_idx in range(sagas_data["n_roots"]):
+            w("<K2RDM Block>")
+            w(f" {r_idx + 1}  CI_UNRELAXED_GAMMA_APRQ  {n_act_k2}")
+            w("<Real Part>")
+            w(fmt_floats_5(np.real(k2[r_idx]).ravel(order="C")))
+            w("</Real Part>")
+            w("<Imag Part>")
+            w(fmt_floats_5(np.imag(k2[r_idx]).ravel(order="C")))
+            w("</Imag Part>")
+            w("</K2RDM Block>")
+        w("</Kramers State Specific Active 2-RDMs>")
+
     # <X2C Picture Change Density>: probe-point comparison of bare 2c vs PC-corrected 4c X2C / 4c-DC
     probe_pts = build_canonical_probe_points(nuc_coords)
     x2c_pc_summary: Optional[Dict[str, Any]] = None
@@ -1906,6 +1939,20 @@ def parse_expanded_wfx_relativistic(wfx_path: str) -> Dict[str, Any]:
             im_m = np.fromstring(extract_tag("Imag Part", blk), sep=" ").reshape(n_sp_b, n_sp_b)
             ktdm_blocks.append({"bra": bra_i, "ket": ket_i, "tdm": re_m + 1j * im_m})
 
+    # Optional state-specific active-space 2-RDMs: Gamma_{pqrs} = <a+_p a+_r a_s a_q> in active-spinor index order
+    k2rdm_blocks: List[Dict[str, Any]] = []
+    k2rdm_map = None
+    k2_sec = extract_tag("Kramers State Specific Active 2-RDMs")
+    if k2_sec:
+        map_txt = extract_tag("Active Spinor Map", k2_sec)
+        k2rdm_map = np.fromstring(map_txt, sep=" ", dtype=float).astype(int)
+        for blk in re.findall(r"<K2RDM Block>\s*(.*?)\s*</K2RDM Block>", k2_sec, re.DOTALL):
+            hdr = blk.splitlines()[0].split()
+            st_i, kind_s, n_a = int(hdr[0]), hdr[1], int(hdr[2])
+            re_t = np.fromstring(extract_tag("Real Part", blk), sep=" ").reshape((n_a,) * 4)
+            im_t = np.fromstring(extract_tag("Imag Part", blk), sep=" ").reshape((n_a,) * 4)
+            k2rdm_blocks.append({"state": st_i, "kind": kind_s, "gamma": re_t + 1j * im_t})
+
     x2c_pc_block = None
     x2c_txt = extract_tag("X2C Picture Change Density")
     if x2c_txt:
@@ -1941,6 +1988,8 @@ def parse_expanded_wfx_relativistic(wfx_path: str) -> Dict[str, Any]:
         "state_weights": np.asarray(state_weights, dtype=np.float64),
         "krdm_blocks": krdm_blocks,
         "ktdm_blocks": ktdm_blocks,
+        "k2rdm_blocks": k2rdm_blocks,
+        "k2rdm_map": k2rdm_map,
         "x2c_pc_block": x2c_pc_block,
         "no_occs": no_occs,
         "c_no": c_no,

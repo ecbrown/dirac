@@ -1815,6 +1815,10 @@ contains
     integer :: iv1(1), n_gas, n_inact, n_aelec, n_sp, n_roots, n_ktdm, has_zvec, k, n2
     integer, allocatable :: gas_tbl(:), ktdm_p(:)
     real(8), allocatable :: rdm_re(:), rdm_im(:), rdm_rrel(:), rdm_irel(:), tdm_re(:), tdm_im(:)
+    logical :: has_k2_dset
+    integer :: has_k2, n_act_k2, n4, i4, off4
+    integer, allocatable :: k2_map(:)
+    real(8), allocatable :: p2_re(:), p2_im(:)
 
     call checkpoint_query('/result/krmcscf_sagasscf/active', exist=sagas_act)
     if (.not. sagas_act) return
@@ -1890,7 +1894,46 @@ contains
           write(lu, '(A)') '</KTDM Block>'
        end do
        write(lu, '(A)') '</Kramers Transition Spinor 1-RDMs>'
-       deallocate(ktdm_p, tdm_re, tdm_im)
+        deallocate(ktdm_p, tdm_re, tdm_im)
+     end if
+
+    ! Optional state-specific ACTIVE-space 2-RDMs (only when run with DIRAC_PGA_EXPORT_2RDM=1)
+    has_k2 = 0
+    call checkpoint_query('/result/krmcscf_sagasscf/has_kdm2', exist=has_k2_dset)
+    if (has_k2_dset) then
+       call checkpoint_read('/result/krmcscf_sagasscf/has_kdm2', idata=iv1)
+       has_k2 = iv1(1)
+    end if
+    if (has_k2 == 1) then
+       call checkpoint_read('/result/krmcscf_sagasscf/kdm2_n_act', idata=iv1)
+       n_act_k2 = iv1(1)
+       n4 = n_act_k2**4
+       allocate(k2_map(n_act_k2), p2_re(n4 * n_roots), p2_im(n4 * n_roots))
+       call checkpoint_read('/result/krmcscf_sagasscf/kdm2_act_map', idata=k2_map)
+       call checkpoint_read('/result/krmcscf_sagasscf/kdm2_act_re',  rdata=p2_re)
+       call checkpoint_read('/result/krmcscf_sagasscf/kdm2_act_im',  rdata=p2_im)
+       write(lu, '(A)') '<Kramers State Specific Active 2-RDMs>'
+       write(lu, '(1X,I0,2X,I0,2X,I0)') n_roots, n_act_k2, n_sp
+       write(lu, '(A)') '<Active Spinor Map>'
+       do i4 = 1, n_act_k2
+          write(lu, '(1X,I0)', advance='no') k2_map(i4)
+          if (mod(i4, 10) == 0 .or. i4 == n_act_k2) write(lu, *)
+       end do
+       write(lu, '(A)') '</Active Spinor Map>'
+       do k = 1, n_roots
+          off4 = (k - 1) * n4
+          write(lu, '(A)') '<K2RDM Block>'
+          write(lu, '(1X,I0,A,I0)') k, '  CI_UNRELAXED_GAMMA_APRQ  ', n_act_k2
+          write(lu, '(A)') '<Real Part>'
+          call write_real_block_5(lu, p2_re(off4 + 1 : off4 + n4), n4)
+          write(lu, '(A)') '</Real Part>'
+          write(lu, '(A)') '<Imag Part>'
+          call write_real_block_5(lu, p2_im(off4 + 1 : off4 + n4), n4)
+          write(lu, '(A)') '</Imag Part>'
+          write(lu, '(A)') '</K2RDM Block>'
+       end do
+       write(lu, '(A)') '</Kramers State Specific Active 2-RDMs>'
+       deallocate(k2_map, p2_re, p2_im)
     end if
   end subroutine write_sagasscf_wfx_blocks_fortran
 

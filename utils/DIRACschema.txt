@@ -165,6 +165,11 @@ ktdm_re          real      array     optional    # transition spinor 1-RDM real 
 ktdm_im          real      array     optional    # transition spinor 1-RDM imag blocks
 si_idx           integer   array     optional    # (bra, ket, op_id) state-interaction index triples
 si_vals          real      array     optional    # (x, y, z, frob) state-interaction matrix elements
+has_kdm2         integer   single    optional    # 1 when state-specific active-space 2-RDMs were exported (env DIRAC_PGA_EXPORT_2RDM=1)
+kdm2_n_act       integer   single    optional    # number of active spinors (2 * n_active_kp) in the exported 2-RDM
+kdm2_act_map     integer   array     optional    # canonical spinor index (1-based) of each active-space index
+kdm2_act_re      real      array     optional    # state-specific active 2-RDM P(p,q,r,s) real part, row-major, per root
+kdm2_act_im      real      array     optional    # state-specific active 2-RDM P(p,q,r,s) imaginary part, row-major, per root
 *end
 
 *x2c_pct

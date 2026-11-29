@@ -37,6 +37,10 @@ module krmc_sagasscf_mod
      real(8), allocatable :: full_evecs(:,:)! (ndet*nz_ci, ndet) when full_diag
   end type ci_sector_t
 
+  ! Set once per run from the environment: DIRAC_PGA_EXPORT_2RDM=1 stores the state-specific
+  ! ACTIVE-space 2-RDM (DIRAC P = <CL|x+_{pq,rs}|CR>) for every root and exports it to PGA-WFX-2.0.
+  logical, save :: pga_export_2rdm = .false.
+
 contains
 
   !----------------------------------------------------------------------------
@@ -406,7 +410,7 @@ contains
   !----------------------------------------------------------------------------
   subroutine solve_all_ci_sectors(n_sectors, sectors, n_roots_tot, root_sec, root_loc, &
        weights, cmo, ibeig, fc, fcac, h2ac, ecore_out, e_states, &
-       dvmolf_states, dvmolf_avg, pvmolf_avg, zeeman_act_re, zeeman_act_im, has_zeeman, &
+dvmolf_states, dvmolf_avg, pvmolf_avg, pvmolf_states, zeeman_act_re, zeeman_act_im, has_zeeman, &
        work, kfree, lfree)
 #include "priunit.h"
 #include "maxash.h"
@@ -425,6 +429,7 @@ contains
     real(8), intent(out) :: dvmolf_states(2*nasht, 2*nasht, 2, n_roots_tot)
     real(8), intent(out) :: dvmolf_avg(2*nasht, 2*nasht, 2)
     real(8), intent(out) :: pvmolf_avg(2*nasht, 2*nasht, 2*nasht, 2*nasht, 2)
+    real(8), intent(inout) :: pvmolf_states(:,:,:,:,:,:)
     real(8), intent(in) :: zeeman_act_re(2*nasht, 2*nasht), zeeman_act_im(2*nasht, 2*nasht)
     logical, intent(in) :: has_zeeman
     real(8), intent(inout) :: work(*)
@@ -531,10 +536,11 @@ contains
        call gascip_setup(opt_ucibos, sectors(isec)%isym, 0)
        dv_tmp = 0.0d0
        pv_tmp = 0.0d0
-       call gascip_rmakdm(.true., (weights(ir) > 0.0d0), ndet, sectors(isec)%idet, &
+       call gascip_rmakdm(.true., (weights(ir) > 0.0d0 .or. pga_export_2rdm), ndet, sectors(isec)%idet, &
             sectors(isec)%cvecs(:, l), sectors(isec)%cvecs(:, l), dv_tmp, pv_tmp, 0)
 
        dvmolf_states(:, :, :, ir) = dv_tmp
+       if (pga_export_2rdm) pvmolf_states(:, :, :, :, :, ir) = pv_tmp
        if (weights(ir) > 0.0d0) then
           dvmolf_avg = dvmolf_avg + weights(ir) * dv_tmp
           pvmolf_avg = pvmolf_avg + weights(ir) * pv_tmp
@@ -1635,6 +1641,9 @@ contains
     integer(8), allocatable :: idet_tmp(:,:), jstr_tmp(:)
 
     real(8), allocatable :: dvmolf_states(:,:,:,:), dvmolf_avg(:,:,:), pvmolf_avg(:,:,:,:,:)
+    real(8), allocatable :: pvmolf_states(:,:,:,:,:,:), h5_p2_re(:), h5_p2_im(:)
+    integer :: i4_p, i4_q, i4_r, i4_s, off4, idx4, n_act4, env_len, env_stat
+    character(len=16) :: env_val
     real(8), allocatable :: fpv_scr(:), g_sa(:), g_state(:), kappa_step(:), cmo_trial(:), ukappa(:)
     real(8), allocatable :: a_sa(:,:), a_eig(:), a_vecs(:,:), work_lap(:), rhs_proj(:)
     real(8), allocatable :: sig_ci_all(:,:,:), z_vec(:), sig_z(:), lambda_ij(:)
@@ -1795,6 +1804,18 @@ contains
     end do
     write(lupri, '(A,I6)') '  * Non-redundant quaternion orbital rotations (e-e + e-p): ', nzxoptq
 
+    pga_export_2rdm = .false.
+    env_val = ' '
+    call get_environment_variable('DIRAC_PGA_EXPORT_2RDM', env_val, env_len, env_stat)
+    if (env_stat == 0 .and. env_len >= 1) pga_export_2rdm = (env_val(1:1) == '1')
+    if (nasht <= 1 .or. naelec <= 1) pga_export_2rdm = .false.
+    if (pga_export_2rdm) then
+       allocate(pvmolf_states(2*nasht, 2*nasht, 2*nasht, 2*nasht, 2, n_roots_tot))
+       pvmolf_states = 0.0d0
+       write(lupri, '(A)') '  * DIRAC_PGA_EXPORT_2RDM=1: exporting active 2-RDMs'
+    else
+       allocate(pvmolf_states(1, 1, 1, 1, 1, 1))
+    end if
     allocate(dvmolf_states(2*nasht, 2*nasht, 2, n_roots_tot))
     allocate(dvmolf_avg(2*nasht, 2*nasht, 2))
     allocate(pvmolf_avg(2*nasht, 2*nasht, 2*nasht, 2*nasht, 2))
@@ -1843,7 +1864,7 @@ contains
        ! Solve multi-root GAS-CI across all sectors
        call solve_all_ci_sectors(n_sectors, sectors, n_roots_tot, root_sec, root_loc, &
             weights, cmo, ibeig, fc, fcac, h2ac, ecore_cur, e_states, &
-            dvmolf_states, dvmolf_avg, pvmolf_avg, zeeman_act_re, zeeman_act_im, has_zeeman, &
+dvmolf_states, dvmolf_avg, pvmolf_avg, pvmolf_states, zeeman_act_re, zeeman_act_im, has_zeeman, &
             work, kfree, lfree)
        e_sa_ci = dot_product(weights, e_states) + e_lvcorr_mc
 
@@ -2033,7 +2054,7 @@ contains
           end if
           call solve_all_ci_sectors(n_sectors, sectors, n_roots_tot, root_sec, root_loc, &
                weights, cmo, ibeig, fc, fcac, h2ac, ecore_cur, e_states, &
-               dvmolf_states, dvmolf_avg, pvmolf_avg, zeeman_act_re, zeeman_act_im, has_zeeman, &
+dvmolf_states, dvmolf_avg, pvmolf_avg, pvmolf_states, zeeman_act_re, zeeman_act_im, has_zeeman, &
                work, kfree, lfree)
           val_re = dot_product(weights, e_states) + e_lvcorr_mc
           if (val_re <= e_sa_ci + 1.0d-9) then
@@ -2598,8 +2619,52 @@ contains
        deallocate(h5_st_meta_i, h5_st_meta_r)
     end if
 
+    call checkpoint_write('/result/krmcscf_sagasscf/has_kdm2', idata=[merge(1, 0, pga_export_2rdm)])
+    if (pga_export_2rdm) then
+       ! Row-major flatten of Gamma(p,q,r,s) (p slowest, s fastest) per root, ACTIVE Molfdir index order;
+       ! kdm2_act_map = canonical spinor index of each active index.
+       n_act4 = n_act_sp**4
+       allocate(h5_p2_re(n_act4 * n_roots_tot), h5_p2_im(n_act4 * n_roots_tot))
+       h5_p2_re = 0.0d0
+       h5_p2_im = 0.0d0
+       do ir = 1, n_roots_tot
+          do i4_s = 1, n_act_sp
+             do i4_r = 1, n_act_sp
+                do i4_q = 1, n_act_sp
+                   do i4_p = 1, n_act_sp
+                      idx4 = ((i4_p - 1) * n_act_sp + (i4_q - 1)) * n_act_sp + (i4_r - 1)
+                      off4 = (ir - 1) * n_act4 + idx4 * n_act_sp + i4_s
+                      ! DIRAC stores only ONE triangle of the pair index (pq) <-> (rs); the full symmetric
+                      ! Gamma_{pqrs} = <a+_p a+_r a_s a_q> (sum_{pr} Gamma_{pprr} = N(N-1)) is the stored value plus its
+                      ! pair-swap (no complex conjugation: Gamma_{rspq} = Gamma_{pqrs}); diagonal pairs are not doubled.
+                      if (i4_p == i4_r .and. i4_q == i4_s) then
+                         h5_p2_re(off4) = pvmolf_states(i4_p, i4_q, i4_r, i4_s, 1, ir)
+                      else
+                         h5_p2_re(off4) = pvmolf_states(i4_p, i4_q, i4_r, i4_s, 1, ir) &
+                                        + pvmolf_states(i4_r, i4_s, i4_p, i4_q, 1, ir)
+                      end if
+                      if (nz_ci >= 2 .or. nz >= 2) then
+                         if (i4_p == i4_r .and. i4_q == i4_s) then
+                            h5_p2_im(off4) = pvmolf_states(i4_p, i4_q, i4_r, i4_s, 2, ir)
+                         else
+                            h5_p2_im(off4) = pvmolf_states(i4_p, i4_q, i4_r, i4_s, 2, ir) &
+                                           + pvmolf_states(i4_r, i4_s, i4_p, i4_q, 2, ir)
+                         end if
+                      end if
+                   end do
+                end do
+             end do
+          end do
+       end do
+       call checkpoint_write('/result/krmcscf_sagasscf/kdm2_n_act',   idata=[n_act_sp])
+       call checkpoint_write('/result/krmcscf_sagasscf/kdm2_act_map', idata=molf_to_sp(1:n_act_sp))
+       call checkpoint_write('/result/krmcscf_sagasscf/kdm2_act_re',  rdata=h5_p2_re)
+       call checkpoint_write('/result/krmcscf_sagasscf/kdm2_act_im',  rdata=h5_p2_im)
+       deallocate(h5_p2_re, h5_p2_im)
+    end if
+
     deallocate(h5_gas_table, root_sec, root_loc, root_irrep, weights, e_states)
-    deallocate(dvmolf_states, dvmolf_avg, pvmolf_avg, fpv_scr, g_sa, g_state, kappa_step, cmo_trial, ukappa)
+    deallocate(dvmolf_states, dvmolf_avg, pvmolf_avg, pvmolf_states, fpv_scr, g_sa, g_state, kappa_step, cmo_trial, ukappa)
     deallocate(kp_to_iorb, iorb_to_kp, kp_ifsym, kp_class, kp_igas, molf_to_sp)
     deallocate(zeeman_sp_re, zeeman_sp_im, zeeman_act_re, zeeman_act_im)
     deallocate(krdm_unrel_re, krdm_unrel_im, krdm_rel_re, krdm_rel_im, dbar_sp_re, dbar_sp_im)
