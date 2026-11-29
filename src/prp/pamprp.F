@@ -117,6 +117,10 @@ C
 #endif
          CALL TITLER('Properties for ' // trim(WFlabel) //
      &               ' wave function','*',110)
+C        ecbrown: after KR-SA-GASSCF, say that DHF properties are those of
+C        the SCF wave function, and warn when the KR-SA-GASSCF wave function
+C        of the KRMC pass is not converged (pga_wfx_export.F90)
+         CALL PGA_SAGAS_PROPERTY_WARNING(WF)
 
          IF (WF .EQ. 'EOM ') THEN
            CALL number_of_states(state)

@@ -72,6 +72,16 @@ ATOMIC_SYMBOLS = {
 }
 
 
+
+def _h5_string(dset) -> str:
+    """Scalar HDF5 string dataset of a DIRAC checkpoint (blank-padded) as a stripped str."""
+    v = dset[()]
+    if isinstance(v, np.ndarray):
+        v = v.reshape(-1)[0] if v.size else b""
+    if isinstance(v, (bytes, np.bytes_)):
+        v = v.decode("utf-8", errors="replace")
+    return str(v).strip()
+
 def hermit_cartesian_lmn_order(l_val: int) -> List[Tuple[int, int, int]]:
     """Canonical HERMIT / DIRAC Cartesian AO ordering for shell angular momentum L."""
     out: List[Tuple[int, int, int]] = []
@@ -285,8 +295,13 @@ def parse_dirac_output(out_path: Optional[str]) -> Dict[str, Any]:
                 ]
             break
 
-    # 4. Dipole moment (a.u.)
+    # 4. Dipole moment (a.u.); also by property wave function ("Properties for KRMC wave function", ...)
+    info["dipole_au_by_wf"] = {}
+    cur_prp_wf = None
     for i, ln in enumerate(lines):
+        m_wf = re.search(r"Properties for (\S+) wave function", ln)
+        if m_wf:
+            cur_prp_wf = m_wf.group(1)
         if "* Dipole moment:" in ln:
             dip: Dict[str, List[float]] = {"elec": [0.0, 0.0, 0.0], "nuc": [0.0, 0.0, 0.0], "tot": [0.0, 0.0, 0.0]}
             found_au = False
@@ -303,6 +318,7 @@ def parse_dirac_output(out_path: Optional[str]) -> Dict[str, Any]:
                     found_au = True
             if found_au:
                 info["dipole_au"] = dip
+                info["dipole_au_by_wf"][cur_prp_wf] = dip
 
     # 5. PAMPRPRSP Linear Response Excitations (*EXCITATION)
     exc_list: List[Dict[str, Any]] = []
@@ -887,6 +903,13 @@ def convert_dirac_to_expanded_wfx(
             mo_grp = f[f"{wf_root}/x2c_mobasis/mobasis"]
         else:
             mo_grp = f[f"{wf_root}/mobasis"]
+        # After KR-SA-GASSCF the final orbitals (and their C1 data) are in /result/krmcscf_sagasscf; the
+        # SCF group keeps the SCF wave function. (Older checkpoints had them written over the SCF group.)
+        if "result/krmcscf_sagasscf/active" in f and "result/krmcscf_sagasscf/mobasis/nz" in f:
+            if "result/krmcscf_sagasscf/x2c_mobasis/mobasis/nz" in f and ham_str.endswith("X2C"):
+                mo_grp = f["result/krmcscf_sagasscf/x2c_mobasis/mobasis"]
+            else:
+                mo_grp = f["result/krmcscf_sagasscf/mobasis"]
 
         tot_energy = float(f[f"{wf_root}/energy"][0])
         if "krmcscf" in out_info["energies"] and "KRMCSCF" in model_str:
@@ -1053,6 +1076,9 @@ def convert_dirac_to_expanded_wfx(
                 "has_zvec": has_zvec_sg,
                 "sa_energy": sa_energy_sg,
                 "gnorm": float(sg["gnorm"][0]),
+                # convergence of the orbital optimization (absent on checkpoints of older versions)
+                "converged": (bool(int(sg["converged"][0]) == 1) if "converged" in sg else None),
+                "convergence": (_h5_string(sg["convergence"]) if "convergence" in sg else ""),
                 "kp_igas": np.asarray(sg["kp_igas"][:], dtype=int),
                 "gas_table": np.asarray(sg["gas_table"][:], dtype=int).reshape((n_gas_sg, 4)),
                 "root_irrep": np.asarray(sg["root_irrep"][:], dtype=int),
@@ -1067,6 +1093,24 @@ def convert_dirac_to_expanded_wfx(
                 "k2rdm": k2rdm_sg,
                 "k2rdm_map": k2rdm_map_sg,
             }
+
+    # After KR-SA-GASSCF the DHF/HF/DFT pass of the property module describes the SCF wave function (the
+    # driver leaves /result/wavefunctions/scf untouched; DIRAC prints a NOTE there): its dipole,
+    # excitations, polarizabilities, shieldings and PV energy are not properties of the state-averaged
+    # density of this file. Keep only a dipole from a KRMC property pass, whose density is the
+    # state-averaged one (MCDENS), and leave the other output-parsed blocks out.
+    dropped_out_props: List[str] = []
+    if sagas_data is not None:
+        dip_krmc = out_info.get("dipole_au_by_wf", {}).get("KRMC")
+        if out_info.get("dipole_au") is not None and dip_krmc is None:
+            dropped_out_props.append("dipole_au")
+        for key_p in ("excitations", "polarizabilities", "nmr_shieldings"):
+            if out_info.get(key_p):
+                dropped_out_props.append(key_p)
+        if out_info.get("epv_au") is not None:
+            dropped_out_props.append("epv_au")
+        out_info = dict(out_info, dipole_au=dip_krmc, excitations=[], polarizabilities=[],
+                        nmr_shieldings=[], epv_au=None)
 
     # Reshape C1 orbitals: Fortran order (nao_c1, nmo_total, nz_c1) -> pad to 4 quaternion units
     c_ao_all = np.zeros((nao_c1, nmo_total, 4), dtype=np.float64)
@@ -1139,11 +1183,14 @@ def convert_dirac_to_expanded_wfx(
         # Build exact ensemble scalar AO density d_ao_l from full complex spinor 1-RDM
         d_ao_l = np.real(np.einsum("pq,pac,qbc->ab", dbar_sp, np.conj(sp_ao_l), sp_ao_l, optimize=True))
         # Recompute integrated L/S densities using full off-diagonal spinor 1-RDM!
+        # rho = sum_pq D_pq psi_p^+ psi_q (D_pq = <a+_p a_q>), so int rho_L = sum_pq D_pq <psi_p|psi_q>_L,
+        # no transpose (with the transpose, 4c complex cases were off by ~1e-8; the pairing was checked
+        # with the dipole moment of asymmetric H2O in Cs, 4C-DC: equal to the driver's to 1e-9)
         s_sp_l = np.einsum("ric,ij,sjc->rs", np.conj(sp_l_explicit), s_prim_l, sp_l_explicit, optimize=True)
-        int_rho_l = float(np.real(np.sum(dbar_sp * s_sp_l.T)))
+        int_rho_l = float(np.real(np.sum(dbar_sp * s_sp_l)))
         if has_physical_small:
             s_sp_s = np.einsum("ric,ij,sjc->rs", np.conj(sp_s_explicit), s_prim_s, sp_s_explicit, optimize=True)
-            int_rho_s = float(np.real(np.sum(dbar_sp * s_sp_s.T)))
+            int_rho_s = float(np.real(np.sum(dbar_sp * s_sp_s)))
         else:
             int_rho_s = 0.0
         int_psi_dag_psi = int_rho_l + int_rho_s
@@ -1195,8 +1242,9 @@ def convert_dirac_to_expanded_wfx(
     out_lines: List[str] = []
     w = out_lines.append
 
+    sa_not_conv = sagas_data is not None and sagas_data.get("converged") is False
     w("<Title>")
-    w(f" DIRAC {model_str} ({ham_str}) PGA-WFX-2.0 Expanded Wavefunction")
+    w(f" DIRAC {model_str} ({ham_str}) PGA-WFX-2.0 Expanded Wavefunction" + (" NOT CONVERGED" if sa_not_conv else ""))
     w("</Title>")
     w("<Keywords>")
     w(" GTO")
@@ -1426,6 +1474,12 @@ def convert_dirac_to_expanded_wfx(
     w("</Kramers Symmetry Mode>")
 
     if sagas_data is not None:
+        # Convergence of the KR-SA-GASSCF orbital optimization (same tag as the native DIRAC.wfx)
+        if sagas_data.get("converged") is not None:
+            w("<KR-SA-GASSCF Convergence>")
+            w(" CONVERGED" if sagas_data["converged"] else " NOT CONVERGED")
+            w(f" {sagas_data['convergence']}")
+            w("</KR-SA-GASSCF Convergence>")
         w("<GAS Subspace Specification>")
         w(
             f" {sagas_data['n_gas']}  {sagas_data['n_inactive_kp']}  "
@@ -1778,6 +1832,7 @@ def convert_dirac_to_expanded_wfx(
             float(eig_elec[p]) for p in range(n_kp) if occ_elec[p] <= 1e-8
         ][:6],
         "dipole_au": out_info["dipole_au"],
+        "dropped_output_properties": dropped_out_props,
         "excitations": exc_list,
         "polarizabilities": out_info["polarizabilities"],
         "nmr_shieldings": out_info["nmr_shieldings"],
@@ -1794,6 +1849,8 @@ def convert_dirac_to_expanded_wfx(
                 "n_roots": sagas_data["n_roots"],
                 "sa_energy_au": sagas_data["sa_energy"],
                 "gnorm": sagas_data["gnorm"],
+                "converged": sagas_data.get("converged"),
+                "convergence": sagas_data.get("convergence", ""),
                 "gas_table": sagas_data["gas_table"].tolist(),
                 "weights": sagas_data["weights"].tolist(),
                 "state_energies_au": sagas_data["energies"].tolist(),
@@ -1878,6 +1935,12 @@ def parse_expanded_wfx_relativistic(wfx_path: str) -> Dict[str, Any]:
     kramers_mode = (extract_tag("Kramers Symmetry Mode") or "KR").strip()
     n_spinors_txt = extract_tag("Kramers Spinor Count")
     n_spinors = int(n_spinors_txt) if n_spinors_txt else (2 * n_kp)
+
+    conv_txt = extract_tag("KR-SA-GASSCF Convergence")
+    sagas_convergence = None
+    if conv_txt:
+        clines = [ln.strip() for ln in conv_txt.strip().splitlines() if ln.strip()]
+        sagas_convergence = {"converged": clines[0] == "CONVERGED", "text": " ".join(clines[1:])}
 
     gas_spec = None
     gas_txt = extract_tag("GAS Subspace Specification")
@@ -1985,6 +2048,7 @@ def parse_expanded_wfx_relativistic(wfx_path: str) -> Dict[str, Any]:
         "sp_basis_l": sp_basis_l,
         "sp_basis_s": sp_basis_s,
         "gas_spec": gas_spec,
+        "sagas_convergence": sagas_convergence,
         "state_weights": np.asarray(state_weights, dtype=np.float64),
         "krdm_blocks": krdm_blocks,
         "ktdm_blocks": ktdm_blocks,
@@ -2108,6 +2172,19 @@ def main() -> int:
             f"({summary['hamiltonian']}, L/S prims={summary['n_prim_large']}/{summary['n_prim_small']}, "
             f"int(psi^+psi)={summary['integrated_psi_dag_psi']:.12f}, "
             f"|err_Ne|={summary['electron_count_error']:.2e})"
+        )
+        if summary.get("dropped_output_properties"):
+            print(
+                "  [PGA-WFX-2.0] KR-SA-GASSCF: not written (from a non-KRMC property pass, not the "
+                "state-averaged density): " + ", ".join(summary["dropped_output_properties"])
+            )
+    sg_sum = summary.get("kr_sagasscf") or {}
+    if sg_sum.get("converged") is False:
+        # also with --quiet: an unconverged wave function must not pass unnoticed
+        print(
+            "  [PGA-WFX-2.0] WARNING: KR-SA-GASSCF NOT CONVERGED (" + str(sg_sum.get("convergence", "")) + "); "
+            + str(summary["wfx_path"]) + " is labelled NOT CONVERGED",
+            file=sys.stderr,
         )
     return 0
 

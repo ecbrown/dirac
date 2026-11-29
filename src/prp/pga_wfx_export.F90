@@ -36,6 +36,19 @@ module pga_wfx_export_mod
   public :: pga_export_wfx_impl
   public :: pga_save_x2c_pct_checkpoint_impl
 
+  ! KR-SA-GASSCF ensemble from /result/krmcscf_sagasscf on CHECKPOINT.h5 (see read_sagas_ensemble)
+  type :: sagas_ensemble_t
+     integer :: n_sp = 0, n_roots = 0, n_inact_kp = 0, ku_mode = 0, has_zvec = 0
+     real(8) :: sa_energy = 0.0d0
+     real(8) :: bfield(3) = 0.0d0
+     real(8), allocatable :: weights(:), energies(:)
+     integer, allocatable :: root_irrep(:), kp_igas(:)
+     ! per-root spinor 1-RDMs exactly as stored: row-major, element (p,q) of root I at (I-1)*n_sp**2 + (p-1)*n_sp + q
+     real(8), allocatable :: unrel_re(:), unrel_im(:), rel_re(:), rel_im(:)
+     ! state-averaged spinor 1-RDM dbar(p,q) = sum_I w_I D_I(p,q) (CI_UNRELAXED)
+     complex(8), allocatable :: dbar(:,:)
+  end type sagas_ensemble_t
+
   type :: raw_prim_set_t
      integer :: n_prim = 0
      integer :: n_ao = 0
@@ -515,6 +528,140 @@ contains
     deallocate(pct_so, cso_id, cao_tmp, map_flat)
   end subroutine pga_save_x2c_pct_checkpoint_impl
 
+  !----------------------------------------------------------------------------
+  ! Read the KR-SA-GASSCF ensemble written by src/krmc/krmc_sagasscf.F90.
+  ! The spinor 1-RDMs are stored row-major per root (column index fastest), so
+  ! element (p,q) of root I is at (I-1)*n_sp**2 + (p-1)*n_sp + q; a column-major
+  ! reshape would give the transpose, i.e. the complex conjugate. dbar is the
+  ! average of the CI_UNRELAXED matrices with the (normalized) weights: the
+  ! state-averaged density for which the KR-SA-GASSCF orbitals are optimized, and
+  ! the one utils/dirac_to_expanded_wfx.py writes. With with_states the per-root
+  ! matrices (also the Z-vector relaxed ones) are kept for the per-root blocks.
+  !----------------------------------------------------------------------------
+  subroutine read_sagas_ensemble(ens, with_states)
+    type(sagas_ensemble_t), intent(out) :: ens
+    logical, intent(in) :: with_states
+    integer :: iv1(1), ir, p, q, off, n2
+    real(8) :: rv1(1)
+
+    call checkpoint_read('/result/krmcscf_sagasscf/n_spinors',     idata=iv1); ens%n_sp       = iv1(1)
+    call checkpoint_read('/result/krmcscf_sagasscf/n_roots',       idata=iv1); ens%n_roots    = iv1(1)
+    call checkpoint_read('/result/krmcscf_sagasscf/n_inactive_kp', idata=iv1); ens%n_inact_kp = iv1(1)
+    call checkpoint_read('/result/krmcscf_sagasscf/ku_mode',       idata=iv1); ens%ku_mode    = iv1(1)
+    call checkpoint_read('/result/krmcscf_sagasscf/has_zvec',      idata=iv1); ens%has_zvec   = iv1(1)
+    call checkpoint_read('/result/krmcscf_sagasscf/sa_energy',     rdata=rv1); ens%sa_energy  = rv1(1)
+    call checkpoint_read('/result/krmcscf_sagasscf/bfield',        rdata=ens%bfield)
+
+    allocate(ens%weights(ens%n_roots), ens%energies(ens%n_roots), ens%root_irrep(ens%n_roots))
+    allocate(ens%kp_igas(max(1, ens%n_sp / 2)))
+    ens%kp_igas = 0
+    call checkpoint_read('/result/krmcscf_sagasscf/weights',    rdata=ens%weights)
+    call checkpoint_read('/result/krmcscf_sagasscf/energies',   rdata=ens%energies)
+    call checkpoint_read('/result/krmcscf_sagasscf/root_irrep', idata=ens%root_irrep)
+    if (ens%n_sp >= 2) call checkpoint_read('/result/krmcscf_sagasscf/kp_igas', idata=ens%kp_igas(1:ens%n_sp/2))
+
+    n2 = ens%n_sp * ens%n_sp
+    allocate(ens%unrel_re(n2 * ens%n_roots), ens%unrel_im(n2 * ens%n_roots))
+    call checkpoint_read('/result/krmcscf_sagasscf/krdm_unrel_re', rdata=ens%unrel_re)
+    call checkpoint_read('/result/krmcscf_sagasscf/krdm_unrel_im', rdata=ens%unrel_im)
+
+    allocate(ens%dbar(ens%n_sp, ens%n_sp))
+    ens%dbar = (0.0d0, 0.0d0)
+    do ir = 1, ens%n_roots
+       off = (ir - 1) * n2
+       do p = 1, ens%n_sp
+          do q = 1, ens%n_sp
+             ens%dbar(p, q) = ens%dbar(p, q) + ens%weights(ir) * &
+                  cmplx(ens%unrel_re(off + (p-1)*ens%n_sp + q), ens%unrel_im(off + (p-1)*ens%n_sp + q), kind=8)
+          end do
+       end do
+    end do
+
+    if (with_states) then
+       allocate(ens%rel_re(n2 * ens%n_roots), ens%rel_im(n2 * ens%n_roots))
+       call checkpoint_read('/result/krmcscf_sagasscf/krdm_rel_re', rdata=ens%rel_re)
+       call checkpoint_read('/result/krmcscf_sagasscf/krdm_rel_im', rdata=ens%rel_im)
+    else
+       deallocate(ens%unrel_re, ens%unrel_im)
+    end if
+  end subroutine read_sagas_ensemble
+
+  ! Root ir of a row-major per-root spinor matrix set as a complex (p,q) matrix
+  subroutine sagas_root_matrix(n_sp, ir, flat_re, flat_im, dmat)
+    integer, intent(in) :: n_sp, ir
+    real(8), intent(in) :: flat_re(:), flat_im(:)
+    complex(8), intent(out) :: dmat(n_sp, n_sp)
+    integer :: p, q, off
+    off = (ir - 1) * n_sp * n_sp
+    do p = 1, n_sp
+       do q = 1, n_sp
+          dmat(p, q) = cmplx(flat_re(off + (p-1)*n_sp + q), flat_im(off + (p-1)*n_sp + q), kind=8)
+       end do
+    end do
+  end subroutine sagas_root_matrix
+
+  !----------------------------------------------------------------------------
+  ! Explicit two-spinor coefficients of the Kramers pairs, as written to the WFX
+  ! file (and by utils/dirac_to_expanded_wfx.py): rows 2p-1 (unbarred) and 2p
+  ! (barred) of xa (alpha) and xb (beta) from the quaternion coefficients q(:,p,:)
+  !   psi_2p-1 = (q0 + i q1, -q2 + i q3),   psi_2p = (q2 + i q3, q0 - i q1)
+  !----------------------------------------------------------------------------
+  subroutine quat_to_spinor_rows(nao, n_kp, q, xa, xb)
+    integer, intent(in) :: nao, n_kp
+    real(8), intent(in) :: q(nao, n_kp, 4)
+    complex(8), intent(out) :: xa(2*n_kp, nao), xb(2*n_kp, nao)
+    integer :: p, mu
+    do mu = 1, nao
+       do p = 1, n_kp
+          xa(2*p-1, mu) = cmplx( q(mu,p,1),  q(mu,p,2), kind=8)
+          xb(2*p-1, mu) = cmplx(-q(mu,p,3),  q(mu,p,4), kind=8)
+          xa(2*p,   mu) = cmplx( q(mu,p,3),  q(mu,p,4), kind=8)
+          xb(2*p,   mu) = cmplx( q(mu,p,1), -q(mu,p,2), kind=8)
+       end do
+    end do
+  end subroutine quat_to_spinor_rows
+
+  !----------------------------------------------------------------------------
+  ! Scalar AO density matrix of a spinor 1-RDM, summed over alpha and beta:
+  !   d_ao(a,b) = Re sum_c sum_pq conj(X_c(p,a)) dmat(p,q) X_c(q,b),
+  ! i.e. rho(r) = sum_pq dmat(p,q) psi_p^+(r) psi_q(r), as in dirac_to_expanded_wfx.py.
+  !----------------------------------------------------------------------------
+  subroutine spinor_rdm_to_ao(n_sp, nao, xa, xb, dmat, d_ao)
+    integer, intent(in) :: n_sp, nao
+    complex(8), intent(in) :: xa(n_sp, nao), xb(n_sp, nao), dmat(n_sp, n_sp)
+    real(8), intent(out) :: d_ao(nao, nao)
+    complex(8), allocatable :: t(:,:), r(:,:)
+    complex(8), parameter :: z1 = (1.0d0, 0.0d0), z0 = (0.0d0, 0.0d0)
+    allocate(t(n_sp, nao), r(nao, nao))
+    call zgemm('N', 'N', n_sp, nao, n_sp, z1, dmat, n_sp, xa, n_sp, z0, t, n_sp)
+    call zgemm('C', 'N', nao, nao, n_sp, z1, xa, n_sp, t, n_sp, z0, r, nao)
+    call zgemm('N', 'N', n_sp, nao, n_sp, z1, dmat, n_sp, xb, n_sp, z0, t, n_sp)
+    call zgemm('C', 'N', nao, nao, n_sp, z1, xb, n_sp, t, n_sp, z1, r, nao)
+    d_ao = real(r, kind=8)
+    deallocate(t, r)
+  end subroutine spinor_rdm_to_ao
+
+  !----------------------------------------------------------------------------
+  ! Integral of one component (large or small) of the density of a spinor 1-RDM,
+  ! with the expression of utils/dirac_to_expanded_wfx.py:
+  !   Re sum_rs dmat(r,s) <psi_s|psi_r>,  <psi_s|psi_r> = sum_c sum_ab conj(X_c(s,a)) S(a,b) X_c(r,b)
+  !----------------------------------------------------------------------------
+  real(8) function spinor_rdm_integral(n_sp, nao, xa, xb, dmat, s_ao) result(val)
+    integer, intent(in) :: n_sp, nao
+    complex(8), intent(in) :: xa(n_sp, nao), xb(n_sp, nao), dmat(n_sp, n_sp)
+    real(8), intent(in) :: s_ao(nao, nao)
+    complex(8), allocatable :: sx(:,:), ov(:,:)
+    allocate(sx(nao, n_sp), ov(n_sp, n_sp))
+    sx = matmul(cmplx(s_ao, 0.0d0, kind=8), transpose(xa))
+    ov = matmul(conjg(xa), sx)
+    sx = matmul(cmplx(s_ao, 0.0d0, kind=8), transpose(xb))
+    ov = ov + matmul(conjg(xb), sx)
+    ! rho = sum_pq D_pq psi_p^+ psi_q (D_pq = <a+_p a_q>), so the integral is sum_pq D_pq ov(p,q);
+    ! with transpose(ov) (before 2026-11-29) 4c complex cases were off by ~1D-8
+    val = real(sum(dmat * ov), kind=8)
+    deallocate(sx, ov)
+  end function spinor_rdm_integral
+
   subroutine get_hamiltonian_and_fields(ham_str, model_str, efield, bfield)
 #include "mxcent.h"
 #include "dcbgen.h"
@@ -525,6 +672,7 @@ contains
     real(8), intent(out) :: efield(3), bfield(3)
     integer :: k, idx
     character(len=16) :: pname
+    logical :: sagas_act
 
     if (levyle .or. nonrel) then
        ham_str = 'LEVY-LEBLOND'
@@ -564,6 +712,15 @@ contains
        else
           model_str = '4C-DHF'
        end if
+    end if
+
+    ! After KR-SA-GASSCF the wave function is the state ensemble, not a KR-MCSCF (or SCF) state;
+    ! same names as utils/dirac_to_expanded_wfx.py ('KRMCSCF' -> 'KR-SA-GASSCF').
+    call checkpoint_query('/result/krmcscf_sagasscf/active', exist=sagas_act)
+    if (sagas_act) then
+       k = index(model_str, 'KRMCSCF')
+       if (k == 0) k = index(model_str, '-', back=.true.) + 1
+       model_str = model_str(1:k-1)//'KR-SA-GASSCF'
     end if
 
     efield = 0.0d0
@@ -648,7 +805,7 @@ contains
   end subroutine write_pga_meta_file
 
   subroutine pga_sync_c1_checkpoint_impl(cao_out, eig_out, occ_out, shid_out, &
-       toterg_out, nao_c1_out, nmo_c1_out, nzc1_out, ok_out)
+       toterg_out, nao_c1_out, nmo_c1_out, nzc1_out, ok_out, scf_only)
 #include "priunit.h"
 #include "mxcent.h"
 #include "maxorb.h"
@@ -666,27 +823,41 @@ contains
     real(8), intent(out), optional :: toterg_out
     integer, intent(out), optional :: nao_c1_out, nmo_c1_out, nzc1_out
     logical, intent(out), optional :: ok_out
+    ! scf_only: C1 data of the SCF orbitals into the SCF group, also after KR-MCSCF / KR-SA-GASSCF
+    logical, intent(in), optional :: scf_only
 
-    logical :: tobe, tobek, tobemcd, mcorb, x2cmob, sagas_act, x2cpct_act, fndlab
+    logical :: tobe, tobek, tobemcd, mcorb, x2cmob, sagas_act, x2cpct_act, fndlab, scfonly, sa_conv, ex_sa
     external :: fndlab
     integer :: lukrmc_loc, lumcd, jrdmo, ndim_c1, ish, ifsym, i, iopen, ivec(2), joff
     integer :: nbasi, nashi, norbi, juno, icmoa, lwork_q, ierr_q
     integer :: nish_mc(2), nash_mc(2), nssh_mc(2), iash_mc(2), nasht_mc, nesht_mc
-    integer :: kp_idx, g_idx, iz
+    integer :: kp_idx, g_idx, iz, n_po_tot
     real(8) :: toterg, df0
     real(8), allocatable :: cso(:), cso_bak(:), eig(:), occ(:), cao(:), cbuf(:), ebuf(:), obuf(:)
     real(8), allocatable :: dv_mc(:,:,:), uno_mc(:,:,:), eig_act(:), work_q(:)
-    real(8), allocatable :: sa_ene_arr(:)
     integer, allocatable :: ibeig(:), shid(:), sbuf(:), kp_to_iorb_sa(:)
     character(len=:), allocatable :: mobasis_grp
+    ! What occupations_C1 holds; written next to it as occupations_C1_source, blank-padded to a
+    ! fixed length because a scalar string dataset keeps the length of its first write (a reused
+    ! checkpoint would otherwise truncate the text)
+    character(len=:), allocatable :: occ_src
+    character(len=256) :: occ_src_fixed
+    type(sagas_ensemble_t) :: ens
 
     if (present(ok_out)) ok_out = .false.
 
+    scfonly = .false.
+    if (present(scf_only)) scfonly = scf_only
     inquire(file='KRMCSCF', exist=tobek)
     inquire(file='MCDENS',  exist=tobemcd)
     call checkpoint_query('/result/wavefunctions/scf/mobasis/nz', exist=tobe)
     call checkpoint_query('/result/krmcscf_sagasscf/active', exist=sagas_act)
     call checkpoint_query('/result/x2c_pct/active', exist=x2cpct_act)
+    if (scfonly) then
+       tobek     = .false.
+       tobemcd   = .false.
+       sagas_act = .false.
+    end if
     if ((.not. tobe) .and. (.not. tobek)) return
     if (norbt <= 0 .or. ntbas(0) <= 0) return
 
@@ -705,6 +876,7 @@ contains
     cao = 0.0d0
     toterg = 0.0d0
     mcorb = .false.
+    occ_src = 'SCF occupations'
 
     if (tobe) then
        call reacmo_new(cmo=cso, eig=eig, ibeig=ibeig, toterg=toterg)
@@ -716,7 +888,11 @@ contains
        rewind(lukrmc_loc)
        mcorb = fndlab('MCCINATO', lukrmc_loc)
        rewind(lukrmc_loc)
+       ! After KR-SA-GASSCF the spinors must be the final KR-SA-GASSCF orbitals (NEWORB), the basis of
+       ! /result/krmcscf_sagasscf; natural orbitals (MCCINATO) on the file would be left over from elsewhere.
+       if (sagas_act) mcorb = .false.
        if (mcorb) then
+          occ_src = 'KR-MCSCF natural orbital occupations (MCNATOCC on file KRMCSCF)'
           jrdmo = -1
           call rreadmo(cso, jrdmo, 4, lukrmc_loc)
           allocate(obuf(norbt))
@@ -753,48 +929,12 @@ contains
        if (nfsym == 2) iash_mc(2) = nash_mc(1)
        nasht_mc = sum(nash_mc(1:nfsym))
 
-       ! When KR-SA-GASSCF is active, preserve exact GASSCF spinor basis (no cross-GAS mixing!)
-       ! and populate state-averaged Kramers-pair occupations directly from MCDENS diagonal!
-       if (sagas_act .and. tobemcd) then
-          allocate(sa_ene_arr(1))
-          call checkpoint_read('/result/krmcscf_sagasscf/sa_energy', rdata=sa_ene_arr)
-          toterg = sa_ene_arr(1)
-          deallocate(sa_ene_arr)
-          lumcd = 78
-          call opnfil(lumcd, 'MCDENS', 'OLD', 'PGAWFX')
-          rewind(lumcd)
-          if (fndlab('MC  DENS', lumcd) .and. nasht_mc > 0) then
-             allocate(dv_mc(nasht_mc, nasht_mc, nz))
-             dv_mc = 0.0d0
-             call readt(lumcd, nasht_mc * nasht_mc * nz, dv_mc)
-             ish = 0
-             do ifsym = 1, nfsym
-                do i = 1, npsh(ifsym)
-                   ish = ish + 1
-                   shid(ish) = -2
-                   occ(ish)  = 0.0d0
-                end do
-                do i = 1, nish_mc(ifsym)
-                   ish = ish + 1
-                   shid(ish) = -1
-                   occ(ish)  = 1.0d0
-                end do
-                do i = 1, nash_mc(ifsym)
-                   ish = ish + 1
-                   shid(ish) = 1
-                   occ(ish)  = 0.5d0 * max(0.0d0, dv_mc(iash_mc(ifsym) + i, iash_mc(ifsym) + i, 1))
-                end do
-                do i = 1, nssh_mc(ifsym)
-                   ish = ish + 1
-                   shid(ish) = 0
-                   occ(ish)  = 0.0d0
-                end do
-             end do
-             mcorb = .true.
-             deallocate(dv_mc)
-          end if
-          close(lumcd, status='keep')
-       else if ((.not. mcorb) .and. tobemcd .and. nasht_mc > 0) then
+       ! After KR-SA-GASSCF the orbitals stay the canonical KR-SA-GASSCF spinors (no rotation to natural
+       ! orbitals: /result/krmcscf_sagasscf and the converter refer to this basis). Their occupations are
+       ! set below, after the permutation to the canonical order, from the state-averaged 1-RDM on
+       ! CHECKPOINT.h5. (The former branch here read the diagonal of MCDENS, which the KR-SA-GASSCF
+       ! driver left without a density, so the SCF occupations were written.)
+       if ((.not. sagas_act) .and. (.not. mcorb) .and. tobemcd .and. nasht_mc > 0) then
           lumcd = 78
           call opnfil(lumcd, 'MCDENS', 'OLD', 'PGAWFX')
           rewind(lumcd)
@@ -850,10 +990,13 @@ contains
                 end do
              end do
              mcorb = .true.
+             occ_src = 'KR-MCSCF natural orbital occupations (from the active density on file MCDENS)'
              deallocate(dv_mc, uno_mc, eig_act, work_q, cso_bak)
           end if
           close(lumcd, status='keep')
        end if
+       if ((.not. mcorb) .and. (.not. sagas_act)) occ_src = &
+            'SCF occupation pattern on the KR-MCSCF orbitals of file KRMCSCF (no KR-MCSCF density found)'
     end if
 
     ! Build occupations and shell_ids in fermion-irrep order when not already populated from MCDENS
@@ -886,6 +1029,14 @@ contains
           end do
        end do
     end if
+    ! SCF pass after KR-MCSCF / KR-SA-GASSCF: the orbital partition in /DCBORB/ is then that of the
+    ! KR-MCSCF input, not the SCF one; take the SCF occupations and shell ids written by the SCF
+    if (scfonly) then
+       call checkpoint_query('/result/wavefunctions/scf/mobasis/occupations', exist=ex_sa)
+       if (ex_sa) call checkpoint_read('/result/wavefunctions/scf/mobasis/occupations', rdata=occ)
+       call checkpoint_query('/result/wavefunctions/scf/mobasis/shell_id', exist=ex_sa)
+       if (ex_sa) call checkpoint_read('/result/wavefunctions/scf/mobasis/shell_id', idata=shid)
+    end if
 
     ! Transform SO quaternion orbitals to C1 AO quaternion orbitals
     call c1coef(cso, cao, norb, 0, norbt, 1)
@@ -897,6 +1048,10 @@ contains
     end if
 
     if (sagas_act) then
+       ! "eigenvalues" of the KR-SA-GASSCF orbitals: the diagonal of the state-averaged FC+FV that the
+       ! driver wrote next to the orbitals (eig holds the SCF orbital energies of reacmo_new here)
+       call checkpoint_query('/result/krmcscf_sagasscf/mobasis/eigenvalues', exist=ex_sa)
+       if (ex_sa) call checkpoint_read('/result/krmcscf_sagasscf/mobasis/eigenvalues', rdata=eig)
        ! Permute electronic Kramers pairs into canonical [Inactive, GAS_1..GAS_N, Secondary]
        ! order matching /result/krmcscf_sagasscf/{krdm,ktdm} spinor indices!
        nesht_mc = norbt - sum(npsh(1:nfsym))
@@ -937,6 +1092,43 @@ contains
           end do
        end do
        deallocate(kp_to_iorb_sa, cbuf, ebuf, obuf, sbuf)
+
+       ! Occupations of the canonical Kramers pairs from the state-averaged spinor 1-RDM
+       ! dbar = sum_I w_I D_I (CI_UNRELAXED) in /result/krmcscf_sagasscf: per pair (0..1)
+       ! 0.5 * (dbar(2p-1,2p-1) + dbar(2p,2p)), the numbers utils/dirac_to_expanded_wfx.py writes
+       ! for the Kramers pairs. The KR-SA-GASSCF spinors are not natural spinors, so these are
+       ! only the diagonal of dbar; the label written below says so.
+       call read_sagas_ensemble(ens, .false.)
+       toterg   = ens%sa_energy
+       n_po_tot = sum(npsh(1:nfsym))
+       if (ens%n_sp == 2 * nesht_mc) then
+          do kp_idx = 1, nesht_mc
+             joff = n_po_tot + kp_idx
+             occ(joff) = 0.5d0 * real(ens%dbar(2*kp_idx-1, 2*kp_idx-1) + ens%dbar(2*kp_idx, 2*kp_idx), kind=8)
+             if (kp_idx <= ens%n_inact_kp) then
+                shid(joff) = -1
+             else if (ens%kp_igas(kp_idx) > 0) then
+                shid(joff) = 1
+             else
+                shid(joff) = 0
+             end if
+          end do
+          occ_src = 'KR-SA-GASSCF state-averaged 1-RDM (CI_UNRELAXED): diagonal elements in the canonical ' // &
+               'KR-SA-GASSCF spinors of orbitals_C1, not natural occupations. Full matrix: weights and ' // &
+               'krdm_unrel_re, krdm_unrel_im in /result/krmcscf_sagasscf'
+          sa_conv = .true.
+          call checkpoint_query('/result/krmcscf_sagasscf/converged', exist=ex_sa)
+          if (ex_sa) then
+             call checkpoint_read('/result/krmcscf_sagasscf/converged', idata=ivec(1:1))
+             sa_conv = (ivec(1) == 1)
+          end if
+          if (.not. sa_conv) occ_src = 'NOT CONVERGED (see /result/krmcscf_sagasscf/convergence): '//occ_src
+       else
+          write(lupri, '(A,I0,A,I0)') ' * PGA C1 SYNC WARNING: KR-SA-GASSCF spinor count ', ens%n_sp, &
+               ' differs from 2 x electronic Kramers pairs = ', 2 * nesht_mc
+          occ_src = 'NOT the KR-SA-GASSCF density (/result/krmcscf_sagasscf does not match these orbitals): ' // &
+               trim(occ_src)
+       end if
     else if (nfsym == 2) then
        allocate(cbuf(ndim_c1), ebuf(norbt), obuf(norbt), sbuf(norbt))
        cbuf = cao
@@ -964,11 +1156,20 @@ contains
     if (x2cmob .and. twocomp) then
        mobasis_grp = '/result/wavefunctions/scf/x2c_mobasis/mobasis'
     end if
+    ! After KR-SA-GASSCF the C1 data of its orbitals go next to them in /result/krmcscf_sagasscf; the
+    ! SCF group keeps the SCF wave function (its C1 data are written by the scf_only pass).
+    if (sagas_act) then
+       mobasis_grp = '/result/krmcscf_sagasscf/mobasis'
+       call checkpoint_query('/result/krmcscf_sagasscf/x2c_mobasis/mobasis/nz', exist=x2cmob)
+       if (x2cmob .and. twocomp) mobasis_grp = '/result/krmcscf_sagasscf/x2c_mobasis/mobasis'
+    end if
 
     call checkpoint_write(mobasis_grp//'/eigenvalues_C1', rdata=eig(1:norbt))
     call checkpoint_write(mobasis_grp//'/orbitals_C1',    rdata=cao(1:ndim_c1))
     call checkpoint_write(mobasis_grp//'/occupations_C1', rdata=occ(1:norbt))
     call checkpoint_write(mobasis_grp//'/shell_id_C1',    idata=shid(1:norbt))
+    occ_src_fixed = occ_src
+    call checkpoint_write(mobasis_grp//'/occupations_C1_source', sdata=occ_src_fixed)
 
     if (nbsym > 1) then
        call write_c1_basis_safe(.false., '/input/aobasis/3')
@@ -1381,11 +1582,22 @@ contains
     real(8) :: efield(3), bfield(3)
     integer :: lu, npert
 
+    ! KR-SA-GASSCF: the density is the state-averaged spinor 1-RDM of /result/krmcscf_sagasscf
+    ! (off-diagonal elements included), as in utils/dirac_to_expanded_wfx.py
+    logical :: sagas_act, sa_conv_t, has_conv_t
+    integer :: iconv_t(1)
+    type(sagas_ensemble_t) :: ens
+    complex(8), allocatable :: xa_l(:,:), xb_l(:,:), xa_s(:,:), xb_s(:,:), droot(:,:)
+    real(8), allocatable :: occ_sp(:), sc_proj(:,:), d_root_ao(:,:), rdm_sc(:,:)
+    integer, allocatable :: sp_class(:)
+    integer :: n_sp, ir, ks
+
     call pga_sync_c1_checkpoint_impl(cao, eig, occ, shid, toterg, nao_c1, nmo_c1, nzc1_act, ok)
     if (.not. ok) then
        write(lupri, '(A)') ' * PGA_EXPORT_WFX WARNING: No wave function available on CHECKPOINT.'
        return
     end if
+    call checkpoint_query('/result/krmcscf_sagasscf/active', exist=sagas_act)
 
     has_small = (mc == 2 .and. (.not. nosmlv) .and. (.not. levyle) .and. nsmlsh > 0 .and. ntbas(2) > 0)
     nao_l = ntbas(1)
@@ -1434,6 +1646,39 @@ contains
        end do
     end do
 
+    ! Occupation and class index of every spinor (2p-1 unbarred, 2p barred) for the spinor blocks
+    n_sp = 2 * n_kp
+    allocate(occ_sp(n_sp), sp_class(n_kp))
+    do p = 1, n_kp
+       occ_sp(2*p-1) = 0.5d0 * occ_elec(p)
+       occ_sp(2*p)   = 0.5d0 * occ_elec(p)
+       sp_class(p)   = shid_elec(p)
+    end do
+
+    if (sagas_act) then
+       ! KR-SA-GASSCF: take the occupations from the state-averaged spinor 1-RDM dbar, and keep
+       ! the explicit spinors for the density with the off-diagonal elements of dbar below
+       call read_sagas_ensemble(ens, .true.)
+       if (ens%n_sp /= n_sp) then
+          write(lupri, '(A,I0,A,I0,A)') ' * PGA_EXPORT_WFX WARNING: /result/krmcscf_sagasscf has ', ens%n_sp, &
+               ' spinors, the orbitals ', n_sp, '; DIRAC.wfx is NOT written.'
+          return
+       end if
+       allocate(xa_l(n_sp, nao_l), xb_l(n_sp, nao_l))
+       call quat_to_spinor_rows(nao_l, n_kp, c_elec(1:nao_l, :, :), xa_l, xb_l)
+       if (has_small) then
+          allocate(xa_s(n_sp, nao_s), xb_s(n_sp, nao_s))
+          call quat_to_spinor_rows(nao_s, n_kp, c_elec(nao_l+1:nao_l+nao_s, :, :), xa_s, xb_s)
+       end if
+       do p = 1, n_kp
+          occ_elec(p) = real(ens%dbar(2*p-1, 2*p-1) + ens%dbar(2*p, 2*p), kind=8)
+          sp_class(p) = ens%kp_igas(p)
+       end do
+       do ks = 1, n_sp
+          occ_sp(ks) = real(ens%dbar(ks, ks), kind=8)
+       end do
+    end if
+
     ! Verify spinor metric orthonormality and integrate |psi_L|^2 and |psi_S|^2
     q_large = 0.0d0
     q_small = 0.0d0
@@ -1460,6 +1705,12 @@ contains
           end if
        end do
     end do
+    if (sagas_act) then
+       ! Integrals with the full state-averaged 1-RDM (off-diagonal elements included)
+       q_large = spinor_rdm_integral(n_sp, nao_l, xa_l, xb_l, ens%dbar, sao_l)
+       q_small = 0.0d0
+       if (has_small) q_small = spinor_rdm_integral(n_sp, nao_s, xa_s, xb_s, ens%dbar, sao_s)
+    end if
     q_osmotic   = q_large + q_small
     q_dirac_bar = q_large - q_small
 
@@ -1471,7 +1722,7 @@ contains
        do iq = 1, 4
           do nu = 1, nao_l
              do mu = 1, nao_l
-                if (occ_elec(p) > 0.0d0) then
+                if ((.not. sagas_act) .and. occ_elec(p) > 0.0d0) then
                    d_ao_l(mu, nu) = d_ao_l(mu, nu) + occ_elec(p) * c_elec(mu, p, iq) * c_elec(nu, p, iq)
                 end if
                 f_ao_l(mu, nu) = f_ao_l(mu, nu) + eig_elec(p) * c_elec(mu, p, iq) * c_elec(nu, p, iq)
@@ -1479,6 +1730,9 @@ contains
           end do
        end do
     end do
+    ! KR-SA-GASSCF: scalar large-component density of the state-averaged spinor 1-RDM. The KR-SA-GASSCF
+    ! spinors are not its natural spinors, so the per-pair occupations alone would miss the coherences.
+    if (sagas_act) call spinor_rdm_to_ao(n_sp, nao_l, xa_l, xb_l, ens%dbar, d_ao_l)
 
     allocate(u_s(nao_l, nao_l), s_eval(nao_l), keep_idx(nao_l))
     u_s = 0.5d0 * (sao_l + transpose(sao_l))
@@ -1521,6 +1775,10 @@ contains
     allocate(iunique_to_all(2, nucind), all_coord(3, nucdep), all_charge(nucdep), all_names(nucdep))
     call get_all_nuc_bohr(iunique_to_all, all_coord, all_charge, all_names)
     call get_hamiltonian_and_fields(ham_str, model_str, efield, bfield)
+    ! The KR-SA-GASSCF field (PGA_DIRAC_BZ) is not an .OPERATOR field; take it as the converter does
+    if (sagas_act) then
+       if (maxval(dabs(ens%bfield)) > maxval(dabs(bfield))) bfield = ens%bfield
+    end if
 
     tot_z     = sum(all_charge)
     tot_elec  = sum(occ_elec)
@@ -1537,6 +1795,10 @@ contains
 
     write(lupri, '(/A)') ' * PGA-WFX-2.0 Relativistic Spinor & Density Verification:'
     write(lupri, '(A,A)')          '   Relativistic Hamiltonian              : ', trim(ham_str)
+    if (sagas_act) then
+       write(lupri, '(A,I0,A)')    '   Density                               : KR-SA-GASSCF state average of ', &
+            ens%n_roots, ' roots (weighted CI_UNRELAXED spinor 1-RDMs)'
+    end if
     write(lupri, '(A,I0,A,I0)')    '   Unnormalized Cartesian primitives L/S : ', prim_l%n_prim, ' / ', prim_s%n_prim
     write(lupri, '(A,I0)')         '   Electronic Kramers spinor pairs       : ', n_kp
     write(lupri, '(A,ES24.16)')    '   Integrated osmotic  psi^+ psi (L+S)   : ', q_osmotic
@@ -1547,7 +1809,25 @@ contains
 
     open(newunit=lu, file='DIRAC.wfx', status='replace', action='write', form='formatted')
     write(lu, '(A)') '<Title>'
-    write(lu, '(1X,A,A,A,A)') 'DIRAC ', trim(model_str), ' PGA-WFX-2.0 Wavefunction (WF=', trim(wf)//')'
+    if (sagas_act) then
+       ! not "WF=DHF": the property pass that calls this export is not the wave function written here
+       sa_conv_t = .true.
+       call checkpoint_query('/result/krmcscf_sagasscf/converged', exist=has_conv_t)
+       if (has_conv_t) then
+          call checkpoint_read('/result/krmcscf_sagasscf/converged', idata=iconv_t)
+          sa_conv_t = (iconv_t(1) == 1)
+       end if
+       if (sa_conv_t) then
+          write(lu, '(1X,A,A,A,I0,A)') 'DIRAC ', trim(model_str), &
+               ' PGA-WFX-2.0 Wavefunction (state-averaged density of ', ens%n_roots, ' roots)'
+       else
+          write(lu, '(1X,A,A,A,I0,A)') 'DIRAC ', trim(model_str), &
+               ' PGA-WFX-2.0 Wavefunction (state-averaged density of ', ens%n_roots, ' roots) NOT CONVERGED'
+          write(lupri, '(A)') ' * PGA_EXPORT_WFX WARNING: KR-SA-GASSCF NOT CONVERGED; DIRAC.wfx is labelled so'
+       end if
+    else
+       write(lu, '(1X,A,A,A,A)') 'DIRAC ', trim(model_str), ' PGA-WFX-2.0 Wavefunction (WF=', trim(wf)//')'
+    end if
     write(lu, '(A)') '</Title>'
     write(lu, '(A)') '<Keywords>'
     write(lu, '(A)') ' GTO'
@@ -1662,23 +1942,67 @@ contains
     write(lu, '(6(1X,ES23.15))') 0.0d0, 0.0d0, 0.0d0, 0.0d0, 0.0d0, 0.0d0
     write(lu, '(A)') '</External Electromagnetic Fields>'
 
-    write(lu, '(A)') '<State Ensemble Metadata>'
-    write(lu, '(1X,I0)') 1
-    write(lu, '(1X,I0,1X,I0,1X,I0,1X,ES23.15,1X,ES23.15,1X,A)') &
-         1, mult_2s1, 1, 1.0d0, toterg, trim(model_str)//'_GS'
-    write(lu, '(A)') '</State Ensemble Metadata>'
-
     allocate(rdm_flat(n_orth * n_orth))
-    rdm_flat = 0.0d0
-    do i = 1, n_orth
-       rdm_flat((i - 1) * n_orth + i) = no_occ(i)
-    end do
-    write(lu, '(A)') '<State Specific 1-RDMs>'
-    write(lu, '(A)') '<RDM Block>'
-    write(lu, '(A)') ' 1  CI_UNRELAXED'
-    call write_real_block_5(lu, rdm_flat, n_orth * n_orth)
-    write(lu, '(A)') '</RDM Block>'
-    write(lu, '(A)') '</State Specific 1-RDMs>'
+    if (.not. sagas_act) then
+       write(lu, '(A)') '<State Ensemble Metadata>'
+       write(lu, '(1X,I0)') 1
+       write(lu, '(1X,I0,1X,I0,1X,I0,1X,ES23.15,1X,ES23.15,1X,A)') &
+            1, mult_2s1, 1, 1.0d0, toterg, trim(model_str)//'_GS'
+       write(lu, '(A)') '</State Ensemble Metadata>'
+
+       rdm_flat = 0.0d0
+       do i = 1, n_orth
+          rdm_flat((i - 1) * n_orth + i) = no_occ(i)
+       end do
+       write(lu, '(A)') '<State Specific 1-RDMs>'
+       write(lu, '(A)') '<RDM Block>'
+       write(lu, '(A)') ' 1  CI_UNRELAXED'
+       call write_real_block_5(lu, rdm_flat, n_orth * n_orth)
+       write(lu, '(A)') '</RDM Block>'
+       write(lu, '(A)') '</State Specific 1-RDMs>'
+    else
+       ! KR-SA-GASSCF: every root with its weight and energy, and each root's spinor 1-RDM projected
+       ! on the scalar natural orbitals of the state-averaged density (as utils/dirac_to_expanded_wfx.py).
+       ! The multiplicity is the placeholder (N mod 2) + 1 of the converter.
+       write(lu, '(A)') '<State Ensemble Metadata>'
+       write(lu, '(1X,I0)') ens%n_roots
+       do ir = 1, ens%n_roots
+          write(lu, '(1X,I0,1X,I0,1X,I0,1X,ES23.15,1X,ES23.15,1X,A,I0)') &
+               ir, mod(n_elec_int, 2) + 1, ens%root_irrep(ir), ens%weights(ir), ens%energies(ir), &
+               'KR_SA_GASSCF_R', ir
+       end do
+       write(lu, '(A)') '</State Ensemble Metadata>'
+
+       allocate(sc_proj(nao_l, n_orth), d_root_ao(nao_l, nao_l), rdm_sc(n_orth, n_orth), droot(n_sp, n_sp))
+       sc_proj = matmul(0.5d0 * (sao_l + transpose(sao_l)), c_no_ao)
+       write(lu, '(A)') '<State Specific 1-RDMs>'
+       do ir = 1, ens%n_roots
+          do ks = 1, 1 + ens%has_zvec
+             if (ks == 1) then
+                call sagas_root_matrix(n_sp, ir, ens%unrel_re, ens%unrel_im, droot)
+             else
+                call sagas_root_matrix(n_sp, ir, ens%rel_re, ens%rel_im, droot)
+             end if
+             call spinor_rdm_to_ao(n_sp, nao_l, xa_l, xb_l, droot, d_root_ao)
+             rdm_sc = matmul(transpose(sc_proj), matmul(d_root_ao, sc_proj))
+             do i = 1, n_orth
+                do j = 1, n_orth
+                   rdm_flat((i - 1) * n_orth + j) = rdm_sc(i, j)
+                end do
+             end do
+             write(lu, '(A)') '<RDM Block>'
+             if (ks == 1) then
+                write(lu, '(1X,I0,A)') ir, '  CI_UNRELAXED'
+             else
+                write(lu, '(1X,I0,A)') ir, '  ZVEC_RELAXED'
+             end if
+             call write_real_block_5(lu, rdm_flat, n_orth * n_orth)
+             write(lu, '(A)') '</RDM Block>'
+          end do
+       end do
+       write(lu, '(A)') '</State Specific 1-RDMs>'
+       deallocate(sc_proj, d_root_ao, rdm_sc, droot)
+    end if
     deallocate(rdm_flat)
 
     write(lu, '(A)') '<Relativistic 4c and X2C Spinor Blocks>'
@@ -1701,7 +2025,7 @@ contains
     end if
 
     write(lu, '(A)') '<Kramers Symmetry Mode>'
-    if (maxval(dabs(bfield)) > 1.0d-14) then
+    if (maxval(dabs(bfield)) > 1.0d-14 .or. (sagas_act .and. ens%ku_mode == 1)) then
        write(lu, '(A)') ' KU'
     else
        write(lu, '(A)') ' KR'
@@ -1750,7 +2074,7 @@ contains
        write(lu, '(A)') '<Spinor Number>'
        write(lu, '(1X,I0)') 2 * p - 1
        write(lu, '(A)') '</Spinor Number>'
-       write(lu, '(1X,I0,1X,I0,1X,ES23.15,1X,ES23.15,1X,I0)') p, 1, eig_elec(p), 0.5d0 * occ_elec(p), shid_elec(p)
+       write(lu, '(1X,I0,1X,I0,1X,ES23.15,1X,ES23.15,1X,I0)') p, 1, eig_elec(p), occ_sp(2*p-1), sp_class(p)
        write(lu, '(A)') '<Large Spinor AlphaRe AlphaIm BetaRe BetaIm>'
        do i = 1, prim_l%n_prim
           write(lu, '(4(1X,ES23.15))') ql_prim(i, 1), ql_prim(i, 2), -ql_prim(i, 3), ql_prim(i, 4)
@@ -1767,7 +2091,7 @@ contains
        write(lu, '(A)') '<Spinor Number>'
        write(lu, '(1X,I0)') 2 * p
        write(lu, '(A)') '</Spinor Number>'
-       write(lu, '(1X,I0,1X,I0,1X,ES23.15,1X,ES23.15,1X,I0)') p, -1, eig_elec(p), 0.5d0 * occ_elec(p), shid_elec(p)
+       write(lu, '(1X,I0,1X,I0,1X,ES23.15,1X,ES23.15,1X,I0)') p, -1, eig_elec(p), occ_sp(2*p), sp_class(p)
        write(lu, '(A)') '<Large Spinor AlphaRe AlphaIm BetaRe BetaIm>'
        do i = 1, prim_l%n_prim
           write(lu, '(4(1X,ES23.15))') ql_prim(i, 3), ql_prim(i, 4), ql_prim(i, 1), -ql_prim(i, 2)
@@ -1815,7 +2139,8 @@ contains
     integer :: iv1(1), n_gas, n_inact, n_aelec, n_sp, n_roots, n_ktdm, has_zvec, k, n2
     integer, allocatable :: gas_tbl(:), ktdm_p(:)
     real(8), allocatable :: rdm_re(:), rdm_im(:), rdm_rrel(:), rdm_irel(:), tdm_re(:), tdm_im(:)
-    logical :: has_k2_dset
+    logical :: has_k2_dset, has_conv, conv_ok
+    character(len=256) :: conv_txt
     integer :: has_k2, n_act_k2, n4, i4, off4
     integer, allocatable :: k2_map(:)
     real(8), allocatable :: p2_re(:), p2_im(:)
@@ -1830,6 +2155,26 @@ contains
     call checkpoint_read('/result/krmcscf_sagasscf/n_roots',       idata=iv1); n_roots = iv1(1)
     call checkpoint_read('/result/krmcscf_sagasscf/n_ktdm',        idata=iv1); n_ktdm  = iv1(1)
     call checkpoint_read('/result/krmcscf_sagasscf/has_zvec',      idata=iv1); has_zvec = iv1(1)
+
+    ! Convergence of the KR-SA-GASSCF orbital optimization (an unconverged run is still exported, but
+    ! labelled; also in the title)
+    conv_ok  = .true.
+    conv_txt = 'converged'
+    call checkpoint_query('/result/krmcscf_sagasscf/converged', exist=has_conv)
+    if (has_conv) then
+       call checkpoint_read('/result/krmcscf_sagasscf/converged', idata=iv1)
+       conv_ok = (iv1(1) == 1)
+       call checkpoint_query('/result/krmcscf_sagasscf/convergence', exist=has_conv)
+       if (has_conv) call checkpoint_read('/result/krmcscf_sagasscf/convergence', sdata=conv_txt)
+    end if
+    write(lu, '(A)') '<KR-SA-GASSCF Convergence>'
+    if (conv_ok) then
+       write(lu, '(A)') ' CONVERGED'
+    else
+       write(lu, '(A)') ' NOT CONVERGED'
+    end if
+    write(lu, '(1X,A)') trim(conv_txt)
+    write(lu, '(A)') '</KR-SA-GASSCF Convergence>'
 
     allocate(gas_tbl(4 * n_gas))
     call checkpoint_read('/result/krmcscf_sagasscf/gas_table', idata=gas_tbl)
@@ -1951,9 +2296,15 @@ end subroutine pga_save_x2c_pct_checkpoint
 
 subroutine pga_sync_c1_checkpoint()
   use pga_wfx_export_mod, only: pga_sync_c1_checkpoint_impl
+  use checkpoint, only: checkpoint_query
   implicit none
 #include "infpar.h"
+  logical :: sagas_act
   if (mytid /= 0) return
+  ! After KR-SA-GASSCF: the C1 data of the SCF orbitals stay in the SCF group (they are SCF data, read
+  ! by DIRAC itself and by external tools), the KR-SA-GASSCF ones go to /result/krmcscf_sagasscf
+  call checkpoint_query('/result/krmcscf_sagasscf/active', exist=sagas_act)
+  if (sagas_act) call pga_sync_c1_checkpoint_impl(scf_only=.true.)
   call pga_sync_c1_checkpoint_impl()
 end subroutine pga_sync_c1_checkpoint
 
@@ -1965,3 +2316,44 @@ subroutine pga_export_wfx(wf)
   if (mytid /= 0) return
   call pga_export_wfx_impl(wf)
 end subroutine pga_export_wfx
+
+!------------------------------------------------------------------------------
+! Called by PAMPRP for every property wave function after KR-SA-GASSCF.
+! DHF/HF/DFT: the density is that of the SCF wave function (the KR-SA-GASSCF
+! driver leaves /result/wavefunctions/scf untouched); say so, so that these
+! numbers are not read as KR-SA-GASSCF values.
+! KRMC: the state-averaged density (MCDENS); warn when the orbital optimization
+! did not converge.
+!------------------------------------------------------------------------------
+subroutine pga_sagas_property_warning(wf)
+  use checkpoint, only: checkpoint_query, checkpoint_read
+  implicit none
+#include "priunit.h"
+#include "infpar.h"
+  character(len=4), intent(in) :: wf
+  logical :: sagas_act, has_conv
+  integer :: iconv(1)
+  character(len=256) :: conv_txt
+  if (mytid /= 0) return
+  call checkpoint_query('/result/krmcscf_sagasscf/active', exist=sagas_act)
+  if (.not. sagas_act) return
+  iconv(1) = 1
+  conv_txt = ' '
+  call checkpoint_query('/result/krmcscf_sagasscf/converged', exist=has_conv)
+  if (has_conv) then
+     call checkpoint_read('/result/krmcscf_sagasscf/converged', idata=iconv)
+     call checkpoint_query('/result/krmcscf_sagasscf/convergence', exist=has_conv)
+     if (has_conv) call checkpoint_read('/result/krmcscf_sagasscf/convergence', sdata=conv_txt)
+  end if
+  if (wf == 'DHF' .or. wf == 'HF' .or. wf == 'DFT') then
+     write(lupri, '(/A/A/A/A/)') &
+          ' NOTE: KR-SA-GASSCF was run. The "'//trim(wf)//'" properties below are those of the SCF', &
+          '       wave function (SCF orbitals and occupations), not of the KR-SA-GASSCF ensemble.', &
+          '       State-averaged density: .WAVE FUNCTION with KRMC under **PROPERTIES; state and', &
+          '       transition moments: /result/krmcscf_sagasscf/si_vals on CHECKPOINT.h5.'
+  else if (wf == 'KRMC' .and. iconv(1) /= 1) then
+     write(lupri, '(/A/A,A/A/)') &
+          ' WARNING: the KR-SA-GASSCF wave function is NOT CONVERGED; the "KRMC" properties below', &
+          '          belong to the last iteration: ', trim(conv_txt), ' '
+  end if
+end subroutine pga_sagas_property_warning

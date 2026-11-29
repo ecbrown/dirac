@@ -63,6 +63,8 @@ orbitals_C1      real      array     optional    # mo-coefficients that define t
 eigenvalues_C1   real      array     optional    # for each molecular orbital: orbital energy ordered in C1 format
 occupations_C1   real      array     optional    # for each molecular orbital: orbital occupation (1.0 fully occupied, 0.0 empty) ordered in C1 format
 shell_id_C1      integer   array     optional    # for each molecular orbital: shell (-1: closed, 0: virtual, 1: open shell #1, 2: open shell #2, etc.), C1 order
+occupations_C1_source string single  optional    # what occupations_C1 holds: SCF occupations, KR-MCSCF natural occupations, or the diagonal of the KR-SA-GASSCF state-averaged 1-RDM
+orbitals_source  string    single    optional    # what the orbitals of this group are (KR-SA-GASSCF group: final KR-SA-GASSCF orbitals, eigenvalues = diagonal of FC+FV, occupations = diagonal of the state-averaged 1-RDM, convergence status)
 *end
 
 *execution
@@ -148,7 +150,15 @@ n_ktdm           integer   single    optional    # number of exported transition
 n_si             integer   single    optional    # number of state-interaction operator entries
 has_zvec         integer   single    optional    # 1 when coupled-perturbed Z-vector 1-RDMs are present
 sa_energy        real      single    optional    # state-averaged ensemble energy
-gnorm            real      single    optional    # converged quaternion orbital gradient norm
+gnorm            real      single    optional    # quaternion orbital gradient norm at the final orbitals
+converged        integer   single    optional    # 1 when the orbital optimization met the convergence threshold at the final orbitals, else 0
+convergence_status integer single    optional    # 0 converged, 1 maximum number of macro iterations reached, 2 orbitals not optimized (.MAX MACRO 0), 3 stopped because E_CI and E_DM differ
+convergence      string    single    optional    # convergence status as text (NOT CONVERGED ... when not converged)
+n_macro          integer   single    optional    # number of the last macro iteration
+gnorm_threshold  real      single    optional    # convergence threshold for the orbital gradient norm (.THRESH)
+e_ci_minus_e_dm  real      single    optional    # E_CI - E_DM at the final orbitals (CI energy minus the energy from the densities)
+mobasis          composite single    optional    # final KR-SA-GASSCF orbitals (the SCF orbitals stay in /result/wavefunctions/scf)
+x2c_mobasis      composite single    optional    # final KR-SA-GASSCF orbitals of an x2c_mobasis SCF group
 bfield           real      array     optional    # external magnetic field (Bx, By, Bz) in a.u.
 kp_to_iorb       integer   array     optional    # canonical Kramers pair to DIRAC orbital index map
 kp_igas          integer   array     optional    # GAS subspace index per canonical Kramers pair

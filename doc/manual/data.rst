@@ -70,7 +70,29 @@ Energies are in hartree, other quantities in atomic units.
    * - ``has_zvec``
      - 1 unless :ref:`KRMCSCF_.NOZVEC` was given
    * - ``sa_energy``, ``gnorm``
-     - state-averaged energy and final norm of the orbital gradient
+     - state-averaged energy and norm of the orbital gradient at the final orbitals
+   * - ``converged``
+     - 1 if the orbital optimization converged (``gnorm`` :math:`\le` ``gnorm_threshold``), else 0
+   * - ``convergence_status``
+     - 0 converged, 1 maximum number of macro iterations reached, 2 orbitals not optimized
+       (:ref:`KRMCSCF_.MAX MACRO` 0), 3 stopped because :math:`|E_{\mathrm{CI}}-E_{\mathrm{DM}}|` was too large
+   * - ``convergence``
+     - the convergence message of the output (string, blank-padded to 256 characters), e.g.
+       ``converged after 3 macro iterations: ||g_orb|| =  1.14E-13 <= threshold  1.00E-12``
+   * - ``n_macro``, ``gnorm_threshold``, ``e_ci_minus_e_dm``
+     - number of macro iterations done, the threshold :ref:`KRMCSCF_.THRESH`, and :math:`E_{\mathrm{CI}}-E_{\mathrm{DM}}`
+       (state-averaged CI energy minus the energy from the density matrices) at the final orbitals
+   * - ``mobasis``
+     - group with the final KR-SA-GASSCF orbitals in the layout of ``/result/wavefunctions/scf/mobasis``:
+       ``n_basis``, ``n_mo``, ``n_po``, ``nz``, ``n_fsym`` and ``symmetry`` (copied from the SCF group),
+       ``orbitals``, ``eigenvalues`` (the diagonal of the Fock matrix :math:`F^C+F^V` of the final orbitals,
+       not orbital energies of an eigenvalue problem), ``occupations`` (:math:`\tfrac{1}{2}(\bar D_{2p-1,2p-1} +
+       \bar D_{2p,2p})` per Kramers pair, see below), ``shell_id`` (-2 positronic, -1 inactive, 1 active,
+       0 secondary), ``orbitals_source`` (a string that says what the group holds and repeats the convergence
+       message), and the C1 data of the section on C1 spinor data below
+   * - ``x2c_mobasis/mobasis``
+     - the same for ``/result/wavefunctions/scf/x2c_mobasis/mobasis``, if the SCF group has it (DIRAC does not
+       allow KR-MCSCF with ``.X2Cmmf``, so this group is not expected)
    * - ``weights``, ``energies``, ``root_irrep``
      - normalized weight, total energy and symmetry index of the sector of each root (1 for the sector
        with all symmetries)
@@ -137,10 +159,34 @@ was run with the ``ecbrown`` build (LiH, STO-3G, Levy-Leblond Hamiltonian, 2 and
 pairs, 17 and 4 roots) and all checks passed, with deviations below :math:`3\times 10^{-13}`. These cases are
 real-valued; complex and quaternion cases were not checked.
 
-A KR-SA-GASSCF run also overwrites ``/result/wavefunctions/scf/energy`` with the state-averaged energy and
-``/result/wavefunctions/scf/mobasis/orbitals`` (in two-component runs also
-``/result/wavefunctions/scf/x2c_mobasis/mobasis/orbitals``) with the final orbitals; the orbital energies are not
-changed. Note this when the file is reused, for example as a start guess.
+The state-averaged density of the run is that of the averaged spinor one-particle density matrix
+(weights :math:`w_I` from ``weights``, :math:`D^{(I)}` from ``krdm_unrel_re`` and ``krdm_unrel_im``)
+
+.. math::
+
+   \bar D_{pq} = \sum_I w_I\, D^{(I)}_{pq}, \qquad
+   \rho(\mathbf{r}) = \sum_{pq} \bar D_{pq}\, \psi_p^\dagger(\mathbf{r})\, \psi_q(\mathbf{r}),
+
+with the spinors :math:`\psi_p` of ``/result/krmcscf_sagasscf/mobasis/orbitals_C1`` (canonical order; the
+two-spinor form of a Kramers pair is given in :doc:`pga_wfx`). This is the density for which the orbitals were optimized, and the density written
+to both PGA-WFX-2.0 files. The KR-SA-GASSCF spinors are not natural spinors of :math:`\bar D` (in the LiH
+example the off-diagonal elements reach 0.08), so the occupations alone do not give it:
+``occupations_C1`` holds the diagonal of :math:`\bar D` (see the C1 section below), and the file MCDENS
+holds its active block in quaternion form.
+
+The SCF group ``/result/wavefunctions/scf`` is not changed by a KR-SA-GASSCF run: its energy, orbitals,
+orbital energies, occupations, shell ids and C1 data are those of the SCF wave function, and ``h5towfx.x``
+(which reads ``orbitals`` and ``occupations`` of the group named on its command line), the TREXIO notebook in
+``demo_notebooks`` and other readers of the group get the SCF wave function. ``h5towfx.x`` prints a note when
+the file also holds a KR-SA-GASSCF ensemble, and it refuses ``krmcscf_sagasscf`` as group name, because the
+state-averaged density cannot be written from orbitals and occupations; use the PGA-WFX-2.0 files for it.
+(Before a fix of 2026-11-29 the run overwrote ``/result/wavefunctions/scf/energy`` with the state-averaged
+energy and the SCF orbitals with the KR-SA-GASSCF ones while keeping the SCF occupations, so that the group
+described neither wave function.)
+
+When the orbital optimization did not converge (``converged`` = 0), the datasets of the group hold the results of
+the last iteration; ``occupations_C1_source`` of ``mobasis`` then starts with ``NOT CONVERGED``, and
+``orbitals_source`` ends with the convergence message in any case.
 
 
 X2C picture-change data (ecbrown fork)
@@ -184,23 +230,39 @@ C1 spinor data after the wave function step (ecbrown fork)
 
 *Only in the* ``ecbrown`` *branch of DIRAC.* After the wave function step (:ref:`DIRAC_.WAVE FUNCTION`) the
 branch writes, whenever SCF or KR-MCSCF orbitals are available, C1 (desymmetrized) spinor data to ``/result/wavefunctions/scf/mobasis`` (to
-``/result/wavefunctions/scf/x2c_mobasis/mobasis`` in two-component runs that have this group); upstream DIRAC
-writes ``eigenvalues_C1`` and ``orbitals_C1`` only in some cases, e.g. with :ref:`GENERAL_.ACMOUT`. The
-datasets are
+``/result/wavefunctions/scf/x2c_mobasis/mobasis`` in two-component runs that have this group); after KR-SA-GASSCF
+it writes them for the SCF orbitals to that group and for the KR-SA-GASSCF orbitals to
+``/result/krmcscf_sagasscf/mobasis``. Upstream DIRAC writes ``eigenvalues_C1`` and ``orbitals_C1`` only in some
+cases, e.g. with :ref:`GENERAL_.ACMOUT`. The datasets are
 
 * ``eigenvalues_C1`` and ``orbitals_C1``: orbital energies and coefficients in the C1 basis;
 * ``occupations_C1``: occupation of every Kramers pair between 0 and 1 (1 = both spinors occupied);
 * ``shell_id_C1``: -2 positronic, -1 closed shell or inactive, 0 virtual or secondary, :math:`k>0` open shell
-  :math:`k` (SCF) or active (KR-MCSCF, value 1).
+  :math:`k` (SCF) or active (KR-MCSCF and KR-SA-GASSCF, value 1);
+* ``occupations_C1_source``: a string (blank-padded to 256 characters) that says what ``occupations_C1`` holds
+  (``SCF occupations``, ``KR-MCSCF natural orbital occupations (...)``, ``KR-SA-GASSCF state-averaged 1-RDM
+  (CI_UNRELAXED): diagonal elements ...``, or ``SCF occupation pattern on the KR-MCSCF orbitals ...`` when a
+  KR-MCSCF run left no density); after a KR-SA-GASSCF run that did not converge it starts with
+  ``NOT CONVERGED (see /result/krmcscf_sagasscf/convergence):``.
 
 When the calculation uses symmetry, the C1 large-component basis and, for 4-component Hamiltonians, the C1
 small-component basis are written as ``/input/aobasis/3`` and ``/input/aobasis/4``. The coefficients are the
-SCF orbitals or, after KR-MCSCF, the KR-MCSCF orbitals (natural orbitals when they are on the KRMCSCF file or can
-be obtained from the file MCDENS). After KR-SA-GASSCF they are permuted into the canonical order described above;
-otherwise, with two fermion irreps, the orbitals of both irreps are merged class by class. The orbital energies are
-always the SCF ones. In the KR-SA-GASSCF runs checked for this documentation, ``occupations_C1`` and
-``shell_id_C1`` contained the SCF values (two doubly occupied Kramers pairs for LiH) rather than state-averaged
-active occupations. The work directory also receives the file ``PGA_WFX_META.txt`` (see :doc:`pga_wfx`).
+SCF orbitals or, after KR-MCSCF (standard driver), the KR-MCSCF orbitals (natural orbitals when they are on the
+KRMCSCF file or can be obtained from the file MCDENS); the standard KR-MCSCF driver thus still writes its orbitals
+into the SCF group. With two fermion irreps the orbitals of both irreps are merged class by class. The orbital
+energies are the SCF ones, except in ``/result/krmcscf_sagasscf/mobasis``.
+
+After KR-SA-GASSCF the C1 data in ``/result/krmcscf_sagasscf/mobasis`` are those of the final KR-SA-GASSCF
+orbitals (never natural orbitals), permuted into the canonical order described above, i.e. the spinor basis of
+``/result/krmcscf_sagasscf``. ``occupations_C1`` of canonical Kramers pair :math:`p` is
+:math:`\tfrac{1}{2}(\bar D_{2p-1,2p-1} + \bar D_{2p,2p})`, the diagonal of the state-averaged matrix :math:`\bar D`
+above (1 for inactive pairs); these are not natural occupations, and together with the orbitals they do not give
+the state-averaged density. ``shell_id_C1`` is -1 for the inactive, 1 for the active and 0 for the secondary pairs.
+``eigenvalues_C1`` are the diagonal Fock matrix elements of ``eigenvalues`` of that group. The C1 data of the SCF
+group are those of the SCF orbitals with the SCF occupations and shell ids, as after an SCF-only run
+(``utils/test_dirac_krgasscf.py`` compares them). (Before the fixes of 2026-11-29 the SCF group held the
+KR-SA-GASSCF orbitals, first with the SCF occupations and then with the state-averaged ones.) The work directory
+also receives the file ``PGA_WFX_META.txt`` (see :doc:`pga_wfx`).
 
 Other modules read ``orbitals_C1``, for example ExaCorr and the VISUAL spinor-component export; the effect of this
 synchronization on them was not checked.

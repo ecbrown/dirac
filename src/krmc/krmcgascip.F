@@ -1844,9 +1844,15 @@ C---------------------
 C---------------------
 C        H = H - (K, N, L, M)
 C---------------------
+C        The imaginary parts follow the real parts: GASCIP_HMAT uses
+C        H_IJ = phase*(V(K,M,L,N) - V(K,N,L,M)) for both the real and the
+C        imaginary part, so (K,M,L,N) gets +cl_I^* cr_J and (K,N,L,M) gets
+C        -cl_I^* cr_J. (These two lines had the signs swapped, which made
+C        the complex 2-RDM non-hermitian and Sum V*PV differ from the CI
+C        energy, e.g. by 8.7D-3 hartree for H2O in Cs.)
          IF (DOIMAG) THEN
-            PV(K,N,L,M,2) = PV(K,N,L,M,2) + DMIIJ1
-            PV(K,M,L,N,2) = PV(K,M,L,N,2) - DMIIJ1
+            PV(K,M,L,N,2) = PV(K,M,L,N,2) + DMIIJ1
+            PV(K,N,L,M,2) = PV(K,N,L,M,2) - DMIIJ1
             PV(M,K,N,L,2) = PV(M,K,N,L,2) + DMIJI1
             PV(M,L,N,K,2) = PV(M,L,N,K,2) - DMIJI1
          END IF
