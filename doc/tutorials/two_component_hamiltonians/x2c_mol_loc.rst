@@ -149,7 +149,7 @@ and similar for other atoms::
 
 
 After we have created all atomic :math:`\mathbf{U}_{i}` matrices for each *unique* atom type in our molecule --- let's
-assume to work on Hg(Cl :math:`_{2` ) :math:`_{6}` where we would need a transformation matrix for Hg and Cl  --- we are ready to setup 
+assume to work on Hg(Cl :math:`_{2}` ) :math:`_{6}` where we would need a transformation matrix for Hg and Cl  --- we are ready to setup 
 the molecular X2C calculation based on the local/atomic approach of the
 decoupling unitary  :math:`\mathbf{U}_{i}` matrices. The relevant part of the input would then read::
 

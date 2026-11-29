@@ -81,11 +81,29 @@ Now point your browser to build/html/index.html.
 We recommend to check the *build_html.log* file for possible errors and warnings
 in generating the documentation.
 
+Generation of the PDF manual
+----------------------------
+
+The PDF manual is built from ``pdf_manual.rst`` (see ``latex_documents`` in ``conf.py``), which lists all
+pages in toctrees: the LaTeX builder only includes pages reached through toctrees, and ``index.rst`` links its
+pages with ``:doc:`` roles. With the Sphinx packages installed (see above) and a TeX installation with
+``lualatex``, ``latexmk`` and the GNU FreeFont fonts::
+
+  $ cd build
+  $ make latex
+  $ make -C latex
+
+The PDF is ``build/latex/dirac_manual.pdf``. If LaTeX stops with
+``Requested version 'v2.6' for package 'array' is unknown``, the TeX installation provides
+``array-2024-06-01.sty`` (e.g. from ``latex-dev``) together with an ``array.sty`` that is itself release 2.6;
+replace ``\RequirePackage{array}[=v2.6]`` by ``\RequirePackage{array}`` in
+``build/latex/sphinxlatextables.sty`` and run ``make -C latex`` again.
+
 How to add new sections and text
 --------------------------------
 
 Modify existing RST files or add new ones and reference them
-in index.rst.
+in index.rst. Add new pages also to ``pdf_manual.rst``, otherwise they are missing from the PDF manual.
 
 New theme
 ---------

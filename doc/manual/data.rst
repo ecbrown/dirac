@@ -33,3 +33,175 @@ Not all data is yet written to the CHECKPOINT file, for energies of wave functio
 consult the standard output file. In future releases the amount of data stored on CHECKPOINT.h5 will likely increase, but the aim
 is to keep this file concise, large datasets like transformed 2-electron integrals will still be stored in a different file.
 
+
+.. _krsagasscf_checkpoint:
+
+KR-SA-GASSCF results (ecbrown fork)
+-----------------------------------
+
+*Only in the* ``ecbrown`` *branch of DIRAC.* A KR-SA-GASSCF run (see :ref:`KRMCSCF_.SAMCSCF` and the
+related keywords) writes the group ``/result/krmcscf_sagasscf``, declared in ``utils/DIRACschema.txt``.
+
+Spinor indices refer to the *canonical* order of the electronic Kramers pairs: the inactive pairs
+(fermion irrep 1, then 2), then the active pairs of GAS 1, GAS 2, ..., GAS N (each by fermion irrep),
+then the secondary pairs; positronic solutions are left out. Kramers pair :math:`p` gives the spinors
+:math:`2p-1` (unbarred) and :math:`2p` (barred). Matrices are flattened in row-major order (last index
+fastest), one block after the other for the roots or root pairs; real and imaginary parts are separate
+datasets. :math:`n_s` is the number of electronic spinors and :math:`n_a` the number of active spinors.
+Energies are in hartree, other quantities in atomic units.
+
+.. list-table::
+   :header-rows: 1
+   :widths: 25 75
+   :class: longtable
+
+   * - Dataset
+     - Content
+   * - ``active``
+     - 1 when the KR-SA-GASSCF driver ran
+   * - ``ku_mode``
+     - 0 Kramers-restricted, 1 Kramers-unrestricted (:ref:`KRMCSCF_.KUMODE` or magnetic field)
+   * - ``n_gas``, ``n_inactive_kp``, ``n_active_kp``, ``n_active_elec``
+     - numbers of GAS spaces, inactive and active Kramers pairs, active electrons
+   * - ``n_elec_kp``, ``n_spinors``
+     - numbers of electronic Kramers pairs and spinors (:math:`n_s` = 2 ``n_elec_kp``)
+   * - ``n_roots``, ``n_ktdm``, ``n_si``
+     - numbers of roots, transition density matrices and state-interaction entries
+   * - ``has_zvec``
+     - 1 unless :ref:`KRMCSCF_.NOZVEC` was given
+   * - ``sa_energy``, ``gnorm``
+     - state-averaged energy and final norm of the orbital gradient
+   * - ``weights``, ``energies``, ``root_irrep``
+     - normalized weight, total energy and symmetry index of the sector of each root (1 for the sector
+       with all symmetries)
+   * - ``bfield``
+     - magnetic field :math:`(B_x, B_y, B_z)` used by the driver
+   * - ``kp_to_iorb``
+     - DIRAC orbital index (1-based, over all fermion irreps, positronic orbitals included) of each
+       canonical Kramers pair
+   * - ``kp_igas``
+     - GAS space of each canonical Kramers pair (0 for inactive and secondary pairs)
+   * - ``gas_table``
+     - four integers per GAS space: index, number of Kramers pairs, minimum and maximum accumulated
+       number of electrons (as in :ref:`KRMCSCF_.GAS SHELLS`)
+   * - ``krdm_unrel_re``, ``krdm_unrel_im``
+     - unrelaxed spinor one-particle density matrix of every root, :math:`n_{\mathrm{roots}}\times n_s\times n_s`;
+       inactive spinors have occupation 1
+   * - ``krdm_rel_re``, ``krdm_rel_im``
+     - Z-vector relaxed spinor one-particle density matrices (copies of the unrelaxed ones with
+       :ref:`KRMCSCF_.NOZVEC`)
+   * - ``ktdm_pairs``
+     - root pairs :math:`(I, J)`, :math:`I<J`, of the transition density matrices
+   * - ``ktdm_re``, ``ktdm_im``
+     - transition density matrices :math:`\langle\Psi_I|a^\dagger_p a_q|\Psi_J\rangle`,
+       :math:`n_{\mathrm{ktdm}}\times n_s\times n_s`
+   * - ``si_idx``
+     - (bra, ket, operator) for every state-interaction entry; operator 1 = ``DIPLEN``,
+       2 = ``DIPLEN_UNRELAXED``, 3 = ``ANGMOM``, 4 = ``SPIN_S``, 5 = ``DIRAC_ALPHA``
+       (:math:`c\boldsymbol{\alpha}`, 4-component Hamiltonians only)
+   * - ``si_vals``
+     - :math:`x`, :math:`y`, :math:`z` component and norm of every entry, see below
+   * - ``has_kdm2``
+     - 1 when the active two-particle density matrices were exported (``DIRAC_PGA_EXPORT_2RDM=1``)
+   * - ``kdm2_n_act``
+     - number of active spinors :math:`n_a` = 2 ``n_active_kp``
+   * - ``kdm2_act_map``
+     - canonical spinor index (1-based) of each active index
+   * - ``kdm2_act_re``, ``kdm2_act_im``
+     - active two-particle density matrix :math:`\Gamma_{pqrs}` of every root,
+       :math:`n_{\mathrm{roots}}\times n_a^4`, :math:`p` slowest and :math:`s` fastest
+
+For bra = ket the ``si_vals`` are expectation values: the electric dipole moment (electronic part
+:math:`-\langle\mathbf{r}\rangle` plus the nuclear contribution) from the relaxed (operator 1) or unrelaxed
+(operator 2) density matrix, and :math:`\langle\hat{\mathbf{L}}\rangle`, :math:`\langle\hat{\mathbf{S}}\rangle`
+and :math:`\langle c\boldsymbol{\alpha}\rangle` from the relaxed density matrix; the fourth number is the
+length of the vector. For bra :math:`\ne` ket they are the moduli :math:`|\langle I|\hat{O}_x|J\rangle|`, etc.,
+of the transition matrix elements (for the dipole with the sign of the larger of the real and imaginary part),
+and the fourth number is the square root of the sum of the squared moduli.
+
+The two-particle density matrices are
+
+.. math::
+
+   \Gamma_{pqrs} = \langle a^\dagger_p a^\dagger_r a_s a_q\rangle, \qquad
+   \sum_{pr}\Gamma_{pprr} = N_{\mathrm{act}}(N_{\mathrm{act}}-1),
+
+over the active spinors in DIRAC's internal order: for each fermion irrep the unbarred and then the barred
+spinors of its active Kramers pairs (for 5 active Kramers pairs and no inactive ones ``kdm2_act_map`` is
+``1 3 5 7 9 2 4 6 8 10``). DIRAC stores only one triangle of the pair index :math:`(pq)\leftrightarrow(rs)`;
+the exporter adds the swapped element, so that :math:`\Gamma_{pqrs}=\Gamma_{rspq}`.
+``utils/test_dirac_2rdm_export.py`` checks for every root the trace above, the partial trace
+:math:`\sum_r\Gamma_{pqrr}=(N_{\mathrm{act}}-1)D_{pq}` with the active block of the state one-particle density
+matrix, the pair symmetry and the hermiticity :math:`\Gamma_{pqrs}=\Gamma_{qpsr}^*`. For this documentation it
+was run with the ``ecbrown`` build (LiH, STO-3G, Levy-Leblond Hamiltonian, 2 and 4 active electrons in 5 Kramers
+pairs, 17 and 4 roots) and all checks passed, with deviations below :math:`3\times 10^{-13}`. These cases are
+real-valued; complex and quaternion cases were not checked.
+
+A KR-SA-GASSCF run also overwrites ``/result/wavefunctions/scf/energy`` with the state-averaged energy and
+``/result/wavefunctions/scf/mobasis/orbitals`` (in two-component runs also
+``/result/wavefunctions/scf/x2c_mobasis/mobasis/orbitals``) with the final orbitals; the orbital energies are not
+changed. Note this when the file is reused, for example as a start guess.
+
+
+X2C picture-change data (ecbrown fork)
+--------------------------------------
+
+*Only in the* ``ecbrown`` *branch of DIRAC.* Every X2C run (:ref:`HAMILTONIAN_.X2C`) with a small-component
+basis stores, after the X2C transformation, the data needed to rebuild 4-component picture-change transformed spinors in the group
+``/result/x2c_pct``, together with the C1 large- and small-component basis sets as ``/input/aobasis/3`` and
+``/input/aobasis/5``. There is no keyword to switch this off.
+
+.. list-table::
+   :header-rows: 1
+   :widths: 25 75
+   :class: longtable
+
+   * - Dataset
+     - Content
+   * - ``active``
+     - 1 when the data were written
+   * - ``nfsym``, ``nz``, ``nzc1``
+     - number of fermion irreps; quaternion dimension in the symmetry-adapted and in the C1 basis
+   * - ``nao_4c_c1``, ``nao_l_c1``, ``nao_s_c1``
+     - numbers of C1 basis functions: large plus small, large, small
+   * - ``naosh_all``, ``naosh_l``
+     - 4-component and large-component basis functions per fermion irrep
+   * - ``pct_so``
+     - X2C picture-change transformation matrices (``pctmtAO`` on X2CMAT) of every fermion irrep
+   * - ``c1coef_map``
+     - linear map from symmetry-adapted 4-component coefficients to C1 coefficients
+   * - ``orbitals_4c_pc_C1``
+     - 4-component picture-change transformed spinors in the C1 basis (written with the C1 spinor data
+       described below, in two-component runs)
+
+``c1coef_map`` holds up to :math:`16\,n^2` real numbers, :math:`n` being the number of large plus small basis
+functions, i.e. about 128 MB for :math:`n=1000`. These data are used by ``utils/dirac_to_expanded_wfx.py``
+for the ``<X2C Picture Change Density>`` block of PGA-WFX-2.0 files (see :doc:`pga_wfx`).
+
+
+C1 spinor data after the wave function step (ecbrown fork)
+----------------------------------------------------------
+
+*Only in the* ``ecbrown`` *branch of DIRAC.* After the wave function step (:ref:`DIRAC_.WAVE FUNCTION`) the
+branch writes, whenever SCF or KR-MCSCF orbitals are available, C1 (desymmetrized) spinor data to ``/result/wavefunctions/scf/mobasis`` (to
+``/result/wavefunctions/scf/x2c_mobasis/mobasis`` in two-component runs that have this group); upstream DIRAC
+writes ``eigenvalues_C1`` and ``orbitals_C1`` only in some cases, e.g. with :ref:`GENERAL_.ACMOUT`. The
+datasets are
+
+* ``eigenvalues_C1`` and ``orbitals_C1``: orbital energies and coefficients in the C1 basis;
+* ``occupations_C1``: occupation of every Kramers pair between 0 and 1 (1 = both spinors occupied);
+* ``shell_id_C1``: -2 positronic, -1 closed shell or inactive, 0 virtual or secondary, :math:`k>0` open shell
+  :math:`k` (SCF) or active (KR-MCSCF, value 1).
+
+When the calculation uses symmetry, the C1 large-component basis and, for 4-component Hamiltonians, the C1
+small-component basis are written as ``/input/aobasis/3`` and ``/input/aobasis/4``. The coefficients are the
+SCF orbitals or, after KR-MCSCF, the KR-MCSCF orbitals (natural orbitals when they are on the KRMCSCF file or can
+be obtained from the file MCDENS). After KR-SA-GASSCF they are permuted into the canonical order described above;
+otherwise, with two fermion irreps, the orbitals of both irreps are merged class by class. The orbital energies are
+always the SCF ones. In the KR-SA-GASSCF runs checked for this documentation, ``occupations_C1`` and
+``shell_id_C1`` contained the SCF values (two doubly occupied Kramers pairs for LiH) rather than state-averaged
+active occupations. The work directory also receives the file ``PGA_WFX_META.txt`` (see :doc:`pga_wfx`).
+
+Other modules read ``orbitals_C1``, for example ExaCorr and the VISUAL spinor-component export; the effect of this
+synchronization on them was not checked.
+

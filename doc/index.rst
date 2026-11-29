@@ -52,7 +52,8 @@ Setting up DIRAC
 Updates
 =======
 
- :doc:`ChangeLog <patches/CHANGELOG>`
+ :doc:`ChangeLog <patches/CHANGELOG>` |
+ :doc:`Changes in the ecbrown branch <patches/ECBROWN-CHANGES>`
 
 
 .. _FirstSteps:
@@ -74,7 +75,8 @@ First steps in DIRAC territory
   :doc:`Howto uncontract basis sets <molecule_and_basis/howto_uncontract>`
 
 * **Data storage:**
-  :doc:`Extracting data from the checkpoint file <manual/data>`
+  :doc:`Extracting data from the checkpoint file <manual/data>` |
+  :doc:`PGA-WFX-2.0 wave function files (ecbrown branch) <manual/pga_wfx>`
 
 * **Troubleshooting:**
   :doc:`Known problems <getting_help/known_problems>` |

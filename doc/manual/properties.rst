@@ -80,6 +80,15 @@ and then copy it back for the property calculation e.g. ::
 
    pam --put=CCDENS ...
 
+keyword(WFX)
+
+*Only in the* ``ecbrown`` *branch of DIRAC.* At the end of the property module, write the wave function to
+``DIRAC.wfx`` in the work directory in the PGA-WFX-2.0 format, an extension of the AIM WFX format with the
+relativistic spinors and, after KR-SA-GASSCF, the state-specific density matrices; see :doc:`pga_wfx`.
+``pam`` then also runs the converter ``utils/dirac_to_expanded_wfx.py`` and puts ``<output name>.wfx`` in the
+directory where ``pam`` was started; ``DIRAC.wfx`` itself is only copied back with ``pam --get=DIRAC.wfx``. The
+same converted file is obtained without this keyword with ``pam --wfx``. *default*: no WFX file.
+
 
 
 Predefined electric properties

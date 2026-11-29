@@ -11,6 +11,14 @@ and OMP_DYNAMIC="FALSE", unless these variables are set by the user.  In order
 to benefit from the parallelization of MKL, the user should provide appropriate
 environment variables.
 
+.. note::
+
+   *ecbrown branch of DIRAC:* here ``pam`` uses different defaults, written for a workstation with 24 cores.
+   Unless set by the user, OMP_NUM_THREADS is 24 for a run without ``--mpi`` (or with one process) and
+   max(1, 24/N), rounded down, per process for ``--mpi=N``; MKL_NUM_THREADS and OPENBLAS_NUM_THREADS default to
+   the value of OMP_NUM_THREADS. MKL_DYNAMIC and OMP_DYNAMIC are still set to "FALSE". Set the variables
+   explicitly on other machines.
+
 Be very careful when running MPI calculations and using threaded MKL.  If all
 cores are already taken by the MPI (or by other users on the same node), you
 may observe a significant slow down of the code's execution run.

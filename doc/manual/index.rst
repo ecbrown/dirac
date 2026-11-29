@@ -79,6 +79,7 @@ Notes:
 ------
 
   :doc:`Data handling <data>` |
+  :doc:`PGA-WFX-2.0 files (ecbrown branch) <pga_wfx>` |
   :doc:`One-electron operators <one_electron_operators>` |
   :doc:`Orbital strings <orbital_strings>` |
   :doc:`Symmetry-handling at the correlated level <groupchain>`

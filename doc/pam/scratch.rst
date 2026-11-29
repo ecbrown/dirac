@@ -20,6 +20,14 @@ If ``--scratch`` is not set, DIRAC will look for the environment variabls
 If these variables are not set, DIRAC defaults to
 ``$HOME/DIRAC_scratch_directory``.
 
+.. note::
+
+   *ecbrown branch of DIRAC:* if neither ``--scratch`` (or the same option in ``~/.diracrc``) nor
+   ``DIRAC_TMPDIR`` is set, ``pam`` uses ``/run/media/ecbrown/ssd4t/ecbrown/scratch/dirac`` when that
+   directory exists (the path is hard-coded in ``pam.in``), else the directory given with
+   ``-DDEFAULT_SCRATCH=<path>`` when DIRAC was configured with CMake (if it exists), and only then
+   ``$HOME/DIRAC_scratch_directory``.
+
 On your local computer you typically want to use the same scratch space every
 time and you may be tired of typing ``pam --scratch`` every time.  In this
 case, put ``--scratch=/somepath`` in your ``~/.diracrc`` or export
