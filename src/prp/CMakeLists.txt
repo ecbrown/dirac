@@ -1,6 +1,7 @@
 include_directories(
    ${PROJECT_SOURCE_DIR}/src/include
    ${PROJECT_SOURCE_DIR}/src/prp  # local include files
+   ${PROJECT_SOURCE_DIR}/src/qtaim
   )
 
 if (ENABLE_64BIT_INTEGERS AND ${CMAKE_SYSTEM_NAME} STREQUAL "AIX" AND CMAKE_Fortran_COMPILER_ID MATCHES XL)
@@ -44,8 +45,25 @@ set(FREE_PRP_FORTRAN_SOURCES
    pamxqr.F90 
    dirac_rsp_utils.F90
    dirac_conmat_lao_utils.F90
+   qtaim_dirac_bridge.F90
    pga_wfx_export.F90
 )
+
+set(PRP_C_SOURCES
+   ${PROJECT_SOURCE_DIR}/src/qtaim/QTAIM.c
+)
+
+set_source_files_properties(
+   ${PROJECT_SOURCE_DIR}/src/qtaim/QTAIM.c
+   PROPERTIES
+   COMPILE_DEFINITIONS "QTAIM_FORCE_INTERNAL_MATHLIB=1"
+)
+if(CMAKE_C_COMPILER_ID MATCHES "GNU|Clang|AppleClang|IntelLLVM")
+   set_source_files_properties(
+      ${PROJECT_SOURCE_DIR}/src/qtaim/QTAIM.c
+      APPEND_STRING PROPERTIES COMPILE_FLAGS " -std=c17 -Werror=vla"
+   )
+endif()
 
 if(CMAKE_Fortran_COMPILER_ID MATCHES XL)
     set_source_files_properties(${FREE_PRP_FORTRAN_SOURCES}  PROPERTIES COMPILE_FLAGS "-qfree=f90")
@@ -66,6 +84,7 @@ add_library(
     STATIC
     ${FREE_PRP_FORTRAN_SOURCES}
     ${FIXED_PRP_FORTRAN_SOURCES}
+    ${PRP_C_SOURCES}
 )
 
 # deal with intermodule dependencies

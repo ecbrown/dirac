@@ -28,12 +28,14 @@ module pga_wfx_export_mod
   use checkpoint
   use dircmo
   use basis_set_datatypes, only: basis_set_info_t, compress_unc_shell
+  use qtaim_dirac_bridge
 
   implicit none
   private
 
   public :: pga_sync_c1_checkpoint_impl
   public :: pga_export_wfx_impl
+  public :: pga_run_qtaim_impl
   public :: pga_save_x2c_pct_checkpoint_impl
 
   ! KR-SA-GASSCF ensemble from /result/krmcscf_sagasscf on CHECKPOINT.h5 (see read_sagas_ensemble)
@@ -108,6 +110,20 @@ contains
        if (lx == 2 .and. ly == 1 .and. lz == 1) itype = 33
        if (lx == 1 .and. ly == 2 .and. lz == 1) itype = 34
        if (lx == 1 .and. ly == 1 .and. lz == 2) itype = 35
+    case (5)
+       ! Keith AIMAll / QTAIM-WFX-3.0 reverse-lexicographic h-shell (types 36..56):
+       ! (0,0,5), (0,1,4), ..., (5,0,0)
+       itype = 36 + (lx * (13 - lx)) / 2 + ly
+    case (6)
+       ! Keith / QTAIM-WFX-3.0 reverse-lexicographic i-shell (types 57..84):
+       ! (0,0,6), (0,1,5), ..., (6,0,0)
+       itype = 57 + (lx * (15 - lx)) / 2 + ly
+    case default
+       if (ltot >= 7) then
+          ! Higher angular momentum (> i-shell): 1 + C(ltot+2, 3) + reverse-lexicographic index,
+          ! accompanied by explicit <Primitive Exponents Lx Ly Lz> in QTAIM-WFX-3.0
+          itype = 1 + (ltot * (ltot + 1) * (ltot + 2)) / 6 + (lx * (2 * ltot + 3 - lx)) / 2 + ly
+       end if
     end select
   end function cart_to_wfx_type
 
@@ -1585,7 +1601,9 @@ contains
     ! KR-SA-GASSCF: the density is the state-averaged spinor 1-RDM of /result/krmcscf_sagasscf
     ! (off-diagonal elements included), as in utils/dirac_to_expanded_wfx.py
     logical :: sagas_act, sa_conv_t, has_conv_t
-    integer :: iconv_t(1)
+    integer :: iconv_t(1), n_act_no_2rdm
+    integer, allocatable :: act_no_1based(:)
+    real(8), allocatable :: p2_no_flat(:)
     type(sagas_ensemble_t) :: ens
     complex(8), allocatable :: xa_l(:,:), xb_l(:,:), xa_s(:,:), xb_s(:,:), droot(:,:)
     real(8), allocatable :: occ_sp(:), sc_proj(:,:), d_root_ao(:,:), rdm_sc(:,:)
@@ -1920,10 +1938,22 @@ contains
     write(lu, '(1X,ES23.15)') 2.0d0
     write(lu, '(A)') '</Virial Ratio (-V/T)>'
 
-    ! Extended PGA-WFX-2.0 Blocks
+    ! Extended PGA-WFX-2.0 / QTAIM-WFX-3.0 Blocks
+    write(lu, '(A)') '<QTAIM Extended WFX Version>'
+    write(lu, '(A)') ' QTAIM-WFX-3.0  DIRAC'
+    write(lu, '(A)') '</QTAIM Extended WFX Version>'
     write(lu, '(A)') '<PGA Extended WFX Version>'
     write(lu, '(A)') ' PGA-WFX-2.0  DIRAC'
     write(lu, '(A)') '</PGA Extended WFX Version>'
+    if (prim_l%n_prim > 0) then
+       if (maxval(prim_l%lx + prim_l%ly + prim_l%lz) >= 5) then
+          write(lu, '(A)') '<Primitive Exponents Lx Ly Lz>'
+          do i = 1, prim_l%n_prim
+             write(lu, '(3(1X,I6))') prim_l%lx(i), prim_l%ly(i), prim_l%lz(i)
+          end do
+          write(lu, '(A)') '</Primitive Exponents Lx Ly Lz>'
+       end if
+    end if
     write(lu, '(A)') '<Extended MO Count>'
     write(lu, '(1X,I0)') n_orth
     write(lu, '(A)') '</Extended MO Count>'
@@ -2001,6 +2031,19 @@ contains
           end do
        end do
        write(lu, '(A)') '</State Specific 1-RDMs>'
+       call build_sagas_active_2rdm_no(n_sp, nao_l, n_orth, ens%n_inact_kp, &
+            xa_l, xb_l, sc_proj, n_act_no_2rdm, act_no_1based, p2_no_flat)
+       if (n_act_no_2rdm > 0) then
+          write(lu, '(A)') '<Active 2-RDMs>'
+          write(lu, '(1X,I0)') n_act_no_2rdm
+          call write_int_block_5(lu, act_no_1based, n_act_no_2rdm)
+          write(lu, '(A)') '<2RDM Block>'
+          write(lu, '(1X,I0)') 1
+          call write_real_block_5(lu, p2_no_flat, n_act_no_2rdm**4)
+          write(lu, '(A)') '</2RDM Block>'
+          write(lu, '(A)') '</Active 2-RDMs>'
+          deallocate(act_no_1based, p2_no_flat)
+       end if
        deallocate(sc_proj, d_root_ao, rdm_sc, droot)
     end if
     deallocate(rdm_flat)
@@ -2282,6 +2325,540 @@ contains
     end if
   end subroutine write_sagasscf_wfx_blocks_fortran
 
+  !----------------------------------------------------------------------------
+  ! Project state-1 active spinor 2-RDM Gamma(p,q,r,s) = <a+_p a+_r a_s a_q>
+  ! from /result/krmcscf_sagasscf onto the active scalar natural orbitals of
+  ! c_no_ao (via sc_proj = S_ao * c_no_ao) for QTAIM-WFX-3.0 <Active 2-RDMs>
+  ! and direct in-memory qtaim_wfn_set_active_2rdm cumulant 3D IQA.
+  !----------------------------------------------------------------------------
+  subroutine build_sagas_active_2rdm_no(n_sp, nao_l, n_orth, n_inact_kp, &
+       xa_l, xb_l, sc_proj, n_act_no, act_no_1based, p2_no_flat)
+    integer, intent(in) :: n_sp, nao_l, n_orth, n_inact_kp
+    complex(8), intent(in) :: xa_l(n_sp, nao_l), xb_l(n_sp, nao_l)
+    real(8), intent(in) :: sc_proj(nao_l, n_orth)
+    integer, intent(out) :: n_act_no
+    integer, allocatable, intent(out) :: act_no_1based(:)
+    real(8), allocatable, intent(out) :: p2_no_flat(:)
+
+    logical :: has_k2_dset
+    integer :: iv1(1), has_k2, n_act_k2, n_roots, n4
+    integer :: s, m, a, b, c, d, u, v, x, y, off4, idx_xy, n_cand, best_j, tmp_i
+    integer, allocatable :: k2_map(:), cand_idx(:)
+    real(8), allocatable :: p2_re(:), p2_im(:), w_inact(:), w_act(:)
+    complex(8), allocatable :: sc_z(:,:), ya(:,:), yb(:,:), aa(:,:), ab(:,:)
+    complex(8), allocatable :: mab(:,:,:,:), q1(:,:,:,:)
+    complex(8) :: g_val, acc_z
+
+    n_act_no = 0
+    has_k2 = 0
+    call checkpoint_query('/result/krmcscf_sagasscf/has_kdm2', exist=has_k2_dset)
+    if (has_k2_dset) then
+       call checkpoint_read('/result/krmcscf_sagasscf/has_kdm2', idata=iv1)
+       has_k2 = iv1(1)
+    end if
+    if (has_k2 /= 1 .or. n_orth <= 0) return
+
+    call checkpoint_read('/result/krmcscf_sagasscf/kdm2_n_act', idata=iv1)
+    n_act_k2 = iv1(1)
+    call checkpoint_read('/result/krmcscf_sagasscf/n_roots', idata=iv1)
+    n_roots = iv1(1)
+    if (n_act_k2 <= 0 .or. n_roots <= 0) return
+
+    n4 = n_act_k2**4
+    allocate(k2_map(n_act_k2), p2_re(n4 * n_roots), p2_im(n4 * n_roots))
+    call checkpoint_read('/result/krmcscf_sagasscf/kdm2_act_map', idata=k2_map)
+    call checkpoint_read('/result/krmcscf_sagasscf/kdm2_act_re',  rdata=p2_re)
+    call checkpoint_read('/result/krmcscf_sagasscf/kdm2_act_im',  rdata=p2_im)
+
+    allocate(sc_z(nao_l, n_orth), ya(n_sp, n_orth), yb(n_sp, n_orth))
+    sc_z = cmplx(sc_proj, 0.0d0, kind=8)
+    ya   = matmul(xa_l, sc_z)
+    yb   = matmul(xb_l, sc_z)
+    deallocate(sc_z)
+
+    allocate(w_inact(n_orth), w_act(n_orth), cand_idx(n_orth))
+    w_inact = 0.0d0
+    w_act   = 0.0d0
+    do m = 1, n_orth
+       do s = 1, min(n_sp, 2 * n_inact_kp)
+          w_inact(m) = w_inact(m) + dble(ya(s, m))**2 + dimag(ya(s, m))**2 &
+                                  + dble(yb(s, m))**2 + dimag(yb(s, m))**2
+       end do
+       do a = 1, n_act_k2
+          s = k2_map(a)
+          if (s >= 1 .and. s <= n_sp) then
+             w_act(m) = w_act(m) + dble(ya(s, m))**2 + dimag(ya(s, m))**2 &
+                                 + dble(yb(s, m))**2 + dimag(yb(s, m))**2
+          end if
+       end do
+    end do
+
+    n_cand = 0
+    do m = 1, n_orth
+       if (w_inact(m) < 1.0d0 .and. w_act(m) > 1.0d-6) then
+          n_cand = n_cand + 1
+          cand_idx(n_cand) = m
+       end if
+    end do
+    if (n_cand > 16) then
+       ! Keep top 16 active scalar NOs by w_act, then restore ascending NO index order
+       do u = 1, 16
+          best_j = u
+          do v = u + 1, n_cand
+             if (w_act(cand_idx(v)) > w_act(cand_idx(best_j))) best_j = v
+          end do
+          tmp_i            = cand_idx(u)
+          cand_idx(u)      = cand_idx(best_j)
+          cand_idx(best_j) = tmp_i
+       end do
+       n_cand = 16
+       do u = 1, n_cand - 1
+          do v = u + 1, n_cand
+             if (cand_idx(v) < cand_idx(u)) then
+                tmp_i       = cand_idx(u)
+                cand_idx(u) = cand_idx(v)
+                cand_idx(v) = tmp_i
+             end if
+          end do
+       end do
+    end if
+
+    if (n_cand <= 0) then
+       deallocate(k2_map, p2_re, p2_im, ya, yb, w_inact, w_act, cand_idx)
+       return
+    end if
+
+    n_act_no = n_cand
+    allocate(act_no_1based(n_act_no), p2_no_flat(n_act_no**4))
+    act_no_1based = cand_idx(1:n_act_no)
+    p2_no_flat    = 0.0d0
+
+    allocate(aa(n_act_k2, n_act_no), ab(n_act_k2, n_act_no))
+    do u = 1, n_act_no
+       m = act_no_1based(u)
+       do a = 1, n_act_k2
+          s = k2_map(a)
+          aa(a, u) = ya(s, m)
+          ab(a, u) = yb(s, m)
+       end do
+    end do
+
+    allocate(mab(n_act_k2, n_act_k2, n_act_no, n_act_no))
+    do v = 1, n_act_no
+       do u = 1, n_act_no
+          do b = 1, n_act_k2
+             do a = 1, n_act_k2
+                mab(a, b, u, v) = conjg(aa(a, u)) * aa(b, v) + conjg(ab(a, u)) * ab(b, v)
+             end do
+          end do
+       end do
+    end do
+
+    allocate(q1(n_act_no, n_act_no, n_act_k2, n_act_k2))
+    q1 = (0.0d0, 0.0d0)
+    do d = 1, n_act_k2
+       do c = 1, n_act_k2
+          do b = 1, n_act_k2
+             do a = 1, n_act_k2
+                off4  = (((a - 1) * n_act_k2 + (b - 1)) * n_act_k2 + (c - 1)) * n_act_k2 + d
+                g_val = cmplx(p2_re(off4), p2_im(off4), kind=8)
+                if (dble(g_val)**2 + dimag(g_val)**2 > 0.0d0) then
+                   q1(:, :, c, d) = q1(:, :, c, d) + g_val * mab(a, b, :, :)
+                end if
+             end do
+          end do
+       end do
+    end do
+
+    do u = 1, n_act_no
+       do v = 1, n_act_no
+          do x = 1, n_act_no
+             do y = 1, n_act_no
+                acc_z = (0.0d0, 0.0d0)
+                do d = 1, n_act_k2
+                   do c = 1, n_act_k2
+                      acc_z = acc_z + q1(u, v, c, d) * mab(c, d, x, y)
+                   end do
+                end do
+                idx_xy = (((u - 1) * n_act_no + (v - 1)) * n_act_no + (x - 1)) * n_act_no + y
+                p2_no_flat(idx_xy) = dble(acc_z)
+             end do
+          end do
+       end do
+    end do
+
+    deallocate(k2_map, p2_re, p2_im, ya, yb, w_inact, w_act, cand_idx, aa, ab, mab, q1)
+  end subroutine build_sagas_active_2rdm_no
+
+  !----------------------------------------------------------------------------
+  ! Direct in-memory QTAIM + 3D Punctured-Maxwell IQA driver (.QTAIM under
+  ! **PROPERTIES). Constructs qtaim_wfn* directly in RAM via iso_c_binding
+  ! without writing a .wfx file while maintaining exact bit-parity with
+  ! QTAIM-WFX-3.0 (DIRAC.wfx).
+  !----------------------------------------------------------------------------
+  subroutine pga_run_qtaim_impl(wf)
+#include "priunit.h"
+#include "mxcent.h"
+#include "maxorb.h"
+#include "maxaqn.h"
+#include "dcbgen.h"
+#include "dcbham.h"
+#include "dcbbas.h"
+#include "dcborb.h"
+#include "dcbdhf.h"
+#include "dgroup.h"
+#include "nuclei.h"
+#include "shells.h"
+#include "codata.h"
+#include "frame.h"
+    character(len=4), intent(in) :: wf
+
+    real(8), allocatable :: cao(:), eig(:), occ(:)
+    integer, allocatable :: shid(:)
+    real(8) :: toterg
+    integer :: nao_c1, nmo_c1, nzc1_act
+    logical :: ok, sagas_act
+
+    type(raw_prim_set_t) :: prim_l
+    real(8), allocatable :: smat_l(:,:), sao_l(:,:), c_elec(:,:,:), eig_elec(:), occ_elec(:)
+    integer, allocatable :: shid_elec(:)
+    integer :: nao_l, n_po_c1, n_kp, n_sp, p, q, iq, mu, nu, idx, i, j, u, v
+    real(8), allocatable :: d_ao_l(:,:), u_s(:,:), s_eval(:), x_orth(:,:), d_orth(:,:), no_eval(:)
+    real(8), allocatable :: c_no_ao(:,:), tmp1(:,:), tmp2(:,:), work_lap(:)
+    real(8), allocatable, target :: c_no_prim(:,:), rdm1_qtaim(:)
+    integer, allocatable :: keep_idx(:)
+    integer :: n_orth, n_occ_no, lwork_lap, info_lap
+
+    integer, allocatable :: iunique_to_all(:,:)
+    real(8), allocatable :: all_coord(:,:), all_charge(:)
+    character(len=8), allocatable :: all_names(:)
+    character(len=32) :: ham_str, model_str
+    real(8) :: efield(3), bfield(3), tot_z, tot_elec, net_chg
+
+    type(sagas_ensemble_t) :: ens
+    complex(8), allocatable :: xa_l(:,:), xb_l(:,:), droot(:,:)
+    real(8), allocatable :: sc_proj(:,:), d_root_ao(:,:), rdm_sc(:,:)
+    integer :: n_act_no_2rdm
+    integer, allocatable :: act_no_1based(:), is_act_mask(:)
+    real(8), allocatable :: p2_no_flat(:), d1_act_flat(:)
+
+    integer(c_int32_t) :: n_atoms_c, n_prims_c, n_mo_c, perm_rep_c, status_c, rc_c
+    integer(c_int32_t) :: n_theta_c, n_phi_c, n_rad_c, max_cps_c, n_cps_c, euler_c, counts_nbrc(4)
+    integer(c_int32_t) :: n_inact_c, n_act_c
+    integer(c_int32_t), allocatable :: ctr0_c(:), ptype_c(:)
+    integer(c_int32_t), allocatable, target :: lxyz_c(:), inact_idx0_c(:), act_idx0_c(:)
+    real(c_double), allocatable :: mo_occ_c(:)
+    real(c_double) :: ortho_err_c, summary_c(4)
+    type(c_ptr) :: ctx_ptr, wfn_ptr, ptr_lxyz, ptr_inact
+    type(qtaim_atom_result_c), allocatable :: atoms_c(:)
+    type(qtaim_cp_c), allocatable :: cps_c(:)
+    character(len=32) :: env_buf
+    integer :: env_len, env_stat, tmp_grid
+    character(len=8) :: cp_label
+
+    call pga_sync_c1_checkpoint_impl(cao, eig, occ, shid, toterg, nao_c1, nmo_c1, nzc1_act, ok)
+    if (.not. ok) then
+       write(lupri, '(A)') ' * PGA_RUN_QTAIM WARNING: No wave function available on CHECKPOINT.'
+       return
+    end if
+    call checkpoint_query('/result/krmcscf_sagasscf/active', exist=sagas_act)
+
+    nao_l = ntbas(1)
+    call build_c1_raw_primitives(.false., prim_l)
+    if (prim_l%n_prim <= 0 .or. nao_l <= 0) then
+       write(lupri, '(A)') ' * PGA_RUN_QTAIM WARNING: Empty primitive basis.'
+       deallocate(cao, eig, occ, shid)
+       return
+    end if
+    call compute_raw_overlap_matrix(prim_l, smat_l)
+    allocate(sao_l(nao_l, nao_l), tmp1(prim_l%n_prim, nao_l))
+    tmp1  = matmul(smat_l, prim_l%prim_to_ao)
+    sao_l = matmul(transpose(prim_l%prim_to_ao), tmp1)
+    deallocate(tmp1)
+
+    n_po_c1 = count(shid == -2)
+    n_kp    = nmo_c1 - n_po_c1
+    allocate(c_elec(nao_c1, n_kp, 4), eig_elec(n_kp), occ_elec(n_kp), shid_elec(n_kp))
+    c_elec = 0.0d0
+    q = 0
+    do p = 1, nmo_c1
+       if (shid(p) == -2) cycle
+       q = q + 1
+       eig_elec(q)  = eig(p)
+       occ_elec(q)  = 2.0d0 * occ(p)
+       shid_elec(q) = shid(p)
+       do iq = 1, nzc1_act
+          do mu = 1, nao_c1
+             idx = (iq - 1) * nao_c1 * nmo_c1 + (p - 1) * nao_c1 + mu
+             c_elec(mu, q, iq) = cao(idx)
+          end do
+       end do
+    end do
+
+    n_sp = 2 * n_kp
+    if (sagas_act) then
+       call read_sagas_ensemble(ens, .true.)
+       if (ens%n_sp /= n_sp) then
+          write(lupri, '(A,I0,A,I0)') ' * PGA_RUN_QTAIM WARNING: /result/krmcscf_sagasscf has ', &
+               ens%n_sp, ' spinors vs ', n_sp
+          deallocate(cao, eig, occ, shid, smat_l, sao_l, c_elec, eig_elec, occ_elec, shid_elec)
+          return
+       end if
+       allocate(xa_l(n_sp, nao_l), xb_l(n_sp, nao_l))
+       call quat_to_spinor_rows(nao_l, n_kp, c_elec(1:nao_l, :, :), xa_l, xb_l)
+       do p = 1, n_kp
+          occ_elec(p) = real(ens%dbar(2*p-1, 2*p-1) + ens%dbar(2*p, 2*p), kind=8)
+       end do
+    end if
+
+    allocate(d_ao_l(nao_l, nao_l))
+    d_ao_l = 0.0d0
+    if (.not. sagas_act) then
+       do p = 1, n_kp
+          if (occ_elec(p) <= 0.0d0) cycle
+          do iq = 1, 4
+             do nu = 1, nao_l
+                do mu = 1, nao_l
+                   d_ao_l(mu, nu) = d_ao_l(mu, nu) + occ_elec(p) * c_elec(mu, p, iq) * c_elec(nu, p, iq)
+                end do
+             end do
+          end do
+       end do
+    else
+       call spinor_rdm_to_ao(n_sp, nao_l, xa_l, xb_l, ens%dbar, d_ao_l)
+    end if
+
+    allocate(u_s(nao_l, nao_l), s_eval(nao_l), keep_idx(nao_l))
+    u_s = 0.5d0 * (sao_l + transpose(sao_l))
+    lwork_lap = max(1, 4 * nao_l * nao_l + 8 * nao_l)
+    allocate(work_lap(lwork_lap))
+    call dsyev('V', 'U', nao_l, u_s, nao_l, s_eval, work_lap, lwork_lap, info_lap)
+    n_orth = 0
+    do i = 1, nao_l
+       if (s_eval(i) > 1.0d-10) then
+          n_orth = n_orth + 1
+          keep_idx(n_orth) = i
+       end if
+    end do
+    allocate(x_orth(nao_l, n_orth))
+    do j = 1, n_orth
+       i = keep_idx(j)
+       x_orth(:, j) = u_s(:, i) / dsqrt(s_eval(i))
+    end do
+
+    allocate(tmp1(nao_l, nao_l), tmp2(nao_l, n_orth), d_orth(n_orth, n_orth), no_eval(n_orth))
+    tmp1   = matmul(sao_l, matmul(d_ao_l, sao_l))
+    tmp2   = matmul(tmp1, x_orth)
+    d_orth = 0.5d0 * (matmul(transpose(x_orth), tmp2) + transpose(matmul(transpose(x_orth), tmp2)))
+    call dsyev('V', 'U', n_orth, d_orth, n_orth, no_eval, work_lap, lwork_lap, info_lap)
+
+    allocate(c_no_ao(nao_l, n_orth), c_no_prim(prim_l%n_prim, n_orth), mo_occ_c(n_orth))
+    mo_occ_c = 0.0d0
+    do j = 1, n_orth
+       i = n_orth - j + 1
+       if (no_eval(i) > 1.0d-12) mo_occ_c(j) = max(0.0d0, no_eval(i))
+       c_no_ao(:, j) = matmul(x_orth, d_orth(:, i))
+    end do
+    c_no_prim = matmul(prim_l%prim_to_ao, c_no_ao)
+    n_occ_no  = count(mo_occ_c > 1.0d-12)
+    if (n_occ_no == 0 .and. n_orth >= 1) n_occ_no = 1
+
+    ! Build exact 1-RDM override matching QTAIM-WFX-3.0 (<State Specific 1-RDMs>)
+    allocate(rdm1_qtaim(n_orth * n_orth))
+    rdm1_qtaim = 0.0d0
+    n_act_no_2rdm = 0
+    if (.not. sagas_act) then
+       do i = 1, n_orth
+          rdm1_qtaim((i - 1) * n_orth + i) = max(0.0d0, no_eval(n_orth - i + 1))
+       end do
+    else
+       allocate(sc_proj(nao_l, n_orth), d_root_ao(nao_l, nao_l), rdm_sc(n_orth, n_orth), droot(n_sp, n_sp))
+       sc_proj = matmul(0.5d0 * (sao_l + transpose(sao_l)), c_no_ao)
+       if (ens%has_zvec == 1) then
+          call sagas_root_matrix(n_sp, 1, ens%rel_re, ens%rel_im, droot)
+       else
+          call sagas_root_matrix(n_sp, 1, ens%unrel_re, ens%unrel_im, droot)
+       end if
+       call spinor_rdm_to_ao(n_sp, nao_l, xa_l, xb_l, droot, d_root_ao)
+       rdm_sc = matmul(transpose(sc_proj), matmul(d_root_ao, sc_proj))
+       do i = 1, n_orth
+          do j = 1, n_orth
+             rdm1_qtaim((i - 1) * n_orth + j) = rdm_sc(i, j)
+          end do
+       end do
+       call build_sagas_active_2rdm_no(n_sp, nao_l, n_orth, ens%n_inact_kp, &
+            xa_l, xb_l, sc_proj, n_act_no_2rdm, act_no_1based, p2_no_flat)
+       deallocate(sc_proj, d_root_ao, rdm_sc, droot)
+    end if
+
+    allocate(iunique_to_all(2, nucind), all_coord(3, nucdep), all_charge(nucdep), all_names(nucdep))
+    call get_all_nuc_bohr(iunique_to_all, all_coord, all_charge, all_names)
+    call get_hamiltonian_and_fields(ham_str, model_str, efield, bfield)
+    tot_z    = sum(all_charge)
+    tot_elec = sum(occ_elec)
+    net_chg  = tot_z - tot_elec
+
+    n_atoms_c = int(nucdep, c_int32_t)
+    n_prims_c = int(prim_l%n_prim, c_int32_t)
+    n_mo_c    = int(n_orth, c_int32_t)
+    allocate(ctr0_c(prim_l%n_prim), ptype_c(prim_l%n_prim))
+    ctr0_c  = int(prim_l%center - 1, c_int32_t)
+    ptype_c = int(prim_l%wfx_type, c_int32_t)
+
+    ptr_lxyz = c_null_ptr
+    if (maxval(prim_l%lx + prim_l%ly + prim_l%lz) >= 5) then
+       allocate(lxyz_c(3 * prim_l%n_prim))
+       do i = 1, prim_l%n_prim
+          lxyz_c(3 * i - 2) = int(prim_l%lx(i), c_int32_t)
+          lxyz_c(3 * i - 1) = int(prim_l%ly(i), c_int32_t)
+          lxyz_c(3 * i)     = int(prim_l%lz(i), c_int32_t)
+       end do
+       ptr_lxyz = c_loc(lxyz_c(1))
+    end if
+
+    wfn_ptr = qtaim_wfn_create_raw_prims( &
+         n_atoms_c, all_charge, all_coord, &
+         n_prims_c, ctr0_c, ptype_c, ptr_lxyz, prim_l%exponent, &
+         n_mo_c, mo_occ_c, c_no_prim, c_loc(rdm1_qtaim(1)), 1_c_int32_t, &
+         ortho_err_c, perm_rep_c, status_c)
+
+    if ((.not. c_associated(wfn_ptr)) .or. status_c /= QTAIM_OK) then
+       write(lupri, '(A,I0)') ' * PGA_RUN_QTAIM ERROR: qtaim_wfn_create_raw_prims failed with status ', status_c
+       if (c_associated(wfn_ptr)) call qtaim_wfn_destroy(wfn_ptr)
+       return
+    end if
+
+    ! Attach correlated active-space 2-RDM cumulant modes if available
+    if (sagas_act .and. n_act_no_2rdm > 0) then
+       allocate(is_act_mask(n_orth), inact_idx0_c(max(1, n_orth)), act_idx0_c(n_act_no_2rdm))
+       allocate(d1_act_flat(n_act_no_2rdm * n_act_no_2rdm))
+       is_act_mask  = 0
+       inact_idx0_c = 0_c_int32_t
+       do u = 1, n_act_no_2rdm
+          act_idx0_c(u)                 = int(act_no_1based(u) - 1, c_int32_t)
+          is_act_mask(act_no_1based(u)) = 1
+       end do
+       n_inact_c = 0_c_int32_t
+       do i = 1, n_orth
+          if (is_act_mask(i) /= 0) cycle
+          if (rdm1_qtaim((i - 1) * n_orth + i) > 1.90d0) then
+             n_inact_c = n_inact_c + 1_c_int32_t
+             inact_idx0_c(n_inact_c) = int(i - 1, c_int32_t)
+          end if
+       end do
+       do u = 1, n_act_no_2rdm
+          do v = 1, n_act_no_2rdm
+             d1_act_flat((u - 1) * n_act_no_2rdm + v) = &
+                  rdm1_qtaim((act_no_1based(u) - 1) * n_orth + act_no_1based(v))
+          end do
+       end do
+       n_act_c   = int(n_act_no_2rdm, c_int32_t)
+       ptr_inact = c_loc(inact_idx0_c(1))
+       rc_c = qtaim_wfn_set_active_2rdm( &
+            wfn_ptr, n_inact_c, ptr_inact, n_act_c, c_loc(act_idx0_c(1)), &
+            c_loc(c_no_prim(1, 1)), d1_act_flat, p2_no_flat)
+       deallocate(is_act_mask, inact_idx0_c, act_idx0_c, d1_act_flat, act_no_1based, p2_no_flat)
+    end if
+
+    if (qtaim_has_openmp() /= 0_c_int32_t) then
+       ctx_ptr = qtaim_ctx_create(QTAIM_EXEC_OPENMP, 0_c_int32_t)
+    else
+       ctx_ptr = qtaim_ctx_create(QTAIM_EXEC_OSTHREAD, 0_c_int32_t)
+    end if
+
+    n_theta_c = 24_c_int32_t
+    n_phi_c   = 48_c_int32_t
+    n_rad_c   = 64_c_int32_t
+    call get_environment_variable('DIRAC_QTAIM_NTHETA', env_buf, env_len, env_stat)
+    if (env_stat == 0 .and. env_len > 0) then
+       read(env_buf(1:env_len), *, iostat=env_stat) tmp_grid
+       if (env_stat == 0 .and. tmp_grid >= 6) n_theta_c = int(tmp_grid, c_int32_t)
+    end if
+    call get_environment_variable('DIRAC_QTAIM_NPHI', env_buf, env_len, env_stat)
+    if (env_stat == 0 .and. env_len > 0) then
+       read(env_buf(1:env_len), *, iostat=env_stat) tmp_grid
+       if (env_stat == 0 .and. tmp_grid >= 8) n_phi_c = int(tmp_grid, c_int32_t)
+    end if
+    call get_environment_variable('DIRAC_QTAIM_NRAD', env_buf, env_len, env_stat)
+    if (env_stat == 0 .and. env_len > 0) then
+       read(env_buf(1:env_len), *, iostat=env_stat) tmp_grid
+       if (env_stat == 0 .and. tmp_grid >= 12) n_rad_c = int(tmp_grid, c_int32_t)
+    end if
+
+    max_cps_c = int(max(64, 16 * nucdep * nucdep), c_int32_t)
+    allocate(cps_c(max_cps_c), atoms_c(nucdep))
+    counts_nbrc = 0_c_int32_t
+    euler_c     = 0_c_int32_t
+    n_cps_c     = qtaim_find_critical_points(ctx_ptr, wfn_ptr, max_cps_c, cps_c, counts_nbrc, euler_c)
+    rc_c        = qtaim_integrate_basins(ctx_ptr, wfn_ptr, n_theta_c, n_phi_c, n_rad_c, &
+         1_c_int32_t, atoms_c, c_null_ptr, summary_c)
+
+    write(lupri, '(/A)') ' * Direct In-Memory QTAIM & 3D Punctured-Maxwell IQA Summary (ISO C17 Bridge):'
+    write(lupri, '(A,A,A,A)')    '   Model / Hamiltonian                  : ', trim(model_str), ' / ', trim(ham_str)
+    write(lupri, '(A,I0,A,I0,A,ES14.6)') '   Raw Cartesian Primitives / Ext MOs   : ', &
+         prim_l%n_prim, ' / ', n_orth, '   (max |C S C^T - I| = ', ortho_err_c
+    write(lupri, '(A,I0,A,I0,A,I0,A,I0)') '   Basin Grid (N_theta, N_phi, N_rad)   : (', &
+         n_theta_c, ', ', n_phi_c, ', ', n_rad_c, ')   Threads = ', qtaim_ctx_num_threads(ctx_ptr)
+    write(lupri, '(A,I0,A,I0,A,I0,A,I0,A,I0)') &
+         '   Poincare-Hopf Topology (n-b+r-c=chi) : ', &
+         counts_nbrc(1), ' - ', counts_nbrc(2), ' + ', counts_nbrc(3), ' - ', counts_nbrc(4), ' = ', euler_c
+
+    if (n_cps_c > 0) then
+       write(lupri, '(/A)') '   Certified Critical Points (Bohr, Gaussian a.u.):'
+       write(lupri, '(A)')  '     #   (r, s)    X(bohr)       Y(bohr)       Z(bohr)         rho(r_c)       nabla^2 rho    Cert'
+       do i = 1, n_cps_c
+          select case (cps_c(i)%cp_type)
+          case (QTAIM_CP_ATTRACTOR); cp_label = '(3,-3)  '
+          case (QTAIM_CP_BOND);      cp_label = '(3,-1)  '
+          case (QTAIM_CP_RING);      cp_label = '(3,+1)  '
+          case (QTAIM_CP_CAGE);      cp_label = '(3,+3)  '
+          case default;              cp_label = 'degen   '
+          end select
+          write(lupri, '(3X,I3,3X,A8,3F14.8,2ES16.8,3X,I1)') &
+               i, cp_label, cps_c(i)%xyz(1), cps_c(i)%xyz(2), cps_c(i)%xyz(3), &
+               cps_c(i)%rho, cps_c(i)%laplacian, cps_c(i)%certified
+       end do
+    end if
+
+    if (rc_c == QTAIM_OK) then
+       write(lupri, '(/A)') '   Atomic Basin Populations, Kinetic Integrals, & 3D Punctured-Maxwell IQA (a.u.):'
+       write(lupri, '(A)')  '   Atom      Z        N(Omega)          Q(Omega)          G(Omega)          L(Omega)        V_IQA(Omega)      E_IQA(Omega)'
+       do i = 1, nucdep
+          write(lupri, '(3X,A6,F6.1,6F18.10)') &
+               trim(all_names(i)), atoms_c(i)%nuclear_charge, &
+               atoms_c(i)%pop_n, atoms_c(i)%charge_q, atoms_c(i)%kin_g, &
+               atoms_c(i)%lag_l, atoms_c(i)%v_iqa, atoms_c(i)%e_iqa
+       end do
+       write(lupri, '(A,F18.10,A,ES14.6)') '   Sum N(Omega) / Closure dN            : ', &
+            sum(atoms_c(1:nucdep)%pop_n), '   dN = ', summary_c(1)
+       write(lupri, '(A,F18.10,A,ES14.6)') '   Sum Q(Omega) / Net Charge Residual   : ', &
+            sum(atoms_c(1:nucdep)%charge_q), '   dQ = ', sum(atoms_c(1:nucdep)%charge_q) - net_chg
+       write(lupri, '(A,ES18.10,A,ES14.6)') '   Sum L(Omega) / Max |L(Omega_A)|      : ', &
+            summary_c(2), '   max|L| = ', summary_c(4)
+       write(lupri, '(A,F18.10,A,F18.10)') '   Sum E_IQA(Omega) / DIRAC E_tot (Ha)  : ', &
+            summary_c(3), '   E_tot = ', toterg
+       do i = 1, nucdep
+          write(lupri, '(A,I0,6(1X,ES23.15))') '   [QTAIM-ATOM-IEEE] ', i, &
+               atoms_c(i)%pop_n, atoms_c(i)%charge_q, atoms_c(i)%kin_g, &
+               atoms_c(i)%lag_l, atoms_c(i)%v_iqa, atoms_c(i)%e_iqa
+       end do
+    else
+       write(lupri, '(A,I0)') ' * PGA_RUN_QTAIM ERROR: qtaim_integrate_basins returned ', rc_c
+    end if
+    write(lupri, '(A)') ''
+
+    if (c_associated(ctx_ptr)) call qtaim_ctx_destroy(ctx_ptr)
+    call qtaim_wfn_destroy(wfn_ptr)
+
+    deallocate(cps_c, atoms_c, ctr0_c, ptype_c)
+    if (allocated(lxyz_c)) deallocate(lxyz_c)
+    if (allocated(xa_l)) deallocate(xa_l, xb_l)
+    deallocate(cao, eig, occ, shid, smat_l, sao_l, c_elec, eig_elec, occ_elec, shid_elec)
+    deallocate(d_ao_l, u_s, s_eval, keep_idx, x_orth, tmp1, tmp2, d_orth, no_eval, work_lap)
+    deallocate(c_no_ao, c_no_prim, mo_occ_c, rdm1_qtaim)
+    deallocate(iunique_to_all, all_coord, all_charge, all_names)
+  end subroutine pga_run_qtaim_impl
+
 end module pga_wfx_export_mod
 
 subroutine pga_save_x2c_pct_checkpoint(x2c_lu, nfsym_x2c, nz_x2c, naosh_all, naosh_l)
@@ -2316,6 +2893,22 @@ subroutine pga_export_wfx(wf)
   if (mytid /= 0) return
   call pga_export_wfx_impl(wf)
 end subroutine pga_export_wfx
+
+subroutine pga_run_qtaim(wf)
+  use pga_wfx_export_mod, only: pga_run_qtaim_impl
+  implicit none
+#include "infpar.h"
+  character(len=4), intent(in) :: wf
+  if (mytid /= 0) return
+  call pga_run_qtaim_impl(wf)
+end subroutine pga_run_qtaim
+
+logical function pga_qtaim_requested()
+  implicit none
+#include "mxcent.h"
+#include "dcbprp.h"
+  pga_qtaim_requested = doqtaim
+end function pga_qtaim_requested
 
 !------------------------------------------------------------------------------
 ! Called by PAMPRP for every property wave function after KR-SA-GASSCF.

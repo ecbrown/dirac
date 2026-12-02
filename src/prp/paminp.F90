@@ -46,7 +46,7 @@
 #include "implicit.h"
 #include "priunit.h"
       PARAMETER(D0=0.0D0,D1=1.0D0)
-      PARAMETER (NDIR = 11, NTABLE = 45)
+      PARAMETER (NDIR = 11, NTABLE = 46)
 #include "maxorb.h"
 #include "mxcent.h"
 #include "dcbham.h"
@@ -95,8 +95,8 @@
      &             '.BZLAO ','.EFFDEN','.EFFDE2','.SHIEL2',             &
 !                    41        42        43        44
      &             '.RDCCDM','.PVCSR ','.HDF5IO','.PVCEFG',             &
-!                    45
-     &             '.WFX   ' /
+!                    45        46
+     &             '.WFX   ','.QTAIM ' /
 !
       CALL QENTER('PRPINP')
 #include "memint.h"
@@ -111,6 +111,7 @@
 !     mp2fnos
       HDF5IO       = .FALSE.
       DOWFX        = .FALSE.
+      DOQTAIM      = .FALSE.
       DOESR        = .FALSE.
       DOXLR        = .FALSE.
       DOXPP        = .FALSE.
@@ -217,7 +218,7 @@
      &                117,118,119,120,121,122,123,124,                  &
      &                125,126,127,128,129,130,131,132,                  &
      &                133,134,135,136,137,138,139,140,                  &
-     &                141,142,143,144,145), I
+     &                141,142,143,144,145,146), I
             END IF
   99    CONTINUE
             IF (WORD .EQ. '.OPTION') THEN
@@ -505,6 +506,10 @@
   145    CONTINUE
 !&&&& .WFX - PGA-WFX-2.0 Expanded Wavefunction export
             DOWFX = .TRUE.
+            GOTO 100
+  146    CONTINUE
+!&&&& .QTAIM - Direct in-memory QTAIM + 3D Punctured-Maxwell IQA
+            DOQTAIM = .TRUE.
             GOTO 100
 !
       ELSE IF (PROMPT .EQ. '*') THEN
