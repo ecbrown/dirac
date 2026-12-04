@@ -2549,6 +2549,8 @@ contains
     integer(c_int32_t), allocatable, target :: lxyz_c(:), inact_idx0_c(:), act_idx0_c(:)
     real(c_double), allocatable :: mo_occ_c(:)
     real(c_double) :: ortho_err_c, summary_c(4)
+    real(c_double), allocatable :: report_c(:,:)
+    integer(c_int32_t) :: n_unique_c, n_unconv_c
     type(c_ptr) :: ctx_ptr, wfn_ptr, ptr_lxyz, ptr_inact
     type(qtaim_atom_result_c), allocatable :: atoms_c(:)
     type(qtaim_cp_c), allocatable :: cps_c(:)
@@ -2790,8 +2792,10 @@ contains
     counts_nbrc = 0_c_int32_t
     euler_c     = 0_c_int32_t
     n_cps_c     = qtaim_find_critical_points(ctx_ptr, wfn_ptr, max_cps_c, cps_c, counts_nbrc, euler_c)
-    rc_c        = qtaim_integrate_basins(ctx_ptr, wfn_ptr, n_theta_c, n_phi_c, n_rad_c, &
-         1_c_int32_t, atoms_c, c_null_ptr, summary_c)
+    allocate(report_c(9, nucdep))
+    ! same atoms and summary as qtaim_integrate_basins (maximal symmetry), with each basin's report kept
+    rc_c        = qtaim_host_integrate_basins(ctx_ptr, wfn_ptr, all_charge, all_coord, n_theta_c, n_phi_c, n_rad_c, &
+         1_c_int32_t, QTAIM_SYM_MAXIMAL, 1_c_int32_t, atoms_c, n_unique_c, c_null_ptr, summary_c, report_c, n_unconv_c)
 
     write(lupri, '(/A)') ' * Direct In-Memory QTAIM & 3D Punctured-Maxwell IQA Summary (ISO C17 Bridge):'
     write(lupri, '(A,A,A,A)')    '   Model / Hamiltonian                  : ', trim(model_str), ' / ', trim(ham_str)
@@ -2842,15 +2846,32 @@ contains
                atoms_c(i)%pop_n, atoms_c(i)%charge_q, atoms_c(i)%kin_g, &
                atoms_c(i)%lag_l, atoms_c(i)%v_iqa, atoms_c(i)%e_iqa
        end do
+       write(lupri, '(/A)') '   Basin convergence (tol_N = 5.0E-05 e, tol_E = 3.0E-03 Ha, max. 400000 rays per atom):'
+       write(lupri, '(A)') '   Atom  Conv   AngErr N    AngErr E    RadErr N    RadErr L    RadErr E   BadPanels      Rays'
+       do i = 1, nucdep
+          write(lupri, '(3X,A6,1X,L2,5ES12.2,I12,I10)') trim(all_names(i)), report_c(9, i) > 0.5d0, &
+               report_c(4, i), report_c(5, i), report_c(1, i), report_c(2, i), report_c(3, i), &
+               nint(report_c(8, i)), nint(report_c(6, i))
+       end do
+       if (sum(report_c(8, 1:nucdep)) > 0.5d0) then
+          write(lupri, '(A,I0,A)') '   NOTE: ', nint(sum(report_c(8, 1:nucdep))), &
+               ' radial panels (or rays with over 16 segments) were accepted unconverged'
+       end if
+       if (n_unconv_c > 0) then
+          write(lupri, '(A,I0,A)') ' * PGA_RUN_QTAIM WARNING: ', n_unconv_c, &
+               ' atomic basins did NOT converge; their values and the sums are outside tolerance'
+       else
+          write(lupri, '(A)') '   All atomic basins met the angular tolerances'
+       end if
     else
-       write(lupri, '(A,I0)') ' * PGA_RUN_QTAIM ERROR: qtaim_integrate_basins returned ', rc_c
+       write(lupri, '(A,I0)') ' * PGA_RUN_QTAIM ERROR: basin integration returned ', rc_c
     end if
     write(lupri, '(A)') ''
 
     if (c_associated(ctx_ptr)) call qtaim_ctx_destroy(ctx_ptr)
     call qtaim_wfn_destroy(wfn_ptr)
 
-    deallocate(cps_c, atoms_c, ctr0_c, ptype_c)
+    deallocate(cps_c, atoms_c, ctr0_c, ptype_c, report_c)
     if (allocated(lxyz_c)) deallocate(lxyz_c)
     if (allocated(xa_l)) deallocate(xa_l, xb_l)
     deallocate(cao, eig, occ, shid, smat_l, sao_l, c_elec, eig_elec, occ_elec, shid_elec)

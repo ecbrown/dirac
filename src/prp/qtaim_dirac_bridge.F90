@@ -83,7 +83,7 @@ module qtaim_dirac_bridge
   public :: qtaim_wfn_set_edf_primitives
   public :: qtaim_wfn_load_file
   public :: qtaim_wfn_destroy
-  public :: qtaim_integrate_basins
+  public :: qtaim_host_integrate_basins, qtaim_integrate_basins
   public :: qtaim_find_critical_points
   public :: qtaim_certify_cp_flat
 
@@ -227,6 +227,22 @@ module qtaim_dirac_bridge
        real(c_double), intent(out) :: out_buf14(*)
        integer(c_int32_t) :: rc
      end function qtaim_certify_cp_flat
+
+     function qtaim_host_integrate_basins( &
+          ctx, wfn, atomic_Z, atom_xyz, n_theta, n_phi, n_rad, compute_iqa, sym_mode, unfold_full_orbit, &
+          atoms_out, n_unique_computed_out, delta_pair_out, summary_out, report_out9, n_unconverged_atoms_out) &
+          bind(C, name='qtaim_host_integrate_basins') result(rc)
+       import :: c_ptr, c_int32_t, c_double, qtaim_atom_result_c
+       type(c_ptr), value :: ctx, wfn
+       real(c_double), intent(in) :: atomic_Z(*), atom_xyz(*)
+       integer(c_int32_t), value :: n_theta, n_phi, n_rad, compute_iqa, sym_mode, unfold_full_orbit
+       type(qtaim_atom_result_c), intent(out) :: atoms_out(*)
+       integer(c_int32_t), intent(out) :: n_unique_computed_out
+       type(c_ptr), value :: delta_pair_out
+       real(c_double), intent(out) :: summary_out(4), report_out9(9, *)
+       integer(c_int32_t), intent(out) :: n_unconverged_atoms_out
+       integer(c_int32_t) :: rc
+     end function qtaim_host_integrate_basins
 
   end interface
 

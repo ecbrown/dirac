@@ -51,6 +51,7 @@ set(FREE_PRP_FORTRAN_SOURCES
 
 set(PRP_C_SOURCES
    ${PROJECT_SOURCE_DIR}/src/qtaim/QTAIM.c
+   ${PROJECT_SOURCE_DIR}/src/qtaim/qtaim_host_basins.c
 )
 
 set_source_files_properties(
@@ -61,6 +62,7 @@ set_source_files_properties(
 if(CMAKE_C_COMPILER_ID MATCHES "GNU|Clang|AppleClang|IntelLLVM")
    set_source_files_properties(
       ${PROJECT_SOURCE_DIR}/src/qtaim/QTAIM.c
+      ${PROJECT_SOURCE_DIR}/src/qtaim/qtaim_host_basins.c
       APPEND_STRING PROPERTIES COMPILE_FLAGS " -std=c17 -Werror=vla"
    )
 endif()
