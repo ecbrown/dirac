@@ -2801,7 +2801,7 @@ contains
        write(lupri, '(A)') ' * PGA_RUN_QTAIM WARNING: Poincare-Hopf sum is not 1: critical points are missing'
     end if
     allocate(report_c(9, nucdep))
-    ! same atoms and summary as qtaim_integrate_basins (maximal symmetry), with each basin's report kept
+    ! every atom is integrated by itself (no symmetry reuse), to tol_E = 3e-4 hartree, keeping each report
     rc_c        = qtaim_host_integrate_basins(ctx_ptr, wfn_ptr, all_charge, all_coord, n_theta_c, n_phi_c, n_rad_c, &
          1_c_int32_t, QTAIM_SYM_MAXIMAL, 1_c_int32_t, atoms_c, n_unique_c, c_null_ptr, summary_c, report_c, n_unconv_c)
 
@@ -2860,7 +2860,7 @@ contains
                atoms_c(i)%pop_n, atoms_c(i)%charge_q, atoms_c(i)%kin_g, &
                atoms_c(i)%lag_l, atoms_c(i)%v_iqa, atoms_c(i)%e_iqa
        end do
-       write(lupri, '(/A)') '   Basin convergence (tol_N = 5.0E-05 e, tol_E = 3.0E-03 Ha, max. 400000 rays per atom):'
+       write(lupri, '(/A)') '   Basin convergence (tol_N = 5.0E-05 e, tol_E = 3.0E-04 Ha, max. 400000 rays per atom):'
        write(lupri, '(A)') '   Atom  Conv   AngErr N    AngErr E    RadErr N    RadErr L    RadErr E   BadPanels      Rays'
        do i = 1, nucdep
           write(lupri, '(3X,A6,1X,L2,5ES12.2,I12,I10)') trim(all_names(i)), report_c(9, i) > 0.5d0, &

@@ -1,0 +1,11 @@
+INTGRL
+H2+ with the protons 20 bohr apart and unequal basis sets: the electron is on H2
+asymmetric electron density on a symmetric nuclear frame
+C   2    0         A
+        1.    1
+H     0.000000000000    0.000000000000  -10.000000000000
+LARGE BASIS STO-3G
+        1.    1
+H     0.000000000000    0.000000000000   10.000000000000
+LARGE BASIS 6-31G
+FINISH
