@@ -201,9 +201,9 @@ Version information
 -------------------
 
 Branch        | ecbrown
-Commit hash   | 925d4d652-dirty
+Commit hash   | 8b5ee1eb5-dirty
 Commit author | Eric Brown
-Commit date   | Fri Dec 4 20:21:20 2026 -0600
+Commit date   | Fri Dec 4 21:22:09 2026 -0600
 
 
 Configuration and build information
@@ -215,7 +215,7 @@ Operating system         | Linux-7.2.15-1-omarchy
 CMake version            | 4.4.4
 CMake generator          | Unix Makefiles
 CMake build type         | Release
-Configuration time       | 2026-12-04 18:23:31.208656+00:00
+Configuration time       | 2026-12-05 02:45:02.207310+00:00
 Fortran compiler         | /usr/bin/mpif90
 Fortran compiler version | 16.2.1
 Fortran compiler flags   |  -g -fcray-pointer -fbacktrace -fno-range-check -ffree-line-length-none -DVAR_GFORTRAN -DVAR_MFDS -fallow-argument-mismatch  -fopenmp -fno-lto -g -fcray-pointer -fbacktrace -fno-range-check -ffree-line-length-none -DVAR_GFORTRAN -DVAR_MFDS -fallow-argument-mismatch  -fopenmp -fno-lto
@@ -245,14 +245,11 @@ Exatensor configuration  | unknown
  LAPACK integer*4/8 selftest passed
  Selftest of ISO_C_BINDING Fortran - C/C++ interoperability PASSED
 
-
- * openMP activated,  max # processes, max # threads, current # threads:       22       4       1
-
 Execution time and host
 -----------------------
 
  
-     Date and time (Linux)  : Fri Dec  4 20:45:04 2026
+     Date and time (Linux)  : Sat Dec  5 15:53:31 2026
      Host name              : omarchy                                 
 
  * Opening checkpoint file 
@@ -667,36 +664,36 @@ Total no. of orbitals           (NORB):     3
  Reference: S. Lehtola, L. Visscher, E. Engel,  J. Chem. Phys. 152 (2020) 144105. (small GRASP fit)
 
 
-########## START ITERATION NO.   1 ##########   Fri Dec  4 20:45:04 2026
+########## START ITERATION NO.   1 ##########   Sat Dec  5 15:53:31 2026
 
 E_HOMO...E_LUMO, symmetry 1:                                  1  -0.16392    2  -0.11262
 
 => Calculating sum of orbital energies
-It.    1   -0.1374562953495      0.00D+00  0.00D+00  0.00D+00               0.00126000s   Atom. scrpot   Fri Dec  4
+It.    1   -0.1374562953495      0.00D+00  0.00D+00  0.00D+00               0.00180700s   Atom. scrpot   Sat Dec  5
 
-########## START ITERATION NO.   2 ##########   Fri Dec  4 20:45:04 2026
+########## START ITERATION NO.   2 ##########   Sat Dec  5 15:53:31 2026
 
 
 * GETGAB: label "GABAO1XX" not found; calling GABGEN.
 SCR        scr.thr.    Step1    Step2  Coulomb  Exchange    CPU-time
-SOfock:LL  1.00D-12    0.00%    0.00%   50.00%   66.67%   0.00004199s
+SOfock:LL  1.00D-12    0.00%    0.00%   50.00%   66.67%   0.00005300s
 E_HOMO...E_LUMO, symmetry 1:                                  1  -0.46658    2  -0.37614
->>> Total wall time:  0.00200000s, and total CPU time :  0.00179800s
+>>> Total wall time:  0.00300000s, and total CPU time :  0.00221600s
 
-########## END ITERATION NO.   2 ##########   Fri Dec  4 20:45:04 2026
+########## END ITERATION NO.   2 ##########   Sat Dec  5 15:53:31 2026
 
-It.    2   -0.4955754894920      3.58D-01 -3.54D-01  5.04D-02               0.00200000s   LL             Fri Dec  4
+It.    2   -0.4955754894920      3.58D-01 -3.54D-01  5.04D-02               0.00300000s   LL             Sat Dec  5
 
-########## START ITERATION NO.   3 ##########   Fri Dec  4 20:45:04 2026
+########## START ITERATION NO.   3 ##########   Sat Dec  5 15:53:31 2026
 
     3 *** Differential density matrix. DVOVLP( 1) = 0.0000
 SCR        scr.thr.    Step1    Step2  Coulomb  Exchange    CPU-time
-SOfock:LL  1.00D-12    0.00%    0.00%   50.00%   87.50%   0.00002600s
->>> Total wall time:  0.00100000s, and total CPU time :  0.00117800s
+SOfock:LL  1.00D-12    0.00%    0.00%   50.00%   87.50%   0.00003001s
+>>> Total wall time:  0.00100000s, and total CPU time :  0.00143200s
 
-########## END ITERATION NO.   3 ##########   Fri Dec  4 20:45:04 2026
+########## END ITERATION NO.   3 ##########   Sat Dec  5 15:53:31 2026
 
-It.    3   -0.4665818541120     -2.90D-02 -4.96D-01  7.15D-17               0.00100000s   LL             Fri Dec  4
+It.    3   -0.4665818541120     -2.90D-02 -4.96D-01  7.15D-17               0.00100000s   LL             Sat Dec  5
 
 
                                    SCF - CYCLE
@@ -712,14 +709,14 @@ It.    3   -0.4665818541120     -2.90D-02 -4.96D-01  7.15D-17               0.00
 --------------------------------------------------------------------------------------------------------------------------------
            Energy               ERGVAL    FCKVAL    EVCVAL      Conv.acc    CPU          Integrals   Time stamp
 --------------------------------------------------------------------------------------------------------------------------------
-It.    1   -0.1374562953495      0.00D+00  0.00D+00  0.00D+00               0.00126000s   Atom. scrpot   Fri Dec  4
-It.    2   -0.4955754894920      3.58D-01 -3.54D-01  5.04D-02               0.00200000s   LL             Fri Dec  4
-It.    3   -0.4665818541120     -2.90D-02 -4.96D-01  7.15D-17               0.00100000s   LL             Fri Dec  4
+It.    1   -0.1374562953495      0.00D+00  0.00D+00  0.00D+00               0.00180700s   Atom. scrpot   Sat Dec  5
+It.    2   -0.4955754894920      3.58D-01 -3.54D-01  5.04D-02               0.00300000s   LL             Sat Dec  5
+It.    3   -0.4665818541120     -2.90D-02 -4.96D-01  7.15D-17               0.00100000s   LL             Sat Dec  5
 --------------------------------------------------------------------------------------------------------------------------------
 * Convergence after    3 iterations.
 * Average elapsed time per iteration: 
-      No 2-ints    :    0.00100000s
-      LL           :    0.00150000s
+      No 2-ints    :    0.00200000s
+      LL           :    0.00200000s
 
 
                                    TOTAL ENERGY
@@ -826,19 +823,19 @@ tot.num. of pos.erg shells:    3
 
    Atomic Basin Populations, Kinetic Integrals, & 3D Punctured-Maxwell IQA (a.u.):
    Atom      Z        N(Omega)          Q(Omega)          G(Omega)          L(Omega)        V_IQA(Omega)      E_IQA(Omega)
-       H1   1.0      1.0000000000     -0.0000000000      0.7600318577      0.0000000000     -1.2146035626     -0.4545717049
-       H2   1.0      0.0000000000      1.0000000000      0.0000000000      0.0000000000     -0.0120534965     -0.0120534965
-   Sum N(Omega) / Closure dN            :       1.0000000000   dN =   1.770140E-12
-   Sum Q(Omega) / Net Charge Residual   :       1.0000000000   dQ =  -1.769696E-12
-   Sum L(Omega) / Max |L(Omega_A)|      :   2.4547031074E-12   max|L| =   2.454703E-12
-   Sum E_IQA(Omega) / DIRAC E_tot (Ha)  :      -0.4666252014   E_tot =      -0.4955754895
-   [QTAIM-ATOM-IEEE] 1   1.000000000001770E+00  -1.769695501252500E-12   7.600318576531588E-01   2.454703107446221E-12  -1.214603562555759E+00  -4.545717049025997E-01
-   [QTAIM-ATOM-IEEE] 2   2.586127771234249E-31   1.000000000000000E+00   1.076967107159691E-31   1.399835859052678E-41  -1.205349650864867E-02  -1.205349650864867E-02
+       H1   1.0      1.0000000000     -0.0000000000      0.7600318577     -0.0000000001     -1.2137825994     -0.4537507416
+       H2   1.0      0.0000000000      1.0000000000      0.0000000000      0.0000000000     -0.0127640146     -0.0127640146
+   Sum N(Omega) / Closure dN            :       1.0000000000   dN =   4.691114E-11
+   Sum Q(Omega) / Net Charge Residual   :       1.0000000000   dQ =  -4.691070E-11
+   Sum L(Omega) / Max |L(Omega_A)|      :  -1.2210232825E-10   max|L| =   1.221023E-10
+   Sum E_IQA(Omega) / DIRAC E_tot (Ha)  :      -0.4665147563   E_tot =      -0.4955754895
+   [QTAIM-ATOM-IEEE] 1   1.000000000046911E+00  -4.691069754869659E-11   7.600318577268707E-01  -1.221023282482747E-10  -1.213782599355424E+00  -4.537507416285532E-01
+   [QTAIM-ATOM-IEEE] 2   2.586127771222512E-31   1.000000000000000E+00   1.076967107187229E-31   7.922963412581021E-42  -1.276401462395483E-02  -1.276401462395483E-02
 
    Basin convergence (tol_N = 5.0E-05 e, tol_E = 3.0E-04 Ha, max. 400000 rays per atom):
    Atom  Conv   AngErr N    AngErr E    RadErr N    RadErr L    RadErr E   BadPanels      Rays
-       H1  T    2.60E-12    1.00E-04    1.23E-08    9.36E-08    5.61E-08           0      1650
-       H2  T    1.96E-42    9.11E-05    1.19E-37    9.51E-37    5.38E-06           0      1950
+       H1  T    1.12E-11    3.11E-05    2.02E-08    1.33E-07    7.78E-08           0      1620
+       H2  T    8.24E-43    9.11E-06    1.17E-37    9.40E-37    5.38E-06           0      1620
    All atomic basins met the angular tolerances
 
 
@@ -852,11 +849,11 @@ tot.num. of pos.erg shells:    3
 
 
  
-     Date and time (Linux)  : Fri Dec  4 20:45:05 2026
+     Date and time (Linux)  : Sat Dec  5 15:53:33 2026
      Host name              : omarchy                                 
 
->>>> Node 0, utime: 5, stime: 0, minflt: 6386, majflt: 0, nvcsw: 167, nivcsw: 1133, maxrss: 133432
->>>> Total WALL time used in DIRAC: 1s
+>>>> Node 0, utime: 5, stime: 0, minflt: 6380, majflt: 34, nvcsw: 257, nivcsw: 216, maxrss: 132804
+>>>> Total WALL time used in DIRAC: 2s
   
   Dynamical Memory Usage Summary for Master
   
