@@ -3,6 +3,10 @@
 # H2+ with distant protons and unequal basis sets: the electron sits on one proton, the nuclear frame is
 # inversion symmetric and the density near the centroid is zero. The in-memory .QTAIM analysis must integrate
 # both atoms; copying one to the other by symmetry would give N = 1 on each and two electrons in total.
+#
+# The bare proton carries no density beyond rounding noise, and V_IQA and E_IQA of both atoms (not N) depend on it:
+# with libqtaim 1.7.1 they move by up to 3.3e-4 hartree when the noise-level orbital coefficients on that proton are
+# sign-flipped or rescaled, more than the tolerance used here, so another compiler or BLAS may change them.
 
 import os
 import sys
