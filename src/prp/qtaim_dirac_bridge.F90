@@ -35,6 +35,7 @@ module qtaim_dirac_bridge
   integer(c_int32_t), parameter, public :: QTAIM_SYM_MAXIMAL   = 1_c_int32_t
 
   integer(c_int32_t), parameter, public :: QTAIM_OK            = 0_c_int32_t
+  integer(c_int32_t), parameter, public :: QTAIM_ERR_UNSUPPORTED = -8_c_int32_t
 
   integer(c_int32_t), parameter, public :: QTAIM_CP_DEGENERATE = 0_c_int32_t
   integer(c_int32_t), parameter, public :: QTAIM_CP_ATTRACTOR  = 1_c_int32_t

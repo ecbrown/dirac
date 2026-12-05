@@ -2759,6 +2759,9 @@ contains
        rc_c = qtaim_wfn_set_active_2rdm( &
             wfn_ptr, n_inact_c, ptr_inact, n_act_c, c_loc(act_idx0_c(1)), &
             c_loc(c_no_prim(1, 1)), d1_act_flat, p2_no_flat)
+       if (rc_c /= QTAIM_OK) then
+          write(lupri, '(A,I0)') ' * PGA_RUN_QTAIM WARNING: the active-space 2-RDM was refused, status ', rc_c
+       end if
        deallocate(is_act_mask, inact_idx0_c, act_idx0_c, d1_act_flat, act_no_1based, p2_no_flat)
     end if
 
@@ -2792,6 +2795,11 @@ contains
     counts_nbrc = 0_c_int32_t
     euler_c     = 0_c_int32_t
     n_cps_c     = qtaim_find_critical_points(ctx_ptr, wfn_ptr, max_cps_c, cps_c, counts_nbrc, euler_c)
+    if (n_cps_c < 0) then
+       write(lupri, '(A,I0)') ' * PGA_RUN_QTAIM WARNING: critical-point search failed, status ', n_cps_c
+    else if (euler_c /= 1) then
+       write(lupri, '(A)') ' * PGA_RUN_QTAIM WARNING: Poincare-Hopf sum is not 1: critical points are missing'
+    end if
     allocate(report_c(9, nucdep))
     ! same atoms and summary as qtaim_integrate_basins (maximal symmetry), with each basin's report kept
     rc_c        = qtaim_host_integrate_basins(ctx_ptr, wfn_ptr, all_charge, all_coord, n_theta_c, n_phi_c, n_rad_c, &
@@ -2824,7 +2832,13 @@ contains
        end do
     end if
 
-    if (rc_c == QTAIM_OK) then
+    if (rc_c == QTAIM_ERR_UNSUPPORTED) then
+       write(lupri, '(/A)') ' * PGA_RUN_QTAIM WARNING: IQA not available (status -8): the data do not determine the'
+       write(lupri, '(A)')  '   pair density (e.g. large-component occupations of a four-component density, or'
+       write(lupri, '(A)')  '   fractional occupations without an active 2-RDM). V_IQA and E_IQA are NaN.'
+    end if
+
+    if (rc_c == QTAIM_OK .or. rc_c == QTAIM_ERR_UNSUPPORTED) then
        write(lupri, '(/A)') '   Atomic Basin Populations, Kinetic Integrals, & 3D Punctured-Maxwell IQA (a.u.):'
        write(lupri, '(A)')  '   Atom      Z        N(Omega)          Q(Omega)          G(Omega)          L(Omega)        V_IQA(Omega)      E_IQA(Omega)'
        do i = 1, nucdep
