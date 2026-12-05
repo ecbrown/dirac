@@ -4,9 +4,10 @@
 # inversion symmetric and the density near the centroid is zero. The in-memory .QTAIM analysis must integrate
 # both atoms; copying one to the other by symmetry would give N = 1 on each and two electrons in total.
 #
-# The bare proton carries no density beyond rounding noise, and V_IQA and E_IQA of both atoms (not N) depend on it:
-# with libqtaim 1.7.1 they move by up to 3.3e-4 hartree when the noise-level orbital coefficients on that proton are
-# sign-flipped or rescaled, more than the tolerance used here, so another compiler or BLAS may change them.
+# Only Z, N, Q, G and L(Omega) and the sum of N are compared. V_IQA and E_IQA of an atom next to a noise-only maximum
+# (here the bare proton) depend on rounding noise (known limit in the libqtaim 1.7.1 release notes). The total IQA
+# energy is not compared: it is within the tolerance of the SCF energy in this run, but not with the noise
+# sign-flipped.
 
 import os
 import sys
@@ -19,6 +20,7 @@ test = TestRun(__file__, sys.argv)
 f = Filter()
 f.add(from_string = 'Atom      Z        N(Omega)',
       num_lines = 4,
+      mask = [1, 2, 3, 4, 5],
       abs_tolerance = 1.0e-4)
 
 test.run(['h2p.inp'], ['h2p.mol'], f)
