@@ -4,10 +4,11 @@
 # inversion symmetric and the density near the centroid is zero. The in-memory .QTAIM analysis must integrate
 # both atoms; copying one to the other by symmetry would give N = 1 on each and two electrons in total.
 #
-# Only Z, N, Q, G and L(Omega) and the sum of N are compared. V_IQA and E_IQA of an atom next to a noise-only maximum
-# (here the bare proton) depend on rounding noise (known limit in the libqtaim 1.7.1 release notes). The total IQA
-# energy is not compared: it is within the tolerance of the SCF energy in this run, but not with the noise
-# sign-flipped.
+# Only Z, N, Q, G and L(Omega), the sum of N and DIRAC's total energy on the summary line are compared. V_IQA and
+# E_IQA of an atom next to a noise-only maximum (here the bare proton) depend on rounding noise (known limit in the
+# libqtaim 1.7.1 release notes). The total IQA energy is not compared: it is within the tolerance of the SCF energy
+# in this run, but not with the noise sign-flipped. The total energy must be that of the last SCF iteration, not the
+# earlier one that DIRAC writes to CHECKPOINT.
 
 import os
 import sys
@@ -22,6 +23,10 @@ f.add(from_string = 'Atom      Z        N(Omega)',
       num_lines = 4,
       mask = [1, 2, 3, 4, 5],
       abs_tolerance = 1.0e-4)
+f.add(from_string = 'DIRAC E_tot (Ha)',
+      num_lines = 1,
+      mask = [2],
+      abs_tolerance = 1.0e-6)
 
 test.run(['h2p.inp'], ['h2p.mol'], f)
 

@@ -210,6 +210,11 @@ C       ERGCAL routine
         endif
       ENDIF
 
+C     The in-memory QTAIM analysis and the wave function export report
+C     this energy: the checkpoint holds one written before it.
+      CALL PGA_RECORD_SCF_ENERGY(DHFERG,
+     &     ONESYS.OR.DHFCONV(1).OR.DHFCONV(2))
+
       IF (IPRINT.GE.1) CALL SCF_ENERGY_ANALYSIS(WORK,LWORK)
 C
 C     Check that there are no eigenvalues in the gap

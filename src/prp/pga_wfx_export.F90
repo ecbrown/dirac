@@ -37,6 +37,11 @@ module pga_wfx_export_mod
   public :: pga_export_wfx_impl
   public :: pga_run_qtaim_impl
   public :: pga_save_x2c_pct_checkpoint_impl
+  public :: pga_record_scf_energy_impl
+
+  ! SCF total energy of the last SCF output of this run (see pga_record_scf_energy_impl)
+  real(8), save :: run_scf_energy = 0.0d0
+  logical, save :: run_scf_energy_known = .false.
 
   ! KR-SA-GASSCF ensemble from /result/krmcscf_sagasscf on CHECKPOINT.h5 (see read_sagas_ensemble)
   type :: sagas_ensemble_t
@@ -63,6 +68,15 @@ module pga_wfx_export_mod
   end type raw_prim_set_t
 
 contains
+
+  ! Called by DHFOUT. DIRAC writes the checkpoint energy together with the orbitals, before the last SCF iteration
+  ! has its energy, so the checkpoint value is not the SCF total energy.
+  subroutine pga_record_scf_energy_impl(energy, converged)
+    real(8), intent(in) :: energy
+    logical, intent(in) :: converged
+    run_scf_energy       = energy
+    run_scf_energy_known = converged .and. energy /= 0.0d0
+  end subroutine pga_record_scf_energy_impl
 
   pure integer function cart_to_wfx_type(lx, ly, lz) result(itype)
     integer, intent(in) :: lx, ly, lz
@@ -842,7 +856,7 @@ contains
     ! scf_only: C1 data of the SCF orbitals into the SCF group, also after KR-MCSCF / KR-SA-GASSCF
     logical, intent(in), optional :: scf_only
 
-    logical :: tobe, tobek, tobemcd, mcorb, x2cmob, sagas_act, x2cpct_act, fndlab, scfonly, sa_conv, ex_sa
+    logical :: tobe, tobek, tobemcd, mcorb, x2cmob, sagas_act, x2cpct_act, fndlab, scfonly, sa_conv, ex_sa, mbpt_orb
     external :: fndlab
     integer :: lukrmc_loc, lumcd, jrdmo, ndim_c1, ish, ifsym, i, iopen, ivec(2), joff
     integer :: nbasi, nashi, norbi, juno, icmoa, lwork_q, ierr_q
@@ -896,6 +910,20 @@ contains
 
     if (tobe) then
        call reacmo_new(cmo=cso, eig=eig, ibeig=ibeig, toterg=toterg)
+    end if
+
+    ! For SCF orbitals the checkpoint energy is the one DIRAC wrote with them, before the last SCF iteration (H2+:
+    ! that of iteration 2 of 3; nonrelativistic H2: zero). Take the total energy of this run's SCF instead.
+    if (tobe .and. (.not. tobek) .and. (.not. sagas_act)) then
+       call checkpoint_query('/result/wavefunctions/mbpt/mobasis/nz', exist=mbpt_orb)
+       if (.not. mbpt_orb) then
+          if (run_scf_energy_known) then
+             toterg = run_scf_energy
+          else
+             write(lupri, '(A)') ' * PGA WARNING: no converged SCF in this run. The total energy is the CHECKPOINT value,'
+             write(lupri, '(A)') '   which DIRAC writes before the last SCF iteration: it may not be the SCF energy.'
+          end if
+       end if
     end if
 
     if (tobek) then
@@ -2919,6 +2947,14 @@ subroutine pga_sync_c1_checkpoint()
   if (sagas_act) call pga_sync_c1_checkpoint_impl(scf_only=.true.)
   call pga_sync_c1_checkpoint_impl()
 end subroutine pga_sync_c1_checkpoint
+
+subroutine pga_record_scf_energy(energy, converged)
+  use pga_wfx_export_mod, only: pga_record_scf_energy_impl
+  implicit none
+  real(8), intent(in) :: energy
+  logical, intent(in) :: converged
+  call pga_record_scf_energy_impl(energy, converged)
+end subroutine pga_record_scf_energy
 
 subroutine pga_export_wfx(wf)
   use pga_wfx_export_mod, only: pga_export_wfx_impl
