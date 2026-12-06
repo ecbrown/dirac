@@ -1,0 +1,31 @@
+#!/usr/bin/env python
+
+# Properties-only restarts from CHECKPOINT without occupations in the input. DIRAC then has only a default: no
+# electrons at all with two fermion irreps (He2, whose atoms came out with N = 0), or with one irrep every electron
+# at the charge the molecule input declares (this H2+ input declares none, which gave two electrons on one proton).
+# The .QTAIM analysis must take the occupations stored after the SCF instead; the electrons it takes and the default
+# are on the line it prints.
+
+import os
+import sys
+
+sys.path.append(os.path.join(os.path.dirname(__file__), '..'))
+from runtest_dirac import Filter, TestRun
+
+test = TestRun(__file__, sys.argv)
+
+f = Filter()
+f.add(from_string = 'those stored after the SCF are used',
+      num_lines = 1,
+      abs_tolerance = 1.0e-4)
+f.add(from_string = 'Atom      Z        N(Omega)',
+      num_lines = 4,
+      mask = [1, 2, 3, 4, 5],
+      abs_tolerance = 1.0e-4)
+
+test.run(['scf.inp'], ['he2.xyz'])
+test.run(['restart.inp'], ['he2.xyz'], f, args='--put="scf_he2.h5=CHECKPOINT.h5"')
+test.run(['scf_open.inp'], ['h2p.mol'])
+test.run(['restart_open.inp'], ['h2p.mol'], f, args='--put="scf_open_h2p.h5=CHECKPOINT.h5"')
+
+sys.exit(test.return_code)

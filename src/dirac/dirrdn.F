@@ -2106,6 +2106,11 @@ C    copied from MJSELE
       END IF
   300 CONTINUE
 
+C     The QTAIM analysis and the wave function export need to know whether
+C     .CLOSED SHELL or .OPEN SHELL gave the occupation: without them what
+C     follows is a default, not the occupation of orbitals on CHECKPOINT.
+      CALL PGA_RECORD_OCC_INPUT(.NOT.INIOCC)
+
 C
 C     Determine occupation
 C     ====================

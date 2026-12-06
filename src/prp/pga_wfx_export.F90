@@ -37,11 +37,13 @@ module pga_wfx_export_mod
   public :: pga_export_wfx_impl
   public :: pga_run_qtaim_impl
   public :: pga_save_x2c_pct_checkpoint_impl
-  public :: pga_record_scf_energy_impl
+  public :: pga_record_scf_energy_impl, pga_record_occ_input_impl
 
   ! SCF total energy of the last SCF output of this run (see pga_record_scf_energy_impl)
   real(8), save :: run_scf_energy = 0.0d0
   logical, save :: run_scf_energy_known = .false.
+  ! whether an SCF ran in this run, and whether the input gave the occupation (.CLOSED SHELL / .OPEN SHELL)
+  logical, save :: run_scf_done = .false., occ_in_input = .false.
 
   ! KR-SA-GASSCF ensemble from /result/krmcscf_sagasscf on CHECKPOINT.h5 (see read_sagas_ensemble)
   type :: sagas_ensemble_t
@@ -76,7 +78,79 @@ contains
     logical, intent(in) :: converged
     run_scf_energy       = energy
     run_scf_energy_known = converged .and. energy /= 0.0d0
+    run_scf_done         = .true.
   end subroutine pga_record_scf_energy_impl
+
+  ! Called by SCFINP, before it fills in an occupation that the input does not give.
+  subroutine pga_record_occ_input_impl(given)
+    logical, intent(in) :: given
+    occ_in_input = given
+  end subroutine pga_record_occ_input_impl
+
+  ! The occupations that an earlier sync stored with its C1 orbitals (occupations_C1, shell_id_C1) in group grp.
+  ! They are taken only when each stored orbital is one of the current orbitals (cao, eig). The stored set is in
+  ! the canonical order of its occupation classes, so the orbitals and energies are replaced together with it.
+  subroutine take_stored_c1_occupations(grp, nmo, nz_c1, cao, eig, occ, shid, taken)
+    character(len=*), intent(in) :: grp
+    integer, intent(in) :: nmo, nz_c1
+    real(8), intent(inout) :: cao(:), eig(:), occ(:)
+    integer, intent(inout) :: shid(:)
+    logical, intent(out) :: taken
+    real(8), allocatable :: cao_s(:), eig_s(:), occ_s(:)
+    integer, allocatable :: shid_s(:)
+    logical, allocatable :: used(:)
+    character(len=256) :: src
+    logical :: exist
+    integer :: nbas, i, j, k, iz, io, jo, n(4)
+
+    taken = .false.
+    n = -1
+    call checkpoint_query(grp//'/orbitals_C1', exist=exist, data_size=n(1))
+    if (.not. exist) return
+    call checkpoint_query(grp//'/eigenvalues_C1', exist=exist, data_size=n(2))
+    if (.not. exist) return
+    call checkpoint_query(grp//'/occupations_C1', exist=exist, data_size=n(3))
+    if (.not. exist) return
+    call checkpoint_query(grp//'/shell_id_C1', exist=exist, data_size=n(4))
+    if (.not. exist) return
+    if (n(1) /= size(cao) .or. any(n(2:4) /= nmo)) return
+    call checkpoint_query(grp//'/occupations_C1_source', exist=exist)
+    if (.not. exist) return
+    src = ' '
+    call checkpoint_read(grp//'/occupations_C1_source', sdata=src)
+    if (index(src, 'SCF occupations') /= 1) return
+
+    allocate(cao_s(size(cao)), eig_s(nmo), occ_s(nmo), shid_s(nmo), used(nmo))
+    call checkpoint_read(grp//'/orbitals_C1',    rdata=cao_s)
+    call checkpoint_read(grp//'/eigenvalues_C1', rdata=eig_s)
+    call checkpoint_read(grp//'/occupations_C1', rdata=occ_s)
+    call checkpoint_read(grp//'/shell_id_C1',    idata=shid_s)
+    if (sum(occ_s) <= 0.0d0) return
+
+    nbas = size(cao) / (nmo * nz_c1)
+    used = .false.
+    do j = 1, nmo
+       k = 0
+       do i = 1, nmo
+          if (used(i) .or. abs(eig(i) - eig_s(j)) > 1.0d-8) cycle
+          k = i
+          do iz = 1, nz_c1
+             io = (iz - 1) * nbas * nmo + (i - 1) * nbas
+             jo = (iz - 1) * nbas * nmo + (j - 1) * nbas
+             if (maxval(abs(cao(io + 1:io + nbas) - cao_s(jo + 1:jo + nbas))) > 1.0d-8) k = 0
+          end do
+          if (k /= 0) exit
+       end do
+       if (k == 0) return
+       used(k) = .true.
+    end do
+
+    cao(:)       = cao_s
+    eig(1:nmo)   = eig_s
+    occ(1:nmo)   = occ_s
+    shid(1:nmo)  = shid_s
+    taken = .true.
+  end subroutine take_stored_c1_occupations
 
   pure integer function cart_to_wfx_type(lx, ly, lz) result(itype)
     integer, intent(in) :: lx, ly, lz
@@ -835,7 +909,7 @@ contains
   end subroutine write_pga_meta_file
 
   subroutine pga_sync_c1_checkpoint_impl(cao_out, eig_out, occ_out, shid_out, &
-       toterg_out, nao_c1_out, nmo_c1_out, nzc1_out, ok_out, scf_only)
+       toterg_out, nao_c1_out, nmo_c1_out, nzc1_out, ok_out, scf_only, occ_taken_out)
 #include "priunit.h"
 #include "mxcent.h"
 #include "maxorb.h"
@@ -855,8 +929,12 @@ contains
     logical, intent(out), optional :: ok_out
     ! scf_only: C1 data of the SCF orbitals into the SCF group, also after KR-MCSCF / KR-SA-GASSCF
     logical, intent(in), optional :: scf_only
+    ! occ_taken_out: the occupations are those stored on CHECKPOINT by an earlier run (see below)
+    logical, intent(out), optional :: occ_taken_out
 
     logical :: tobe, tobek, tobemcd, mcorb, x2cmob, sagas_act, x2cpct_act, fndlab, scfonly, sa_conv, ex_sa, mbpt_orb
+    logical :: occ_taken, occ_default
+    real(8) :: n_default
     external :: fndlab
     integer :: lukrmc_loc, lumcd, jrdmo, ndim_c1, ish, ifsym, i, iopen, ivec(2), joff
     integer :: nbasi, nashi, norbi, juno, icmoa, lwork_q, ierr_q
@@ -1086,9 +1164,41 @@ contains
     ! Transform SO quaternion orbitals to C1 AO quaternion orbitals
     call c1coef(cso, cao, norb, 0, norbt, 1)
 
+    ! A run without an SCF whose input gives no occupation (a properties-only restart without .CLOSED SHELL or
+    ! .OPEN SHELL) has only DIRAC's default: no electrons at all with two fermion irreps, so that an analysis
+    ! finds N = 0 on every atom; with one irrep every electron at the charge the molecule input declares (an odd
+    ! one in an open shell), or a tabulated occupation for an atom, however the orbitals were occupied. Take the
+    ! occupations that the sync after the SCF stored with these orbitals, or refuse.
+    occ_taken = .false.
+    occ_default = (.not. run_scf_done) .and. (.not. occ_in_input) .and. (.not. tobek)
+    if ((.not. sagas_act) .and. (occ_default .or. sum(occ(1:norbt)) <= 0.0d0)) then
+       n_default = 2.0d0 * sum(occ(1:norbt))
+       if (tobe .and. (.not. tobek)) then
+          mobasis_grp = '/result/wavefunctions/scf/mobasis'
+          call checkpoint_query('/result/wavefunctions/scf/x2c_mobasis/mobasis/nz', exist=x2cmob)
+          if (x2cmob .and. twocomp) mobasis_grp = '/result/wavefunctions/scf/x2c_mobasis/mobasis'
+          call take_stored_c1_occupations(mobasis_grp, norbt, nzc1, cao, eig, occ, shid, occ_taken)
+       end if
+       if (occ_taken) then
+          occ_src = 'SCF occupations, taken from the CHECKPOINT data of an earlier run'
+          if (present(toterg_out)) write(lupri, '(A,F12.4,A,F12.4)') &
+               ' * PGA: this run gives no occupations; those stored after the SCF are used. Electrons:', &
+               2.0d0 * sum(occ(1:norbt)), '   DIRAC default:', n_default
+       else if (present(ok_out)) then
+          write(lupri, '(/A)') ' * PGA ERROR: the occupations of this wave function are not known: neither an SCF in this run'
+          write(lupri, '(A)')  '   nor .CLOSED SHELL / .OPEN SHELL under *SCF gives them, and CHECKPOINT holds none stored'
+          write(lupri, '(A)')  '   after an SCF with these orbitals. Give the occupations, or restart from that CHECKPOINT.'
+          call quit('PGA: the occupations of the wave function are not known')
+       else
+          occ_src = 'UNKNOWN: neither an SCF in the run nor its input gave the occupations'
+       end if
+    end if
+    if (present(occ_taken_out)) occ_taken_out = occ_taken
+
     ! When X2C picture-change checkpoint data is present, also reconstruct exact
     ! 4c picture-change spinors (psi_L^PC, psi_S^PC) = U_X2C * psi_2c in C1 AO basis!
-    if (x2cpct_act .and. twocomp) then
+    ! (With stored occupations the spinors stored by that earlier run stay.)
+    if (x2cpct_act .and. twocomp .and. (.not. occ_taken)) then
        call build_and_store_x2c_4c_pc_orbitals(cso, sagas_act, norb, norbt)
     end if
 
@@ -1174,7 +1284,7 @@ contains
           occ_src = 'NOT the KR-SA-GASSCF density (/result/krmcscf_sagasscf does not match these orbitals): ' // &
                trim(occ_src)
        end if
-    else if (nfsym == 2) then
+    else if (nfsym == 2 .and. (.not. occ_taken)) then
        allocate(cbuf(ndim_c1), ebuf(norbt), obuf(norbt), sbuf(norbt))
        cbuf = cao
        ebuf = eig
@@ -1602,7 +1712,7 @@ contains
     integer, allocatable :: shid(:)
     real(8) :: toterg
     integer :: nao_c1, nmo_c1, nzc1_act
-    logical :: ok, has_small
+    logical :: ok, has_small, occ_taken
 
     type(raw_prim_set_t) :: prim_l, prim_s
     real(8), allocatable :: smat_l(:,:), smat_s(:,:), sao_l(:,:), sao_s(:,:)
@@ -1639,7 +1749,7 @@ contains
     integer, allocatable :: sp_class(:)
     integer :: n_sp, ir, ks
 
-    call pga_sync_c1_checkpoint_impl(cao, eig, occ, shid, toterg, nao_c1, nmo_c1, nzc1_act, ok)
+    call pga_sync_c1_checkpoint_impl(cao, eig, occ, shid, toterg, nao_c1, nmo_c1, nzc1_act, ok, occ_taken_out=occ_taken)
     if (.not. ok) then
        write(lupri, '(A)') ' * PGA_EXPORT_WFX WARNING: No wave function available on CHECKPOINT.'
        return
@@ -1832,6 +1942,7 @@ contains
     n_elec_int = nint(tot_elec)
     net_chg   = tot_z - tot_elec
     mult_2s1  = max(1, nopen + 1)
+    if (occ_taken) mult_2s1 = max(1, maxval(shid) + 1) ! /DCBORB/ has no open shells then
     n_alpha   = (n_elec_int + (mult_2s1 - 1)) / 2
     n_beta    = n_elec_int - n_alpha
     if (maxval(dabs(efield)) > 1.0d-14 .or. maxval(dabs(bfield)) > 1.0d-14) then
@@ -2956,6 +3067,13 @@ subroutine pga_record_scf_energy(energy, converged)
   logical, intent(in) :: converged
   call pga_record_scf_energy_impl(energy, converged)
 end subroutine pga_record_scf_energy
+
+subroutine pga_record_occ_input(given)
+  use pga_wfx_export_mod, only: pga_record_occ_input_impl
+  implicit none
+  logical, intent(in) :: given
+  call pga_record_occ_input_impl(given)
+end subroutine pga_record_occ_input
 
 subroutine pga_export_wfx(wf)
   use pga_wfx_export_mod, only: pga_export_wfx_impl

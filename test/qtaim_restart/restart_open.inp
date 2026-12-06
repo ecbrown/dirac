@@ -1,0 +1,11 @@
+**DIRAC
+.TITLE
+H2+ in-memory QTAIM, properties restart without occupations
+.PROPERTIES
+**HAMILTONIAN
+.NONREL
+**WAVE FUNCTION
+.SCF
+**PROPERTIES
+.QTAIM
+*END OF INPUT

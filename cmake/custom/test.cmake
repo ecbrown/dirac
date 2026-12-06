@@ -78,6 +78,7 @@ dirac_test(fde_response_mag "long;fde;magnetizabilities;lao;coverage-mpi" "")
 dirac_test(dft_minnesota "long;dft" "")
 dirac_test(efg "long;efg" "")
 dirac_test(qtaim_asym_density "short;prp" "")
+dirac_test(qtaim_restart "short;prp" "")
 dirac_test(eomcc_long "long;cc;eomcc" "")
 dirac_test(mp2_properties "long;mp2;property;coverage-mpi" "")
 dirac_test(mcscf_energy "long;mcscf;gascip;coverage-mpi" "") # note set_test_properties below
