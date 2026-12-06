@@ -919,7 +919,8 @@ contains
        if (.not. mbpt_orb) then
           if (run_scf_energy_known) then
              toterg = run_scf_energy
-          else
+          else if (present(toterg_out)) then
+             ! only for callers that report the energy (.QTAIM, .WFX), not for the plain checkpoint sync
              write(lupri, '(A)') ' * PGA WARNING: no converged SCF in this run. The total energy is the CHECKPOINT value,'
              write(lupri, '(A)') '   which DIRAC writes before the last SCF iteration: it may not be the SCF energy.'
           end if
