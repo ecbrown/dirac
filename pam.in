@@ -2122,6 +2122,7 @@ Options are also read from ~/.diracrc"""
                 cmd.extend(['--meta', scr_meta])
             if not self.verbose:
                 cmd.append('--quiet')
+            sys.stdout.flush()
             rc = subprocess.call(cmd)
             if rc == 0 and os.path.isfile(dest_wfx):
                 return
@@ -2253,8 +2254,8 @@ class pam_run(pam_enviroment):
         self.pam_variables.execute_dirac()
         if self.pam_variables.verbose and os.path.isdir(self.pam_variables.scratch_dir):
             self.pam_variables.list_scratch_dir()
-        self.pam_variables.save_files()
         self.pam_variables.export_pga_wfx()
+        self.pam_variables.save_files()
         self.pam_variables.remove_scratch_dir()
         return_code = self.pam_variables.exit_function()
         if self.pam_variables.verbose:

@@ -14,13 +14,18 @@
 !      C1 quaternion Kramers spinors (orbitals_C1, eigenvalues_C1,
 !      occupations_C1, shell_id_C1) onto CHECKPOINT.h5 for all 4c-DHF, X2C,
 !      Levy-Leblond, and KR-MCSCF/KR-CI runs, plus PGA_WFX_META.txt with exact
-!      16-digit Bohr nuclear coordinates, CODATA c_au, and external fields.
+!      16-digit Bohr nuclear coordinates, run speed of light c_au (CVAL),
+!      exported QTAIM density selector (QTAIM_DENSITY), and external fields.
 !   2) Direct native Fortran PGA-WFX-2.0 file (DIRAC.wfx) when .WFX is active
 !      under **PROPERTIES, unfolding all contracted/uncontracted Cartesian and
 !      2c-spherical shells (S..G, types 1..35) to unnormalized Cartesian
 !      primitives, analytically verifying spinor metric orthonormality and
 !      integrating both osmotic density (psi^+ psi = |psi_L|^2 + |psi_S|^2)
 !      and Dirac scalar density (bar(psi) psi = |psi_L|^2 - |psi_S|^2).
+!   3) Direct in-memory QTAIM & 3D Punctured-Maxwell IQA when .QTAIM is active
+!      under **PROPERTIES, exporting merged Large+Small channel orbitals of the
+!      full 4-component density J0 = rho_L + rho_S by default (or rho_L alone
+!      with .QTAIM LARGE).
 !==============================================================================
 
 module pga_wfx_export_mod
@@ -38,12 +43,15 @@ module pga_wfx_export_mod
   public :: pga_run_qtaim_impl
   public :: pga_save_x2c_pct_checkpoint_impl
   public :: pga_record_scf_energy_impl, pga_record_occ_input_impl
+  public :: pga_set_qtaim_large_only_impl, pga_parse_qtaim_input_impl
 
   ! SCF total energy of the last SCF output of this run (see pga_record_scf_energy_impl)
   real(8), save :: run_scf_energy = 0.0d0
   logical, save :: run_scf_energy_known = .false.
   ! whether an SCF ran in this run, and whether the input gave the occupation (.CLOSED SHELL / .OPEN SHELL)
   logical, save :: run_scf_done = .false., occ_in_input = .false.
+  ! whether .QTAIM was requested in **PROPERTIES, and whether .QTAIM LARGE (rho_L only instead of J0 = rho_L + rho_S) was chosen
+  logical, save :: qtaim_requested_in_run = .false., qtaim_large_only = .false.
 
   ! KR-SA-GASSCF ensemble from /result/krmcscf_sagasscf on CHECKPOINT.h5 (see read_sagas_ensemble)
   type :: sagas_ensemble_t
@@ -86,6 +94,103 @@ contains
     logical, intent(in) :: given
     occ_in_input = given
   end subroutine pga_record_occ_input_impl
+
+  pure subroutine upcase_ascii(s)
+    character(len=*), intent(inout) :: s
+    integer :: k, ic
+    do k = 1, len(s)
+       ic = iachar(s(k:k))
+       if (ic >= iachar('a') .and. ic <= iachar('z')) then
+          s(k:k) = achar(ic - iachar('a') + iachar('A'))
+       end if
+    end do
+  end subroutine upcase_ascii
+
+  ! Called by PRPINP on entry to reset .QTAIM state before reading **PROPERTIES / **PRP F.
+  subroutine pga_set_qtaim_large_only_impl(flag)
+    logical, intent(in) :: flag
+    qtaim_requested_in_run = .false.
+    qtaim_large_only       = flag
+  end subroutine pga_set_qtaim_large_only_impl
+
+  ! Called by PRPINP when .QTAIM is matched under **PROPERTIES.
+  ! Accepts optional density selector on the same line (.QTAIM LARGE, .QTAIM FULL, .QTAIM J0)
+  ! or on the next non-blank/non-comment line, defaulting to full density J0 = rho_L + rho_S.
+  subroutine pga_parse_qtaim_input_impl(lucmd, lupri)
+    integer, intent(in) :: lucmd, lupri
+    character(len=256) :: line, s, tok
+    integer :: ios, ic, ib, k
+
+    qtaim_requested_in_run = .true.
+    qtaim_large_only       = .false.
+
+    backspace(lucmd, iostat=ios)
+    if (ios /= 0) return
+    read(lucmd, '(A)', iostat=ios) line
+    if (ios /= 0) return
+
+    do k = 1, len(line)
+       if (line(k:k) == achar(9)) line(k:k) = ' '
+    end do
+    ic = index(line, '!')
+    if (ic > 0) line = line(1:ic-1)
+    ic = index(line, '#')
+    if (ic > 0) line = line(1:ic-1)
+    s = adjustl(line)
+    ib = index(trim(s), ' ')
+    if (ib > 0) then
+       tok = adjustl(s(ib+1:))
+       if (len_trim(tok) > 0) then
+          call upcase_ascii(tok)
+          select case (trim(tok))
+          case ('LARGE')
+             qtaim_large_only = .true.
+          case ('FULL', 'J0')
+             qtaim_large_only = .false.
+          case default
+             write(lupri, '(/3A/)') ' * PGA ERROR: unknown .QTAIM option "', trim(tok), &
+                  '" under **PROPERTIES (expected FULL, J0, or LARGE).'
+             call quit('Illegal option for .QTAIM in PRPINP.')
+          end select
+          return
+       end if
+    end if
+
+    do
+       read(lucmd, '(A)', iostat=ios) line
+       if (ios /= 0) then
+          backspace(lucmd, iostat=ios)
+          exit
+       end if
+       do k = 1, len(line)
+          if (line(k:k) == achar(9)) line(k:k) = ' '
+       end do
+       s = adjustl(line)
+       if (len_trim(s) == 0) cycle
+       if (s(1:1) == '!' .or. s(1:1) == '#') cycle
+       if (s(1:1) == '.' .or. s(1:1) == '*') then
+          backspace(lucmd)
+          return
+       end if
+       ic = index(s, '!')
+       if (ic > 0) s = s(1:ic-1)
+       ic = index(s, '#')
+       if (ic > 0) s = s(1:ic-1)
+       tok = adjustl(s)
+       call upcase_ascii(tok)
+       select case (trim(tok))
+       case ('LARGE')
+          qtaim_large_only = .true.
+       case ('FULL', 'J0')
+          qtaim_large_only = .false.
+       case default
+          write(lupri, '(/3A/)') ' * PGA ERROR: unknown .QTAIM option "', trim(tok), &
+               '" under **PROPERTIES (expected FULL, J0, or LARGE).'
+          call quit('Illegal option for .QTAIM in PRPINP.')
+       end select
+       return
+    end do
+  end subroutine pga_parse_qtaim_input_impl
 
   ! The occupations that an earlier sync stored with its C1 orbitals (occupations_C1, shell_id_C1) in group grp.
   ! They are taken only when each stored orbital is one of the current orbitals (cao, eig). The stored set is in
@@ -855,6 +960,7 @@ contains
 #include "mxcent.h"
 #include "maxorb.h"
 #include "maxaqn.h"
+#include "shells.h"
 #include "dcbgen.h"
 #include "dcbham.h"
 #include "dcbbas.h"
@@ -873,7 +979,7 @@ contains
     integer, allocatable :: iunique_to_all(:,:)
     real(8), allocatable :: all_coord(:,:), all_charge(:)
     character(len=8), allocatable :: all_names(:)
-    character(len=32) :: ham_str, model_str
+    character(len=32) :: ham_str, model_str, qtaim_dens_str
     real(8) :: efield(3), bfield(3)
 
     allocate(iunique_to_all(2, nucind))
@@ -883,10 +989,19 @@ contains
     call get_all_nuc_bohr(iunique_to_all, all_coord, all_charge, all_names)
     call get_hamiltonian_and_fields(ham_str, model_str, efield, bfield)
 
+    if (.not. qtaim_requested_in_run) then
+       qtaim_dens_str = 'NONE'
+    else if (qtaim_large_only .and. mc == 2 .and. (.not. nosmlv) .and. (.not. levyle) &
+         .and. nsmlsh > 0 .and. ntbas(2) > 0) then
+       qtaim_dens_str = 'RHO_L'
+    else
+       qtaim_dens_str = 'J0'
+    end if
+
     open(newunit=lu, file='PGA_WFX_META.txt', status='replace', action='write', form='formatted')
     write(lu, '(A,1X,A)') 'HAMILTONIAN', trim(ham_str)
     write(lu, '(A,1X,A)') 'MODEL', trim(model_str)
-    write(lu, '(A,1X,ES24.16)') 'C_AU', cvel
+    write(lu, '(A,1X,ES24.16)') 'C_AU', cval
     write(lu, '(A,1X,ES24.16)') 'XTANG', xtang
     write(lu, '(A,1X,ES24.16)') 'TOTERG', toterg
     write(lu, '(A,1X,ES24.16)') 'POTNUC', potnuc
@@ -896,6 +1011,7 @@ contains
     write(lu, '(A,1X,I0)') 'NOSMLV', merge(1, 0, nosmlv .or. levyle)
     write(lu, '(A,1X,I0)') 'KRMCSCF_NATORB', merge(1, 0, is_krmc_natorb)
     write(lu, '(A,1X,I0)') 'NOPEN', nopen
+    write(lu, '(A,1X,A)') 'QTAIM_DENSITY', trim(qtaim_dens_str)
     write(lu, '(A,3(1X,ES24.16))') 'EFIELD', efield(1), efield(2), efield(3)
     write(lu, '(A,3(1X,ES24.16))') 'BFIELD', bfield(1), bfield(2), bfield(3)
     write(lu, '(A,1X,I0)') 'NUCDEP', nucdep
@@ -1672,6 +1788,251 @@ contains
     deallocate(tmp_cent, tmp_type, tmp_lx, tmp_ly, tmp_lz, tmp_exp, tmp_xyz)
   end subroutine build_c1_raw_primitives
 
+  !----------------------------------------------------------------------------
+  ! Merge C1 Large- and Small-component raw Cartesian primitive sets into one
+  ! deduplicated primitive table without mixing Large and Small spinor subspaces
+  ! (C^2_L (+) C^2_S), matching _merge_large_and_small_primitives in pyscf_bridge.py.
+  !----------------------------------------------------------------------------
+  subroutine merge_large_and_small_raw_primitives(prim_l, prim_s, prim_m, idx_l, idx_s)
+    type(raw_prim_set_t), intent(in) :: prim_l, prim_s
+    type(raw_prim_set_t), intent(out) :: prim_m
+    integer, allocatable, intent(out) :: idx_l(:), idx_s(:)
+
+    integer :: nl, ns, max_tot, n_tot, k, m, found
+    integer, allocatable :: tmp_cent(:), tmp_type(:), tmp_lx(:), tmp_ly(:), tmp_lz(:)
+    real(8), allocatable :: tmp_exp(:), tmp_xyz(:,:)
+
+    nl = prim_l%n_prim
+    ns = prim_s%n_prim
+    max_tot = nl + ns
+
+    allocate(idx_l(max(1, nl)), idx_s(max(1, ns)))
+    idx_l = 0
+    idx_s = 0
+    if (max_tot <= 0) then
+       prim_m%n_prim = 0
+       prim_m%n_ao   = 0
+       return
+    end if
+
+    allocate(tmp_cent(max_tot), tmp_type(max_tot), tmp_lx(max_tot), tmp_ly(max_tot), tmp_lz(max_tot))
+    allocate(tmp_exp(max_tot), tmp_xyz(3, max_tot))
+
+    n_tot = 0
+    do k = 1, nl
+       found = 0
+       do m = 1, n_tot
+          if (tmp_cent(m) == prim_l%center(k) .and. tmp_type(m) == prim_l%wfx_type(k)) then
+             if (tmp_lx(m) == prim_l%lx(k) .and. tmp_ly(m) == prim_l%ly(k) .and. tmp_lz(m) == prim_l%lz(k)) then
+                if (dabs(tmp_exp(m) - prim_l%exponent(k)) <= 1.0d-12 * (1.0d0 + dabs(prim_l%exponent(k)))) then
+                   found = m
+                   exit
+                end if
+             end if
+          end if
+       end do
+       if (found == 0) then
+          n_tot = n_tot + 1
+          tmp_cent(n_tot)   = prim_l%center(k)
+          tmp_type(n_tot)   = prim_l%wfx_type(k)
+          tmp_lx(n_tot)     = prim_l%lx(k)
+          tmp_ly(n_tot)     = prim_l%ly(k)
+          tmp_lz(n_tot)     = prim_l%lz(k)
+          tmp_exp(n_tot)    = prim_l%exponent(k)
+          tmp_xyz(:, n_tot) = prim_l%coords(:, k)
+          found = n_tot
+       end if
+       idx_l(k) = found
+    end do
+
+    do k = 1, ns
+       found = 0
+       do m = 1, n_tot
+          if (tmp_cent(m) == prim_s%center(k) .and. tmp_type(m) == prim_s%wfx_type(k)) then
+             if (tmp_lx(m) == prim_s%lx(k) .and. tmp_ly(m) == prim_s%ly(k) .and. tmp_lz(m) == prim_s%lz(k)) then
+                if (dabs(tmp_exp(m) - prim_s%exponent(k)) <= 1.0d-12 * (1.0d0 + dabs(prim_s%exponent(k)))) then
+                   found = m
+                   exit
+                end if
+             end if
+          end if
+       end do
+       if (found == 0) then
+          n_tot = n_tot + 1
+          tmp_cent(n_tot)   = prim_s%center(k)
+          tmp_type(n_tot)   = prim_s%wfx_type(k)
+          tmp_lx(n_tot)     = prim_s%lx(k)
+          tmp_ly(n_tot)     = prim_s%ly(k)
+          tmp_lz(n_tot)     = prim_s%lz(k)
+          tmp_exp(n_tot)    = prim_s%exponent(k)
+          tmp_xyz(:, n_tot) = prim_s%coords(:, k)
+          found = n_tot
+       end if
+       idx_s(k) = found
+    end do
+
+    prim_m%n_prim = n_tot
+    prim_m%n_ao   = prim_l%n_ao + prim_s%n_ao
+    allocate(prim_m%center(n_tot), prim_m%wfx_type(n_tot), prim_m%lx(n_tot), prim_m%ly(n_tot), prim_m%lz(n_tot))
+    allocate(prim_m%exponent(n_tot), prim_m%coords(3, n_tot))
+    prim_m%center   = tmp_cent(1:n_tot)
+    prim_m%wfx_type = tmp_type(1:n_tot)
+    prim_m%lx       = tmp_lx(1:n_tot)
+    prim_m%ly       = tmp_ly(1:n_tot)
+    prim_m%lz       = tmp_lz(1:n_tot)
+    prim_m%exponent = tmp_exp(1:n_tot)
+    prim_m%coords   = tmp_xyz(:, 1:n_tot)
+
+    deallocate(tmp_cent, tmp_type, tmp_lx, tmp_ly, tmp_lz, tmp_exp, tmp_xyz)
+  end subroutine merge_large_and_small_raw_primitives
+
+  !----------------------------------------------------------------------------
+  ! Convert 4-component spinors on merged Large+Small raw primitives into
+  ! unit-normalized real channel orbitals (c_rows, occ_rows) reproducing the
+  ! full relativistic density J0(r) = rho_L(r) + rho_S(r) and total electron
+  ! count sum(occ_rows) = N_e, matching _split_spinors_to_normalized_channels
+  ! in pyscf_bridge.py.
+  !----------------------------------------------------------------------------
+  subroutine build_j0_channel_orbitals(prim_l, prim_s, prim_m, idx_l, idx_s, smat_m, &
+       nao_l, nao_s, n_kp, n_sp, c_elec, occ_elec, sagas_act, d_sp_sa, xa_l, xb_l, xa_s, xb_s, &
+       n_rows_out, c_rows_out, occ_rows_out)
+    type(raw_prim_set_t), intent(in) :: prim_l, prim_s, prim_m
+    integer, intent(in) :: idx_l(:), idx_s(:)
+    real(8), intent(in) :: smat_m(:,:)
+    integer, intent(in) :: nao_l, nao_s, n_kp, n_sp
+    real(8), intent(in) :: c_elec(:,:,:), occ_elec(:)
+    logical, intent(in) :: sagas_act
+    complex(8), intent(in) :: d_sp_sa(:,:), xa_l(:,:), xb_l(:,:), xa_s(:,:), xb_s(:,:)
+    integer, intent(out) :: n_rows_out
+    real(8), allocatable, intent(out) :: c_rows_out(:,:), occ_rows_out(:)
+
+    integer :: nl, ns, nm, max_rows, n_rows, p, k, iq, i, j, lzwork, info_lap
+    real(8) :: nk, w_c
+    real(8), allocatable :: tmp_rows(:,:), tmp_occ(:), vec(:), svec(:), ql_p(:,:), qs_p(:,:)
+    complex(8), allocatable :: h_sp(:,:), nat_xa_l(:,:), nat_xb_l(:,:), nat_xa_s(:,:), nat_xb_s(:,:), zwork(:)
+    real(8), allocatable :: sp_eval(:), rwork_z(:)
+
+    nl = prim_l%n_prim
+    ns = prim_s%n_prim
+    nm = prim_m%n_prim
+    if (.not. sagas_act) then
+       max_rows = max(1, 8 * max(1, count(occ_elec(1:n_kp) > 1.0d-15)))
+    else
+       max_rows = max(1, 8 * max(1, n_sp))
+    end if
+
+    allocate(tmp_rows(nm, max_rows), tmp_occ(max_rows), vec(nm), svec(nm))
+    tmp_rows = 0.0d0
+    tmp_occ  = 0.0d0
+    n_rows   = 0
+
+    if (.not. sagas_act) then
+       allocate(ql_p(nl, 4), qs_p(ns, 4))
+       do p = 1, n_kp
+          nk = occ_elec(p)
+          if (nk <= 1.0d-15) cycle
+          ql_p = matmul(prim_l%prim_to_ao, c_elec(1:nao_l, p, 1:4))
+          qs_p = matmul(prim_s%prim_to_ao, c_elec(nao_l+1:nao_l+nao_s, p, 1:4))
+          do iq = 1, 4
+             if (maxval(dabs(ql_p(:, iq))) <= 1.0d-30) cycle
+             vec = 0.0d0
+             do k = 1, nl
+                vec(idx_l(k)) = vec(idx_l(k)) + ql_p(k, iq)
+             end do
+             svec = matmul(smat_m, vec)
+             w_c  = dot_product(vec, svec)
+             if (w_c > 1.0d-16) then
+                n_rows = n_rows + 1
+                tmp_rows(:, n_rows) = vec / dsqrt(w_c)
+                tmp_occ(n_rows)     = nk * w_c
+             end if
+          end do
+          do iq = 1, 4
+             if (maxval(dabs(qs_p(:, iq))) <= 1.0d-30) cycle
+             vec = 0.0d0
+             do k = 1, ns
+                vec(idx_s(k)) = vec(idx_s(k)) + qs_p(k, iq)
+             end do
+             svec = matmul(smat_m, vec)
+             w_c  = dot_product(vec, svec)
+             if (w_c > 1.0d-16) then
+                n_rows = n_rows + 1
+                tmp_rows(:, n_rows) = vec / dsqrt(w_c)
+                tmp_occ(n_rows)     = nk * w_c
+             end if
+          end do
+       end do
+       deallocate(ql_p, qs_p)
+    else if (n_sp > 0) then
+       lzwork = max(1, 4 * n_sp)
+       allocate(h_sp(n_sp, n_sp), sp_eval(n_sp), zwork(lzwork), rwork_z(max(1, 3 * n_sp - 2)))
+       h_sp = 0.5d0 * (d_sp_sa(1:n_sp, 1:n_sp) + conjg(transpose(d_sp_sa(1:n_sp, 1:n_sp))))
+       call zheev('V', 'U', n_sp, h_sp, n_sp, sp_eval, zwork, lzwork, rwork_z, info_lap)
+       allocate(nat_xa_l(n_sp, nao_l), nat_xb_l(n_sp, nao_l))
+       allocate(nat_xa_s(n_sp, nao_s), nat_xb_s(n_sp, nao_s))
+       ! rho(r) = sum_{p,q} D(p,q) psi_p^+(r) psi_q(r) with D = U diag(sp_eval) U^+ => psi_nat = U^+ psi
+       nat_xa_l = matmul(conjg(transpose(h_sp)), xa_l)
+       nat_xb_l = matmul(conjg(transpose(h_sp)), xb_l)
+       nat_xa_s = matmul(conjg(transpose(h_sp)), xa_s)
+       nat_xb_s = matmul(conjg(transpose(h_sp)), xb_s)
+       allocate(ql_p(nl, 4), qs_p(ns, 4))
+       do j = 1, n_sp
+          i  = n_sp - j + 1
+          nk = sp_eval(i)
+          if (dabs(nk) <= 1.0d-15) cycle
+          ql_p(:, 1) = matmul(prim_l%prim_to_ao, dble(nat_xa_l(i, :)))
+          ql_p(:, 2) = matmul(prim_l%prim_to_ao, dimag(nat_xa_l(i, :)))
+          ql_p(:, 3) = matmul(prim_l%prim_to_ao, dble(nat_xb_l(i, :)))
+          ql_p(:, 4) = matmul(prim_l%prim_to_ao, dimag(nat_xb_l(i, :)))
+          qs_p(:, 1) = matmul(prim_s%prim_to_ao, dble(nat_xa_s(i, :)))
+          qs_p(:, 2) = matmul(prim_s%prim_to_ao, dimag(nat_xa_s(i, :)))
+          qs_p(:, 3) = matmul(prim_s%prim_to_ao, dble(nat_xb_s(i, :)))
+          qs_p(:, 4) = matmul(prim_s%prim_to_ao, dimag(nat_xb_s(i, :)))
+          do iq = 1, 4
+             if (maxval(dabs(ql_p(:, iq))) <= 1.0d-30) cycle
+             vec = 0.0d0
+             do k = 1, nl
+                vec(idx_l(k)) = vec(idx_l(k)) + ql_p(k, iq)
+             end do
+             svec = matmul(smat_m, vec)
+             w_c  = dot_product(vec, svec)
+             if (w_c > 1.0d-16) then
+                n_rows = n_rows + 1
+                tmp_rows(:, n_rows) = vec / dsqrt(w_c)
+                tmp_occ(n_rows)     = nk * w_c
+             end if
+          end do
+          do iq = 1, 4
+             if (maxval(dabs(qs_p(:, iq))) <= 1.0d-30) cycle
+             vec = 0.0d0
+             do k = 1, ns
+                vec(idx_s(k)) = vec(idx_s(k)) + qs_p(k, iq)
+             end do
+             svec = matmul(smat_m, vec)
+             w_c  = dot_product(vec, svec)
+             if (w_c > 1.0d-16) then
+                n_rows = n_rows + 1
+                tmp_rows(:, n_rows) = vec / dsqrt(w_c)
+                tmp_occ(n_rows)     = nk * w_c
+             end if
+          end do
+       end do
+       deallocate(ql_p, qs_p, h_sp, sp_eval, zwork, rwork_z, nat_xa_l, nat_xb_l, nat_xa_s, nat_xb_s)
+    end if
+
+    if (n_rows <= 0) then
+       n_rows = 1
+       tmp_rows(:, 1) = 0.0d0
+       tmp_occ(1)     = 0.0d0
+    end if
+
+    n_rows_out = n_rows
+    allocate(c_rows_out(nm, n_rows), occ_rows_out(n_rows))
+    c_rows_out   = tmp_rows(:, 1:n_rows)
+    occ_rows_out = tmp_occ(1:n_rows)
+    deallocate(tmp_rows, tmp_occ, vec, svec)
+  end subroutine build_j0_channel_orbitals
+
   subroutine write_int_block_5(lu, arr, n)
     integer, intent(in) :: lu, n, arr(n)
     integer :: i
@@ -2190,7 +2551,7 @@ contains
 
     write(lu, '(A)') '<Relativistic 4c and X2C Spinor Blocks>'
     write(lu, '(A)') '<Relativistic Hamiltonian>'
-    write(lu, '(1X,A,1X,ES23.15)') trim(ham_str), cvel
+    write(lu, '(1X,A,1X,ES23.15)') trim(ham_str), cval
     write(lu, '(A)') '</Relativistic Hamiltonian>'
     write(lu, '(A)') '<Small Component Primitive Count>'
     write(lu, '(1X,I0)') prim_s%n_prim
@@ -2633,8 +2994,11 @@ contains
   !----------------------------------------------------------------------------
   ! Direct in-memory QTAIM + 3D Punctured-Maxwell IQA driver (.QTAIM under
   ! **PROPERTIES). Constructs qtaim_wfn* directly in RAM via iso_c_binding
-  ! without writing a .wfx file while maintaining exact bit-parity with
-  ! QTAIM-WFX-3.0 (DIRAC.wfx).
+  ! without writing a .wfx file. For four-component wave functions, merges the
+  ! C1 Large- and Small-component raw Cartesian primitives and exports
+  ! unit-normalized channel orbitals of the full density J0 = rho_L + rho_S by
+  ! default (as in pyscf_bridge.py); .QTAIM LARGE exports the large-component
+  ! natural orbitals of rho_L alone.
   !----------------------------------------------------------------------------
   subroutine pga_run_qtaim_impl(wf)
 #include "priunit.h"
@@ -2657,32 +3021,36 @@ contains
     integer, allocatable :: shid(:)
     real(8) :: toterg
     integer :: nao_c1, nmo_c1, nzc1_act
-    logical :: ok, sagas_act
+    logical :: ok, sagas_act, has_small, use_full_j0
 
-    type(raw_prim_set_t) :: prim_l
-    real(8), allocatable :: smat_l(:,:), sao_l(:,:), c_elec(:,:,:), eig_elec(:), occ_elec(:)
+    type(raw_prim_set_t) :: prim_l, prim_s, prim_m
+    integer, allocatable :: idx_l(:), idx_s(:)
+    real(8), allocatable :: smat_l(:,:), sao_l(:,:), smat_s(:,:), sao_s(:,:), smat_m(:,:)
+    real(8), allocatable :: c_elec(:,:,:), eig_elec(:), occ_elec(:), j0_rows(:,:), j0_occ(:)
     integer, allocatable :: shid_elec(:)
-    integer :: nao_l, n_po_c1, n_kp, n_sp, p, q, iq, mu, nu, idx, i, j, u, v
+    integer :: nao_l, nao_s, n_po_c1, n_kp, n_sp, n_j0_rows, p, q, iq, mu, nu, idx, i, j, u, v
     real(8), allocatable :: d_ao_l(:,:), u_s(:,:), s_eval(:), x_orth(:,:), d_orth(:,:), no_eval(:)
     real(8), allocatable :: c_no_ao(:,:), tmp1(:,:), tmp2(:,:), work_lap(:)
-    real(8), allocatable, target :: c_no_prim(:,:), rdm1_qtaim(:)
+    real(8), allocatable, target :: c_no_prim(:,:), rdm1_qtaim(:), prim_exp_use(:)
     integer, allocatable :: keep_idx(:)
     integer :: n_orth, n_occ_no, lwork_lap, info_lap
+    real(8) :: q_large, q_small
 
     integer, allocatable :: iunique_to_all(:,:)
     real(8), allocatable :: all_coord(:,:), all_charge(:)
     character(len=8), allocatable :: all_names(:)
     character(len=32) :: ham_str, model_str
+    character(len=64) :: dens_desc
     real(8) :: efield(3), bfield(3), tot_z, tot_elec, net_chg
 
     type(sagas_ensemble_t) :: ens
-    complex(8), allocatable :: xa_l(:,:), xb_l(:,:), droot(:,:)
+    complex(8), allocatable :: xa_l(:,:), xb_l(:,:), xa_s(:,:), xb_s(:,:), droot(:,:), d_empty(:,:)
     real(8), allocatable :: sc_proj(:,:), d_root_ao(:,:), rdm_sc(:,:)
     integer :: n_act_no_2rdm
     integer, allocatable :: act_no_1based(:), is_act_mask(:)
     real(8), allocatable :: p2_no_flat(:), d1_act_flat(:)
 
-    integer(c_int32_t) :: n_atoms_c, n_prims_c, n_mo_c, perm_rep_c, status_c, rc_c
+    integer(c_int32_t) :: n_atoms_c, n_prims_c, n_mo_c, check_unit_c, perm_rep_c, status_c, rc_c
     integer(c_int32_t) :: n_theta_c, n_phi_c, n_rad_c, max_cps_c, n_cps_c, euler_c, counts_nbrc(4)
     integer(c_int32_t) :: n_inact_c, n_act_c
     integer(c_int32_t), allocatable :: ctr0_c(:), ptype_c(:)
@@ -2691,13 +3059,14 @@ contains
     real(c_double) :: ortho_err_c, summary_c(4)
     real(c_double), allocatable :: report_c(:,:)
     integer(c_int32_t) :: n_unique_c, n_unconv_c
-    type(c_ptr) :: ctx_ptr, wfn_ptr, ptr_lxyz, ptr_inact
+    type(c_ptr) :: ctx_ptr, wfn_ptr, ptr_lxyz, ptr_inact, ptr_rdm1
     type(qtaim_atom_result_c), allocatable :: atoms_c(:)
     type(qtaim_cp_c), allocatable :: cps_c(:)
     character(len=32) :: env_buf
-    integer :: env_len, env_stat, tmp_grid
+    integer :: env_len, env_stat, tmp_grid, max_l_use
     character(len=8) :: cp_label
 
+    qtaim_requested_in_run = .true.
     call pga_sync_c1_checkpoint_impl(cao, eig, occ, shid, toterg, nao_c1, nmo_c1, nzc1_act, ok)
     if (.not. ok) then
        write(lupri, '(A)') ' * PGA_RUN_QTAIM WARNING: No wave function available on CHECKPOINT.'
@@ -2705,7 +3074,15 @@ contains
     end if
     call checkpoint_query('/result/krmcscf_sagasscf/active', exist=sagas_act)
 
+    has_small   = (mc == 2 .and. (.not. nosmlv) .and. (.not. levyle) .and. nsmlsh > 0 .and. ntbas(2) > 0)
+    use_full_j0 = (has_small .and. (.not. qtaim_large_only))
     nao_l = ntbas(1)
+    if (mc == 2) then
+       nao_s = ntbas(2)
+    else
+       nao_s = 0
+    end if
+
     call build_c1_raw_primitives(.false., prim_l)
     if (prim_l%n_prim <= 0 .or. nao_l <= 0) then
        write(lupri, '(A)') ' * PGA_RUN_QTAIM WARNING: Empty primitive basis.'
@@ -2717,6 +3094,18 @@ contains
     tmp1  = matmul(smat_l, prim_l%prim_to_ao)
     sao_l = matmul(transpose(prim_l%prim_to_ao), tmp1)
     deallocate(tmp1)
+
+    if (has_small) then
+       call build_c1_raw_primitives(.true., prim_s)
+       call compute_raw_overlap_matrix(prim_s, smat_s)
+       allocate(sao_s(nao_s, nao_s), tmp1(prim_s%n_prim, nao_s))
+       tmp1  = matmul(smat_s, prim_s%prim_to_ao)
+       sao_s = matmul(transpose(prim_s%prim_to_ao), tmp1)
+       deallocate(tmp1)
+    else
+       prim_s%n_prim = 0
+       prim_s%n_ao   = 0
+    end if
 
     n_po_c1 = count(shid == -2)
     n_kp    = nmo_c1 - n_po_c1
@@ -2744,94 +3133,185 @@ contains
           write(lupri, '(A,I0,A,I0)') ' * PGA_RUN_QTAIM WARNING: /result/krmcscf_sagasscf has ', &
                ens%n_sp, ' spinors vs ', n_sp
           deallocate(cao, eig, occ, shid, smat_l, sao_l, c_elec, eig_elec, occ_elec, shid_elec)
+          if (allocated(smat_s)) deallocate(smat_s, sao_s)
           return
        end if
        allocate(xa_l(n_sp, nao_l), xb_l(n_sp, nao_l))
        call quat_to_spinor_rows(nao_l, n_kp, c_elec(1:nao_l, :, :), xa_l, xb_l)
+       if (has_small) then
+          allocate(xa_s(n_sp, nao_s), xb_s(n_sp, nao_s))
+          call quat_to_spinor_rows(nao_s, n_kp, c_elec(nao_l+1:nao_l+nao_s, :, :), xa_s, xb_s)
+       end if
        do p = 1, n_kp
           occ_elec(p) = real(ens%dbar(2*p-1, 2*p-1) + ens%dbar(2*p, 2*p), kind=8)
        end do
     end if
 
-    allocate(d_ao_l(nao_l, nao_l))
-    d_ao_l = 0.0d0
+    q_large = 0.0d0
+    q_small = 0.0d0
     if (.not. sagas_act) then
        do p = 1, n_kp
           if (occ_elec(p) <= 0.0d0) cycle
           do iq = 1, 4
-             do nu = 1, nao_l
-                do mu = 1, nao_l
-                   d_ao_l(mu, nu) = d_ao_l(mu, nu) + occ_elec(p) * c_elec(mu, p, iq) * c_elec(nu, p, iq)
-                end do
-             end do
+             q_large = q_large + occ_elec(p) * dot_product(c_elec(1:nao_l, p, iq), &
+                  matmul(sao_l, c_elec(1:nao_l, p, iq)))
+             if (has_small) then
+                q_small = q_small + occ_elec(p) * dot_product(c_elec(nao_l+1:nao_l+nao_s, p, iq), &
+                     matmul(sao_s, c_elec(nao_l+1:nao_l+nao_s, p, iq)))
+             end if
           end do
        end do
     else
-       call spinor_rdm_to_ao(n_sp, nao_l, xa_l, xb_l, ens%dbar, d_ao_l)
-    end if
-
-    allocate(u_s(nao_l, nao_l), s_eval(nao_l), keep_idx(nao_l))
-    u_s = 0.5d0 * (sao_l + transpose(sao_l))
-    lwork_lap = max(1, 4 * nao_l * nao_l + 8 * nao_l)
-    allocate(work_lap(lwork_lap))
-    call dsyev('V', 'U', nao_l, u_s, nao_l, s_eval, work_lap, lwork_lap, info_lap)
-    n_orth = 0
-    do i = 1, nao_l
-       if (s_eval(i) > 1.0d-10) then
-          n_orth = n_orth + 1
-          keep_idx(n_orth) = i
-       end if
-    end do
-    allocate(x_orth(nao_l, n_orth))
-    do j = 1, n_orth
-       i = keep_idx(j)
-       x_orth(:, j) = u_s(:, i) / dsqrt(s_eval(i))
-    end do
-
-    allocate(tmp1(nao_l, nao_l), tmp2(nao_l, n_orth), d_orth(n_orth, n_orth), no_eval(n_orth))
-    tmp1   = matmul(sao_l, matmul(d_ao_l, sao_l))
-    tmp2   = matmul(tmp1, x_orth)
-    d_orth = 0.5d0 * (matmul(transpose(x_orth), tmp2) + transpose(matmul(transpose(x_orth), tmp2)))
-    call dsyev('V', 'U', n_orth, d_orth, n_orth, no_eval, work_lap, lwork_lap, info_lap)
-
-    allocate(c_no_ao(nao_l, n_orth), c_no_prim(prim_l%n_prim, n_orth), mo_occ_c(n_orth))
-    mo_occ_c = 0.0d0
-    do j = 1, n_orth
-       i = n_orth - j + 1
-       if (no_eval(i) > 1.0d-12) mo_occ_c(j) = max(0.0d0, no_eval(i))
-       c_no_ao(:, j) = matmul(x_orth, d_orth(:, i))
-    end do
-    c_no_prim = matmul(prim_l%prim_to_ao, c_no_ao)
-    n_occ_no  = count(mo_occ_c > 1.0d-12)
-    if (n_occ_no == 0 .and. n_orth >= 1) n_occ_no = 1
-
-    ! Build exact 1-RDM override matching QTAIM-WFX-3.0 (<State Specific 1-RDMs>)
-    allocate(rdm1_qtaim(n_orth * n_orth))
-    rdm1_qtaim = 0.0d0
-    n_act_no_2rdm = 0
-    if (.not. sagas_act) then
-       do i = 1, n_orth
-          rdm1_qtaim((i - 1) * n_orth + i) = max(0.0d0, no_eval(n_orth - i + 1))
-       end do
-    else
-       allocate(sc_proj(nao_l, n_orth), d_root_ao(nao_l, nao_l), rdm_sc(n_orth, n_orth), droot(n_sp, n_sp))
-       sc_proj = matmul(0.5d0 * (sao_l + transpose(sao_l)), c_no_ao)
+       allocate(droot(n_sp, n_sp))
        if (ens%has_zvec == 1) then
           call sagas_root_matrix(n_sp, 1, ens%rel_re, ens%rel_im, droot)
        else
           call sagas_root_matrix(n_sp, 1, ens%unrel_re, ens%unrel_im, droot)
        end if
-       call spinor_rdm_to_ao(n_sp, nao_l, xa_l, xb_l, droot, d_root_ao)
-       rdm_sc = matmul(transpose(sc_proj), matmul(d_root_ao, sc_proj))
-       do i = 1, n_orth
-          do j = 1, n_orth
-             rdm1_qtaim((i - 1) * n_orth + j) = rdm_sc(i, j)
-          end do
-       end do
-       call build_sagas_active_2rdm_no(n_sp, nao_l, n_orth, ens%n_inact_kp, &
-            xa_l, xb_l, sc_proj, n_act_no_2rdm, act_no_1based, p2_no_flat)
-       deallocate(sc_proj, d_root_ao, rdm_sc, droot)
+       q_large = spinor_rdm_integral(n_sp, nao_l, xa_l, xb_l, droot, sao_l)
+       if (has_small) q_small = spinor_rdm_integral(n_sp, nao_s, xa_s, xb_s, droot, sao_s)
     end if
+
+    n_act_no_2rdm = 0
+    if (use_full_j0) then
+       dens_desc = 'J0 = rho_L + rho_S (full 4-component density)'
+       call merge_large_and_small_raw_primitives(prim_l, prim_s, prim_m, idx_l, idx_s)
+       call compute_raw_overlap_matrix(prim_m, smat_m)
+       if (sagas_act) then
+          call build_j0_channel_orbitals(prim_l, prim_s, prim_m, idx_l, idx_s, smat_m, &
+               nao_l, nao_s, n_kp, n_sp, c_elec, occ_elec, .true., droot, xa_l, xb_l, xa_s, xb_s, &
+               n_j0_rows, j0_rows, j0_occ)
+       else
+          allocate(d_empty(1, 1), xa_l(1, 1), xb_l(1, 1), xa_s(1, 1), xb_s(1, 1))
+          d_empty = (0.0d0, 0.0d0)
+          call build_j0_channel_orbitals(prim_l, prim_s, prim_m, idx_l, idx_s, smat_m, &
+               nao_l, nao_s, n_kp, n_sp, c_elec, occ_elec, .false., d_empty, xa_l, xb_l, xa_s, xb_s, &
+               n_j0_rows, j0_rows, j0_occ)
+          deallocate(d_empty, xa_l, xb_l, xa_s, xb_s)
+       end if
+       n_prims_c    = int(prim_m%n_prim, c_int32_t)
+       n_mo_c       = int(n_j0_rows, c_int32_t)
+       check_unit_c = 0_c_int32_t
+       ptr_rdm1     = c_null_ptr
+       allocate(c_no_prim(prim_m%n_prim, n_j0_rows), mo_occ_c(n_j0_rows), prim_exp_use(prim_m%n_prim))
+       c_no_prim    = j0_rows
+       mo_occ_c     = j0_occ
+       prim_exp_use = prim_m%exponent
+       deallocate(j0_rows, j0_occ)
+       allocate(ctr0_c(prim_m%n_prim), ptype_c(prim_m%n_prim))
+       ctr0_c   = int(prim_m%center - 1, c_int32_t)
+       ptype_c  = int(prim_m%wfx_type, c_int32_t)
+       ptr_lxyz = c_null_ptr
+       max_l_use = maxval(prim_m%lx + prim_m%ly + prim_m%lz)
+       if (max_l_use >= 5) then
+          allocate(lxyz_c(3 * prim_m%n_prim))
+          do i = 1, prim_m%n_prim
+             lxyz_c(3 * i - 2) = int(prim_m%lx(i), c_int32_t)
+             lxyz_c(3 * i - 1) = int(prim_m%ly(i), c_int32_t)
+             lxyz_c(3 * i)     = int(prim_m%lz(i), c_int32_t)
+          end do
+          ptr_lxyz = c_loc(lxyz_c(1))
+       end if
+    else
+       if (has_small) then
+          dens_desc = 'rho_L (large-component density only, .QTAIM LARGE)'
+       else
+          dens_desc = 'J0 (scalar / 2-component density)'
+       end if
+       allocate(d_ao_l(nao_l, nao_l))
+       d_ao_l = 0.0d0
+       if (.not. sagas_act) then
+          do p = 1, n_kp
+             if (occ_elec(p) <= 0.0d0) cycle
+             do iq = 1, 4
+                do nu = 1, nao_l
+                   do mu = 1, nao_l
+                      d_ao_l(mu, nu) = d_ao_l(mu, nu) + occ_elec(p) * c_elec(mu, p, iq) * c_elec(nu, p, iq)
+                   end do
+                end do
+             end do
+          end do
+       else
+          call spinor_rdm_to_ao(n_sp, nao_l, xa_l, xb_l, ens%dbar, d_ao_l)
+       end if
+
+       allocate(u_s(nao_l, nao_l), s_eval(nao_l), keep_idx(nao_l))
+       u_s = 0.5d0 * (sao_l + transpose(sao_l))
+       lwork_lap = max(1, 4 * nao_l * nao_l + 8 * nao_l)
+       allocate(work_lap(lwork_lap))
+       call dsyev('V', 'U', nao_l, u_s, nao_l, s_eval, work_lap, lwork_lap, info_lap)
+       n_orth = 0
+       do i = 1, nao_l
+          if (s_eval(i) > 1.0d-10) then
+             n_orth = n_orth + 1
+             keep_idx(n_orth) = i
+          end if
+       end do
+       allocate(x_orth(nao_l, n_orth))
+       do j = 1, n_orth
+          i = keep_idx(j)
+          x_orth(:, j) = u_s(:, i) / dsqrt(s_eval(i))
+       end do
+
+       allocate(tmp1(nao_l, nao_l), tmp2(nao_l, n_orth), d_orth(n_orth, n_orth), no_eval(n_orth))
+       tmp1   = matmul(sao_l, matmul(d_ao_l, sao_l))
+       tmp2   = matmul(tmp1, x_orth)
+       d_orth = 0.5d0 * (matmul(transpose(x_orth), tmp2) + transpose(matmul(transpose(x_orth), tmp2)))
+       call dsyev('V', 'U', n_orth, d_orth, n_orth, no_eval, work_lap, lwork_lap, info_lap)
+
+       allocate(c_no_ao(nao_l, n_orth), c_no_prim(prim_l%n_prim, n_orth), mo_occ_c(n_orth))
+       mo_occ_c = 0.0d0
+       do j = 1, n_orth
+          i = n_orth - j + 1
+          if (no_eval(i) > 1.0d-12) mo_occ_c(j) = max(0.0d0, no_eval(i))
+          c_no_ao(:, j) = matmul(x_orth, d_orth(:, i))
+       end do
+       c_no_prim = matmul(prim_l%prim_to_ao, c_no_ao)
+       n_occ_no  = count(mo_occ_c > 1.0d-12)
+       if (n_occ_no == 0 .and. n_orth >= 1) n_occ_no = 1
+
+       ! Build exact 1-RDM override matching QTAIM-WFX-3.0 (<State Specific 1-RDMs>)
+       allocate(rdm1_qtaim(n_orth * n_orth))
+       rdm1_qtaim = 0.0d0
+       if (.not. sagas_act) then
+          do i = 1, n_orth
+             rdm1_qtaim((i - 1) * n_orth + i) = max(0.0d0, no_eval(n_orth - i + 1))
+          end do
+       else
+          allocate(sc_proj(nao_l, n_orth), d_root_ao(nao_l, nao_l), rdm_sc(n_orth, n_orth))
+          sc_proj = matmul(0.5d0 * (sao_l + transpose(sao_l)), c_no_ao)
+          call spinor_rdm_to_ao(n_sp, nao_l, xa_l, xb_l, droot, d_root_ao)
+          rdm_sc = matmul(transpose(sc_proj), matmul(d_root_ao, sc_proj))
+          do i = 1, n_orth
+             do j = 1, n_orth
+                rdm1_qtaim((i - 1) * n_orth + j) = rdm_sc(i, j)
+             end do
+          end do
+          call build_sagas_active_2rdm_no(n_sp, nao_l, n_orth, ens%n_inact_kp, &
+               xa_l, xb_l, sc_proj, n_act_no_2rdm, act_no_1based, p2_no_flat)
+          deallocate(sc_proj, d_root_ao, rdm_sc)
+       end if
+
+       n_prims_c    = int(prim_l%n_prim, c_int32_t)
+       n_mo_c       = int(n_orth, c_int32_t)
+       check_unit_c = 1_c_int32_t
+       ptr_rdm1     = c_loc(rdm1_qtaim(1))
+       allocate(prim_exp_use(prim_l%n_prim), ctr0_c(prim_l%n_prim), ptype_c(prim_l%n_prim))
+       prim_exp_use = prim_l%exponent
+       ctr0_c       = int(prim_l%center - 1, c_int32_t)
+       ptype_c      = int(prim_l%wfx_type, c_int32_t)
+       ptr_lxyz     = c_null_ptr
+       if (maxval(prim_l%lx + prim_l%ly + prim_l%lz) >= 5) then
+          allocate(lxyz_c(3 * prim_l%n_prim))
+          do i = 1, prim_l%n_prim
+             lxyz_c(3 * i - 2) = int(prim_l%lx(i), c_int32_t)
+             lxyz_c(3 * i - 1) = int(prim_l%ly(i), c_int32_t)
+             lxyz_c(3 * i)     = int(prim_l%lz(i), c_int32_t)
+          end do
+          ptr_lxyz = c_loc(lxyz_c(1))
+       end if
+    end if
+    if (allocated(droot)) deallocate(droot)
 
     allocate(iunique_to_all(2, nucind), all_coord(3, nucdep), all_charge(nucdep), all_names(nucdep))
     call get_all_nuc_bohr(iunique_to_all, all_coord, all_charge, all_names)
@@ -2841,27 +3321,11 @@ contains
     net_chg  = tot_z - tot_elec
 
     n_atoms_c = int(nucdep, c_int32_t)
-    n_prims_c = int(prim_l%n_prim, c_int32_t)
-    n_mo_c    = int(n_orth, c_int32_t)
-    allocate(ctr0_c(prim_l%n_prim), ptype_c(prim_l%n_prim))
-    ctr0_c  = int(prim_l%center - 1, c_int32_t)
-    ptype_c = int(prim_l%wfx_type, c_int32_t)
-
-    ptr_lxyz = c_null_ptr
-    if (maxval(prim_l%lx + prim_l%ly + prim_l%lz) >= 5) then
-       allocate(lxyz_c(3 * prim_l%n_prim))
-       do i = 1, prim_l%n_prim
-          lxyz_c(3 * i - 2) = int(prim_l%lx(i), c_int32_t)
-          lxyz_c(3 * i - 1) = int(prim_l%ly(i), c_int32_t)
-          lxyz_c(3 * i)     = int(prim_l%lz(i), c_int32_t)
-       end do
-       ptr_lxyz = c_loc(lxyz_c(1))
-    end if
 
     wfn_ptr = qtaim_wfn_create_raw_prims( &
          n_atoms_c, all_charge, all_coord, &
-         n_prims_c, ctr0_c, ptype_c, ptr_lxyz, prim_l%exponent, &
-         n_mo_c, mo_occ_c, c_no_prim, c_loc(rdm1_qtaim(1)), 1_c_int32_t, &
+         n_prims_c, ctr0_c, ptype_c, ptr_lxyz, prim_exp_use, &
+         n_mo_c, mo_occ_c, c_no_prim, ptr_rdm1, check_unit_c, &
          ortho_err_c, perm_rep_c, status_c)
 
     if ((.not. c_associated(wfn_ptr)) .or. status_c /= QTAIM_OK) then
@@ -2947,8 +3411,18 @@ contains
 
     write(lupri, '(/A)') ' * Direct In-Memory QTAIM & 3D Punctured-Maxwell IQA Summary (ISO C17 Bridge):'
     write(lupri, '(A,A,A,A)')    '   Model / Hamiltonian                  : ', trim(model_str), ' / ', trim(ham_str)
-    write(lupri, '(A,I0,A,I0,A,ES14.6)') '   Raw Cartesian Primitives / Ext MOs   : ', &
-         prim_l%n_prim, ' / ', n_orth, '   (max |C S C^T - I| = ', ortho_err_c
+    write(lupri, '(A,A)')        '   Analysed Density                     : ', trim(dens_desc)
+    if (has_small) then
+       write(lupri, '(A,F18.10,A,F18.10,A,F18.10)') &
+            '   Integrated Density (L / S / J0=L+S)  : ', q_large, ' / ', q_small, ' / ', q_large + q_small
+    end if
+    if (check_unit_c == 1_c_int32_t) then
+       write(lupri, '(A,I0,A,I0,A,ES14.6,A)') '   Raw Cartesian Primitives / Ext MOs   : ', &
+            n_prims_c, ' / ', n_mo_c, '   (max |C S C^T - I| = ', ortho_err_c, ')'
+    else
+       write(lupri, '(A,I0,A,I0,A,ES14.6,A)') '   Raw Cartesian Primitives / Channels  : ', &
+            n_prims_c, ' / ', n_mo_c, '   (|Tr(D S) - N_e| = ', ortho_err_c, ')'
+    end if
     write(lupri, '(A,I0,A,I0,A,I0,A,I0)') '   Basin Grid (N_theta, N_phi, N_rad)   : (', &
          n_theta_c, ', ', n_phi_c, ', ', n_rad_c, ')   Threads = ', qtaim_ctx_num_threads(ctx_ptr)
     write(lupri, '(A,I0,A,I0,A,I0,A,I0,A,I0)') &
@@ -2974,8 +3448,8 @@ contains
 
     if (rc_c == QTAIM_ERR_UNSUPPORTED) then
        write(lupri, '(/A)') ' * PGA_RUN_QTAIM WARNING: IQA not available (status -8): the data do not determine the'
-       write(lupri, '(A)')  '   pair density (e.g. large-component occupations of a four-component density, or'
-       write(lupri, '(A)')  '   fractional occupations without an active 2-RDM). V_IQA and E_IQA are NaN.'
+       write(lupri, '(A)')  '   pair density (e.g. four-component or spin-orbit spinor channels, large-component'
+       write(lupri, '(A)')  '   occupations, or fractional occupations without an active 2-RDM). V_IQA and E_IQA are NaN.'
     end if
 
     if (rc_c == QTAIM_OK .or. rc_c == QTAIM_ERR_UNSUPPORTED) then
@@ -3025,12 +3499,19 @@ contains
     if (c_associated(ctx_ptr)) call qtaim_ctx_destroy(ctx_ptr)
     call qtaim_wfn_destroy(wfn_ptr)
 
-    deallocate(cps_c, atoms_c, ctr0_c, ptype_c, report_c)
+    deallocate(cps_c, atoms_c, ctr0_c, ptype_c, prim_exp_use, report_c)
     if (allocated(lxyz_c)) deallocate(lxyz_c)
     if (allocated(xa_l)) deallocate(xa_l, xb_l)
+    if (allocated(xa_s)) deallocate(xa_s, xb_s)
+    if (allocated(smat_s)) deallocate(smat_s, sao_s)
+    if (allocated(smat_m)) deallocate(smat_m)
+    if (allocated(idx_l)) deallocate(idx_l, idx_s)
     deallocate(cao, eig, occ, shid, smat_l, sao_l, c_elec, eig_elec, occ_elec, shid_elec)
-    deallocate(d_ao_l, u_s, s_eval, keep_idx, x_orth, tmp1, tmp2, d_orth, no_eval, work_lap)
-    deallocate(c_no_ao, c_no_prim, mo_occ_c, rdm1_qtaim)
+    if (allocated(d_ao_l)) then
+       deallocate(d_ao_l, u_s, s_eval, keep_idx, x_orth, tmp1, tmp2, d_orth, no_eval, work_lap)
+       deallocate(c_no_ao, rdm1_qtaim)
+    end if
+    deallocate(c_no_prim, mo_occ_c)
     deallocate(iunique_to_all, all_coord, all_charge, all_names)
   end subroutine pga_run_qtaim_impl
 
@@ -3074,6 +3555,20 @@ subroutine pga_record_occ_input(given)
   logical, intent(in) :: given
   call pga_record_occ_input_impl(given)
 end subroutine pga_record_occ_input
+
+subroutine pga_set_qtaim_large_only(flag)
+  use pga_wfx_export_mod, only: pga_set_qtaim_large_only_impl
+  implicit none
+  logical, intent(in) :: flag
+  call pga_set_qtaim_large_only_impl(flag)
+end subroutine pga_set_qtaim_large_only
+
+subroutine pga_parse_qtaim_input(lucmd, lupri)
+  use pga_wfx_export_mod, only: pga_parse_qtaim_input_impl
+  implicit none
+  integer, intent(in) :: lucmd, lupri
+  call pga_parse_qtaim_input_impl(lucmd, lupri)
+end subroutine pga_parse_qtaim_input
 
 subroutine pga_export_wfx(wf)
   use pga_wfx_export_mod, only: pga_export_wfx_impl

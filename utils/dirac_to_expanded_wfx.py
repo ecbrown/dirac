@@ -211,7 +211,7 @@ def parse_pga_meta(meta_path: Optional[str]) -> Dict[str, Any]:
             if not parts:
                 continue
             key = parts[0]
-            if key in ("HAMILTONIAN", "MODEL") and len(parts) >= 2:
+            if key in ("HAMILTONIAN", "MODEL", "QTAIM_DENSITY") and len(parts) >= 2:
                 meta[key] = parts[1]
             elif key in ("C_AU", "XTANG", "TOTERG", "POTNUC") and len(parts) >= 2:
                 meta[key] = float(parts[1].replace("D", "E"))
@@ -255,6 +255,9 @@ def parse_dirac_output(out_path: Optional[str]) -> Dict[str, Any]:
     m_c = re.search(r"The speed of light\s*:\s*([0-9.+\-EeDd]+)", text)
     if m_c:
         info["c_au"] = float(m_c.group(1).replace("D", "E"))
+    m_cs = re.search(r"The speed of light scaled by\s+[0-9.+\-EeDd]+\s+to\s*:\s*([0-9.+\-EeDd]+)", text)
+    if m_cs:
+        info["c_au"] = float(m_cs.group(1).replace("D", "E"))
     m_xt = re.search(r"1 bohr\s*=\s*([0-9.+\-EeDd]+)\s*A", text)
     if m_xt:
         info["xtang"] = float(m_xt.group(1).replace("D", "E"))
@@ -622,6 +625,23 @@ def parse_inp_lines_for_ham_and_fields(inp_lines: List[str]) -> Tuple[str, str, 
     return ham, model, efield, bfield
 
 
+def parse_inp_cvalue(inp_lines: List[str]) -> Optional[float]:
+    """Extract .CVALUE speed of light from /input/dirac_inp when present."""
+    clean = [ln.split("!")[0].split("#")[0].strip() for ln in inp_lines]
+    clean = [ln for ln in clean if ln]
+    for i, ln in enumerate(clean):
+        up = ln.upper()
+        if up.startswith(".CVALUE"):
+            parts = ln.split()
+            cand = parts[1] if len(parts) >= 2 else (clean[i + 1].split()[0] if i + 1 < len(clean) else "")
+            if cand and not cand.startswith((".", "*")):
+                try:
+                    return float(cand.replace("D", "E").replace("d", "e"))
+                except ValueError:
+                    pass
+    return None
+
+
 # ---------------------------------------------------------------------------
 # Basis Unfolding (C1 Shells -> Unnormalized Cartesian Primitives 1..35)
 # ---------------------------------------------------------------------------
@@ -854,10 +874,11 @@ def convert_dirac_to_expanded_wfx(
                 for x in f["input/dirac_inp"][:]
             ]
         ham_fb, mod_fb, ef_fb, bf_fb = parse_inp_lines_for_ham_and_fields(inp_lines)
+        c_fb = parse_inp_cvalue(inp_lines)
 
         ham_str = meta.get("HAMILTONIAN", ham_fb)
         model_str = meta.get("MODEL", mod_fb)
-        c_au = float(meta.get("C_AU", out_info.get("c_au", 137.035999084)))
+        c_au = float(meta.get("C_AU", out_info.get("c_au", c_fb if c_fb is not None else 137.035999177)))
         xtang = float(meta.get("XTANG", out_info.get("xtang", 0.529177210903)))
         efield = list(meta.get("EFIELD", ef_fb))
         bfield = list(meta.get("BFIELD", bf_fb))

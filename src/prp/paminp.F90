@@ -112,6 +112,7 @@
       HDF5IO       = .FALSE.
       DOWFX        = .FALSE.
       DOQTAIM      = .FALSE.
+      CALL PGA_SET_QTAIM_LARGE_ONLY(.FALSE.)
       DOESR        = .FALSE.
       DOXLR        = .FALSE.
       DOXPP        = .FALSE.
@@ -508,8 +509,10 @@
             DOWFX = .TRUE.
             GOTO 100
   146    CONTINUE
-!&&&& .QTAIM - Direct in-memory QTAIM + 3D Punctured-Maxwell IQA
+!&&&& .QTAIM [FULL|J0|LARGE] - Direct in-memory QTAIM + 3D Punctured-Maxwell IQA
+!     Default: full 4-component density J0 = rho_L + rho_S; LARGE: rho_L only
             DOQTAIM = .TRUE.
+            CALL PGA_PARSE_QTAIM_INPUT(LUCMD, LUPRI)
             GOTO 100
 !
       ELSE IF (PROMPT .EQ. '*') THEN

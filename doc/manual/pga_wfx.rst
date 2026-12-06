@@ -296,11 +296,12 @@ The file PGA_WFX_META.txt
 -------------------------
 
 The C1 spinor synchronization writes ``PGA_WFX_META.txt`` in the work directory, one item per line:
-``HAMILTONIAN``, ``MODEL``, ``C_AU`` (speed of light), ``XTANG`` (bohr in Å), ``TOTERG``, ``POTNUC``, ``MC``,
-``NZC1``, ``DOCART``, ``NOSMLV``, ``KRMCSCF_NATORB``, ``NOPEN``, ``EFIELD x y z``, ``BFIELD x y z``,
-``NUCDEP n`` and then ``n`` lines ``ATOM index name charge x y z`` with the coordinates in bohr (real numbers
-in ``ES24.16`` format). ``pam`` passes it to the converter but does not copy it back. Without it, the converter
-takes the Hamiltonian and the fields from the input stored on CHECKPOINT.h5 and the coordinates from
+``HAMILTONIAN``, ``MODEL``, ``C_AU`` (speed of light ``CVAL`` used by the run), ``XTANG`` (bohr in Å), ``TOTERG``,
+``POTNUC``, ``MC``, ``NZC1``, ``DOCART``, ``NOSMLV``, ``KRMCSCF_NATORB``, ``NOPEN``, ``QTAIM_DENSITY`` (``J0``
+for the full density :math:`\rho_L + \rho_S`, ``RHO_L`` for ``.QTAIM LARGE``, or ``NONE``), ``EFIELD x y z``,
+``BFIELD x y z``, ``NUCDEP n`` and then ``n`` lines ``ATOM index name charge x y z`` with the coordinates in bohr
+(real numbers in ``ES24.16`` format). ``pam`` passes it to the converter but does not copy it back. Without it,
+the converter takes the Hamiltonian and the fields from the input stored on CHECKPOINT.h5 and the coordinates from
 ``/input/molecule``.
 
 
@@ -311,7 +312,9 @@ Limitations and verification status
   native writer writes primitive type 0, which is not a valid WFX type (not tested).
 * For 4-component wave functions the standard WFX part contains only the large-component density; programs that
   read only the standard tags miss the small-component density, whose integral is given in
-  ``<Relativistic Density Invariants Summary>``.
+  ``<Relativistic Density Invariants Summary>``. The in-memory :ref:`PROPERTIES_.QTAIM` property instead merges
+  the large- and small-component primitives and analyses the full density :math:`J^0 = \rho_L + \rho_S` by
+  default (``.QTAIM LARGE`` selects :math:`\rho_L` alone).
 * ``<Virial Ratio (-V/T)>`` is always 2.0, and spin multiplicities and alpha/beta electron counts are formal values.
 * After KR-SA-GASSCF the two files hold the same density and occupations, but the natural orbital coefficients
   can differ in sign and, for equal occupations, by a rotation among those orbitals; the per-root

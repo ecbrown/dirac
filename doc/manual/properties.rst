@@ -89,6 +89,15 @@ relativistic spinors and, after KR-SA-GASSCF, the state-specific density matrice
 directory where ``pam`` was started; ``DIRAC.wfx`` itself is only copied back with ``pam --get=DIRAC.wfx``. The
 same converted file is obtained without this keyword with ``pam --wfx``. *default*: no WFX file.
 
+keyword(QTAIM)
+
+*Only in the* ``ecbrown`` *branch of DIRAC.* At the end of the property module, construct the C1 raw-primitive
+wave function in memory and run the ``libqtaim`` critical-point and atomic-basin analysis. For 4-component wave
+functions, ``.QTAIM`` (or ``.QTAIM FULL`` / ``.QTAIM J0``) merges the large- and small-component primitives and
+analyses the full relativistic density :math:`J^0 = \rho_L + \rho_S` by default. Give ``.QTAIM LARGE`` (or
+``LARGE`` on the following line) to analyse only the large-component density :math:`\rho_L`. The selected density
+is recorded as ``QTAIM_DENSITY`` (``J0`` or ``RHO_L``) in ``PGA_WFX_META.txt``. *default*: no QTAIM analysis.
+
 
 
 Predefined electric properties
