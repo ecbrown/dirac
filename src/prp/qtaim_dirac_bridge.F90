@@ -7,7 +7,7 @@
 !dirac_copyright_end
 
 !==============================================================================
-! ISO_C_BINDING Bridge to the Amalgamated ISO C17 QTAIM Library (src/qtaim/QTAIM.h)
+! ISO_C_BINDING Bridge to the Amalgamated ISO C17 QTAIM Library (src/qtaim/qtaim.h)
 !
 ! Binds reentrant QTAIM context management, direct in-memory raw-primitive
 ! wavefunction construction (eliminating mandatory .wfx disk I/O while
