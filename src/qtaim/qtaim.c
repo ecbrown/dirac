@@ -13387,7 +13387,9 @@ int32_t qtaim_rga_classify_meet(const qtaim_rga_point *p, double eps, double *xy
 {
     if (!p || eps < 0.0) return QTAIM_ERR_ARG;
     double tol = (eps > 0.0) ? eps : 1e-12;
-    if (fabs(p->w) > tol) {
+    double scale = sqrt(p->x * p->x + p->y * p->y + p->z * p->z + p->w * p->w);
+    double eff_tol = tol * (scale > 1.0 ? scale : 1.0);
+    if (fabs(p->w) > eff_tol) {
         if (xyz_out3) {
             double inv_w = 1.0 / p->w;
             xyz_out3[0] = p->x * inv_w;
@@ -13397,7 +13399,7 @@ int32_t qtaim_rga_classify_meet(const qtaim_rga_point *p, double eps, double *xy
         return QTAIM_RGA_MEET_FINITE;
     }
     double nrm = sqrt(p->x * p->x + p->y * p->y + p->z * p->z);
-    if (nrm > tol) {
+    if (nrm > eff_tol) {
         if (xyz_out3) {
             double inv_n = 1.0 / nrm;
             xyz_out3[0] = p->x * inv_n;
@@ -13727,6 +13729,9 @@ int32_t qtaim_cga_point_in_sphere(
     qtaim_cga_sphere p;
     qtaim_cga_point_make(xyz3, &p);
     double val = qtaim_cga_inner(&p, sphere);
+    if (sphere->eo != 0.0) {
+        val /= sphere->eo;
+    }
     if (signed_val_out) *signed_val_out = val;
     double tol = (eps > 0.0) ? eps : 1e-12;
     if (val < -tol) return QTAIM_CGA_INSIDE;
