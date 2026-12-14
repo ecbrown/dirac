@@ -1,6 +1,7 @@
 #!/usr/bin/env python
 
 import os
+import subprocess
 import sys
 
 sys.path.append(os.path.join(os.path.dirname(__file__), '..'))
@@ -13,6 +14,27 @@ f.add(from_string = 'Electronic energy                        :',
       num_lines   = 8,
       rel_tolerance   = 1.0e-7)
 
-test.run(['x2c.inp','4c.inp','x2c-SCF_to_4c-SCF'], ['H2O.mol'], f, accepted_errors='2c -> 4c SCF functionality is broken - please wait for a patch')
+test.run(['x2c.inp', '4c.inp'], ['H2O.mol'], f)
+
+accepted_errors = ['2c -> 4c SCF functionality is broken - please wait for a patch']
+if test.skip_run:
+    with open('x2c-SCF_to_4c-SCF_H2O.out') as output:
+        diagnostic = output.read()
+else:
+    executable = 'dirac.x.exe' if sys.platform == 'win32' else 'dirac.x'
+    conversion = subprocess.run(
+        [sys.executable, os.path.join(test.binary_dir, 'pam'),
+         '--dirac=' + os.path.join(test.binary_dir, executable), '--noarch', '--nobackup',
+         '--inp=x2c-SCF_to_4c-SCF.inp', '--mol=H2O.mol'],
+        stdout=subprocess.PIPE, stderr=subprocess.PIPE, universal_newlines=True)
+    if conversion.returncode != 1:
+        sys.exit('Expected pam to return 1 for the unsupported conversion, got %d\n%s' %
+                 (conversion.returncode, conversion.stderr))
+    diagnostic = conversion.stderr
+
+if not any(line.lstrip().startswith(error) for line in diagnostic.splitlines()
+           for error in accepted_errors):
+    sys.exit('Missing the unsupported X2C-to-4c SCF diagnostic\n' + diagnostic)
+print('Confirmed the unsupported X2C-to-4c SCF diagnostic.')
 
 sys.exit(test.return_code)
