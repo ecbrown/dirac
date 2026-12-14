@@ -1,17 +1,57 @@
 #!/usr/bin/env python
 
 import os
+from pathlib import Path
 import sys
 
 sys.path.append(os.path.join(os.path.dirname(__file__), '..'))
-from runtest_dirac import Filter, TestRun
+from runtest_dirac import TestRun
+from runtest_v1 import TestFailedError
+
+
+class EfgFilter:
+    def check(self, work_dir, out_name, ref_name, verbose=False):
+        for section, columns in [('Individual (non-zero) components', 3),
+                                 ('Total contribution to principal components', 1)]:
+            actual = self.read_components(out_name, section, columns)
+            expected = self.read_components(ref_name, section, columns)
+            if [name for name, _ in actual] != [name for name, _ in expected]:
+                raise TestFailedError(f'ERROR: {out_name} has different EFG nuclei in {section}\n')
+            for index, ((name, calculated), (_, reference)) in enumerate(zip(actual, expected), 1):
+                for component in sorted(calculated.keys() | reference.keys()):
+                    values, target = calculated.get(component), reference.get(component)
+                    if values is None or target is None:
+                        if columns == 1:
+                            raise TestFailedError(f'ERROR: missing principal EFG component {component} in {out_name}\n')
+                        # DIRAC suppresses rows based on the total field alone.
+                        values = (values[-1],) if values is not None else (0.0,)
+                        target = (target[-1],) if target is not None else (0.0,)
+                    if not all(abs(value - ref) <= 1.0e-6 for value, ref in zip(values, target)):
+                        raise TestFailedError(f'ERROR: {out_name}, nucleus {index} ({name}), {section}, '
+                                              f'{component}: {values} versus {target}\n')
+
+    @staticmethod
+    def read_components(path, section, columns):
+        efg = Path(path).read_text().partition('* Electric field gradients :')[2]
+        block = efg.partition(section)[2]
+        end = 'Total contribution to principal components' if columns == 3 else '1 a.u. ='
+        block, separator, _ = block.partition(end)
+        nuclei = []
+        for line in block.splitlines():
+            fields = line.split()
+            if fields and fields[0] == 'Nucleus:':
+                nuclei.append((fields[1], {}))
+            elif fields and fields[0] in {'qxx', 'qxy', 'qxz', 'qyx', 'qyy', 'qyz', 'qzx', 'qzy', 'qzz'}:
+                if not nuclei or len(fields) != 2 * columns + 1 or fields[0] in nuclei[-1][1]:
+                    raise TestFailedError(f'ERROR: malformed EFG component in {path}\n')
+                nuclei[-1][1][fields[0]] = tuple(float(x.replace('D', 'E')) for x in fields[1::2])
+        if not separator or not nuclei:
+            raise TestFailedError(f'ERROR: missing {section} in {path}\n')
+        return nuclei
+
 
 test = TestRun(__file__, sys.argv)
-
-f = Filter()
-f.add(from_string = '* Electric field gradients',
-      num_lines   = 54,
-      abs_tolerance   = 1.0e-6)
+f = EfgFilter()
 
 test.run(['fde_dc_lda_short.inp', 'fde_dc_hf_short.inp', 'fde_ll_hf_short.inp'], ['water.sto6g.mol'], f, args='--mw=80 --nw=80 --aw=90 --put=vemb.grid')
 test.run(['fde_dc_lda_short.inp', 'fde_dc_hf_short.inp', 'fde_ll_hf_short.inp'], ['water.sto6g.c2v.mol'], f, args='--mw=80 --nw=80 --aw=90 --put=vemb.grid')

@@ -9,9 +9,11 @@ from runtest_dirac import Filter, TestRun
 test = TestRun(__file__, sys.argv)
 
 f = Filter()
+# Compare the small x component on an absolute Debye scale. Serial and
+# 32-rank runs of the truncated frozen density differ by about 1.1e-7 D.
 f.add(from_string = '* Dipole moment:',
       num_lines   = 6,
-      rel_tolerance   = 1.0e-6)
+      abs_tolerance   = 2.0e-7)
 f.add(from_string = 'TOTAL ENERGY',
       to_re       = 'Eigenvalues',
       rel_tolerance   = 1.0e-5)
