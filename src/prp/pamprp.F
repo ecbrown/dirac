@@ -835,6 +835,8 @@ C
          IF (DOATOM(IATOM)) THEN
             DO 200 IREP = 0, MAXREP
                IF (IAND(IREP,ISTBNU(IATOM)).EQ.0) THEN
+                  IF (IPTNUC(IATOM,IREP).GT.99)
+     &               CALL QUIT('PVC requires two-digit nuclear labels')
                   ITYP = ITYP + 1
                   PNAME = 'PVC: '//NAMDEP(NUCPRE(IATOM)+1)(1:3)
      &                    //CHRNOS(IPTNUC(IATOM,IREP)/10)//
@@ -5378,7 +5380,7 @@ C
      &        INDEXB, ISYXPR,ITRXPR,NPCOMP,
      &        ITYP, ICOOR1, ICOOR2, ISYMIJ, IOFF, IREPC
 C
-      DOUBLE PRECISION PFAC(NUCIND)
+      DOUBLE PRECISION PFAC(1)
 C
       logical, allocatable :: DOATOM(:)
 C
@@ -5387,14 +5389,18 @@ C
 C
       CALL QENTER('DEF_PVC_EFG')
 C
-      NSCOORA = 9*NUCIND
       NSCOORB = NUCIND
 C
-      CALL IZERO(IP_PVC_EFG,MXCOOR)
+      IP_PVC_EFG = 0
       allocate(DOATOM(NUCIND))
 C
 C     (accept .SELECT specification)
       CALL SETATM(DOATOM,NATOM,-29)
+C     In C1 the A operators are packed by selected center, whereas
+C     the B operators retain their original nuclear indices.
+      NSCOORA = 6*COUNT(DOATOM)
+      IF (NSCOORA.GT.SIZE(IP_PVC_EFG,2))
+     &  CALL QUIT('Too many selected PV-EFG operators')
 
 C     Open print section for PVC to EFG
       CALL PRSYMB(LUPRI,'=',75,0)
@@ -5407,13 +5413,14 @@ C
 C     Define left-hand operators: EFG components
 C     ===========================================
 C
-        PFAC = 1
         ITYP = 0
         IPTYP     = 1
         NPCOMP    = 1
         PFAC   = D1
         DO 100 IATOM = 1, NUCIND
         IF (.NOT. DOATOM(IATOM)) GOTO 100
+        IF (IATOM.GT.99)
+     &    CALL QUIT('PV-EFG requires two-digit nuclear labels')
         DO 200 ICOOR1 = 1, 3
         DO 200 ICOOR2 = ICOOR1, 3
           ISYMIJ = IEOR(ISYMAX(ICOOR1,1),ISYMAX(ICOOR2,1))
@@ -5463,26 +5470,23 @@ C
 C
               IF(GAUNUC) THEN ! Gaussian nuclear model
                 PLABEL(1) = 'PVC'//NAMDEP(NUCPRE(IATOM)+1)(1:3)
-     &                           //CHRNOS(IPTNUC(IATOM,IREP)/10)
-     &                           //CHRNOS(MOD(IPTNUC(IATOM,IREP),10))
+     &                           //CHRNOS(IATOM/10)
+     &                           //CHRNOS(MOD(IATOM,10))
               ELSE ! Point nucleus
                 PLABEL(1) = 'FC '//NAMDEP(NUCPRE(IATOM)+1)(1:3)
-     &                           //CHRNOS(IPTNUC(IATOM,IREP)/10)
-     &                           //CHRNOS(MOD(IPTNUC(IATOM,IREP),10))
+     &                           //CHRNOS(IATOM/10)
+     &                           //CHRNOS(MOD(IATOM,10))
               ENDIF
               PNAME = 'PVC'//NAMDEP(NUCPRE(IATOM)+1)(1:3)
-     &                       //CHRNOS(IPTNUC(IATOM,IREP)/10)
-     &                       //CHRNOS(MOD(IPTNUC(IATOM,IREP),10))
+     &                       //CHRNOS(IATOM/10)
+     &                       //CHRNOS(MOD(IATOM,10))
 C             Set B operators
               IPTYP = 9
               CALL XPRIND(PNAME,IPTYP,NPCOMP,PFAC,PLABEL,
      &                    INDXPR,ISYXPR,ITRXPR,IPRINT)
               CALL OP1IND(PNAME(1:6),INDEXB,LLRBPU,NLRBPT,
      &                    INDXPR,MAXLLR)
-              ISCOOR = IPTCNT((IATOM),IREP,2)
-              IF(ISCOOR.GT.0) THEN
-                IP_PVC_EFG(2,ISCOOR) = INDEXB
-              ENDIF
+              IP_PVC_EFG(2,IATOM) = INDEXB
 C              CALL WRIXPR(INDEXA,INDXPR)
             ENDIF
           ENDDO
@@ -8235,18 +8239,15 @@ C
      &                 IMASS_SELECTED(NUCIND)
 C
       NSCOOR = 3*NUCIND
-      NSCOORA = 6*NUCIND
       NSCOORB = NUCIND
       NCHES  = NSCOOR*NSCOOR
       allocate(DOATOM(NUCIND))
-      allocate(PVEFGMAT(6*NUCIND,NUCIND,2))
       allocate(FACTORS(NUCIND))
 C
       CALL QENTER('PRP_PVC_EFG')
 C
       FACTOR = 1
       FACTORS = 1
-      CALL DZERO(PVEFGMAT,6*NUCIND*NUCIND*2)
 C
       CALL TITLER('PARITY-VIOLATION CONTRIBUTION TO '//
      &  'EFG','*',116)
@@ -8261,6 +8262,9 @@ C
 C
 C     (-29: accept .SELECT specification)
       CALL SETATM(DOATOM,NATOM,-29)
+      NSCOORA = 6*COUNT(DOATOM)
+      allocate(PVEFGMAT(NSCOORA,NUCIND,2))
+      PVEFGMAT = D0
 C
 C     ***************************************
 C     ***** Extract nuclear information *****
