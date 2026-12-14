@@ -1860,6 +1860,7 @@ def convert_dirac_to_expanded_wfx(
     summary_json_path: Optional[str] = None,
     state_root: Optional[int] = None,
     state_symmetry: Optional[int] = None,
+    wfx_h5_path: Optional[str] = None,
 ) -> Dict[str, Any]:
     is_krci_gascip = section == "krci-gascip"
     is_mp2_unrelaxed = section == "mp2-unrelaxed"
@@ -3389,10 +3390,22 @@ def convert_dirac_to_expanded_wfx(
     os.makedirs(os.path.dirname(os.path.abspath(wfx_path)), exist_ok=True)
     with open(wfx_path, "w", encoding="utf-8") as fw:
         fw.write("\n".join(out_lines) + "\n")
+    vnn_val = out_info["energies"].get("vnn")
+    if vnn_val is None:
+        vnn_val = _compute_nuclear_repulsion_energy(nuc_charges, nuc_coords)
+    if wfx_h5_path:
+        write_aimh5_from_wfx(
+            wfx_path,
+            wfx_h5_path,
+            smat_l=s_prim_l,
+            smat_s=s_prim_s if prim_s["n_prim"] > 0 else None,
+            potnuc=float(vnn_val),
+        )
 
     nuc_field_shift = -float(np.dot(nuc_charges, nuc_coords @ np.asarray(efield)))
     summary = {
         "wfx_path": os.path.abspath(wfx_path),
+        **({"wfx_h5_path": os.path.abspath(wfx_h5_path)} if wfx_h5_path else {}),
         "hamiltonian": ham_str,
         "model": model_str,
         "c_au": c_au,
@@ -3986,13 +3999,1318 @@ def evaluate_wfx_relativistic_fields(
     }
 
 
+# ---------------------------------------------------------------------------
+# Canonical Isomorphic WFX <-> HDF5 Mirror & Verification (AIM-WFX-HDF5-1.0)
+# ---------------------------------------------------------------------------
+WFX_HDF5_SCHEMA = "AIM-WFX-HDF5-1.0"
+WFX_TAG_ALIASES: Dict[str, str] = {
+    "Virial Ratio (-V/T)": "Virial Ratio (-V per T)",
+}
+
+
+def _hdf5_tag_name(wfx_tag: str) -> str:
+    return WFX_TAG_ALIASES.get(wfx_tag, wfx_tag)
+
+
+def _extract_top_tags(src: str) -> List[Tuple[str, str]]:
+    """Extract top-level <Tag>...</Tag> blocks from src in document order."""
+    blocks: List[Tuple[str, str]] = []
+    stack: List[str] = []
+    cur_tag: Optional[str] = None
+    cur_lines: List[str] = []
+    open_re = re.compile(r"^\s*<([^/>\n][^>\n]*)>\s*$")
+    close_re = re.compile(r"^\s*</([^>\n]+)>\s*$")
+    for line in src.splitlines():
+        m_open = open_re.match(line)
+        if m_open:
+            tag = m_open.group(1).strip()
+            if tag == "End of WFX File":
+                continue
+            if not stack:
+                cur_tag = tag
+                cur_lines = []
+            else:
+                cur_lines.append(line)
+            stack.append(tag)
+            continue
+        m_close = close_re.match(line)
+        if m_close:
+            tag = m_close.group(1).strip()
+            if stack and stack[-1] == tag:
+                stack.pop()
+                if not stack and cur_tag is not None:
+                    blocks.append((cur_tag, "\n".join(cur_lines)))
+                    cur_tag = None
+                    cur_lines = []
+                elif stack:
+                    cur_lines.append(line)
+                continue
+        if stack:
+            cur_lines.append(line)
+    return blocks
+
+
+def _put_h5_str_scalar(parent: h5py.Group, name: str, val: str) -> h5py.Dataset:
+    s = val.strip()
+    if not s:
+        s = " "
+    return parent.create_dataset(name, data=np.bytes_(s))
+
+
+def _put_h5_str_array(parent: h5py.Group, name: str, vals: Sequence[str], min_len: int = 1) -> h5py.Dataset:
+    enc = [v.strip().encode("utf-8") for v in vals]
+    width = max(min_len, max((len(b) for b in enc), default=1), 1)
+    arr = np.asarray(enc, dtype=f"|S{width}")
+    return parent.create_dataset(name, data=arr)
+
+
+def _decode_h5_str(val: Any) -> str:
+    if isinstance(val, (bytes, np.bytes_)):
+        return val.decode("utf-8", errors="replace").rstrip("\x00 ")
+    return str(val).rstrip("\x00 ")
+
+
+def _decode_h5_str_array(arr: np.ndarray) -> List[str]:
+    return [_decode_h5_str(x) for x in arr.tolist()]
+
+
+def _parse_mo_coef_blocks(body: str, n_mo: int, n_prim: int) -> np.ndarray:
+    parts = re.split(r"<MO Number>\s*\d+\s*</MO Number>", body)
+    chunks = [np.fromstring(p, sep=" ", dtype=np.float64) for p in parts[1:]]
+    if n_mo == 0:
+        return np.zeros((0, n_prim), dtype=np.float64)
+    if len(chunks) != n_mo:
+        raise ValueError(f"Expected {n_mo} MO blocks, found {len(chunks)}")
+    return np.stack([c.reshape(n_prim) for c in chunks], axis=0)
+
+
+def _float_or_nan(tok: str) -> float:
+    return math.nan if tok.upper() == "UNAVAILABLE" else float(tok)
+
+
+def _write_generic_block(parent: h5py.Group, name: str, body: str) -> None:
+    lines = [ln.strip() for ln in body.splitlines() if ln.strip()]
+    if not lines:
+        _put_h5_str_scalar(parent, name, " ")
+        return
+    # Try homogeneous integer/float 2D table, flat 1D numeric vector, or 1D string lines
+    int_re = re.compile(r"^[+-]?\d+$")
+    try:
+        rows_tok = [ln.split() for ln in lines]
+        flat_tok = [t for r in rows_tok for t in r]
+        if flat_tok and all(int_re.match(t) for t in flat_tok):
+            arr = np.asarray([int(t) for t in flat_tok], dtype=np.int64)
+            col_counts = {len(r) for r in rows_tok}
+            if len(rows_tok) > 1 and len(col_counts) == 1 and next(iter(col_counts)) > 1:
+                arr = arr.reshape(len(rows_tok), -1)
+            elif len(arr) == 1:
+                parent.create_dataset(name, data=np.int64(arr[0]))
+                return
+            parent.create_dataset(name, data=arr)
+            return
+        vals = [float(t) for t in flat_tok]
+        col_counts = {len(r) for r in rows_tok}
+        if len(rows_tok) == 1 and len(vals) == 1:
+            parent.create_dataset(name, data=np.float64(vals[0]))
+            return
+        arr_f = np.asarray(vals, dtype=np.float64)
+        if len(rows_tok) > 1 and len(col_counts) == 1 and next(iter(col_counts)) > 1:
+            arr_f = arr_f.reshape(len(rows_tok), -1)
+        parent.create_dataset(name, data=arr_f)
+        return
+    except ValueError:
+        pass
+    if len(lines) == 1:
+        _put_h5_str_scalar(parent, name, lines[0])
+    else:
+        _put_h5_str_array(parent, name, lines)
+
+
+AIMH5_CANONICAL_GROUPS = (
+    "geometry",
+    "system",
+    "basis",
+    "orbitals",
+    "rdm",
+    "fields",
+    "multicomponent",
+    "integrals",
+    "approx_density",
+    "aim",
+    "metadata",
+    "trajectory",
+    "response",
+    "wfx_passthrough",
+)
+
+
+def _compute_nuclear_repulsion_energy(charges: np.ndarray, coords: np.ndarray) -> float:
+    n = len(charges)
+    vnn = 0.0
+    for i in range(n):
+        for j in range(i + 1, n):
+            rij = float(np.linalg.norm(coords[j] - coords[i]))
+            if rij > 1e-12:
+                vnn += float(charges[i] * charges[j]) / rij
+    return vnn
+
+
+def _decode_lxyz_for_prims(
+    lxyz_body: Optional[str], ptypes: np.ndarray, n_prim: int
+) -> np.ndarray:
+    if lxyz_body is not None and n_prim > 0:
+        arr = np.fromstring(lxyz_body, sep=" ", dtype=np.int32)
+        if arr.size == 3 * n_prim:
+            return arr.reshape(n_prim, 3)
+    out = np.zeros((n_prim, 3), dtype=np.int32)
+    for idx_p, pt in enumerate(ptypes):
+        out[idx_p, :] = WFX_TYPE_TO_LMN.get(int(pt), (0, 0, 0))
+    return out
+
+
+def _replace_str_array_dset(
+    parent: h5py.Group, name: str, vals: Sequence[str], min_len: int = 1
+) -> h5py.Dataset:
+    if name in parent:
+        del parent[name]
+    return _put_h5_str_array(parent, name, vals, min_len=min_len)
+
+
+def _write_aimh5_molecule_attrs(grp: h5py.Group, title_str: str, source_tag: str) -> None:
+    grp.attrs["format"] = np.bytes_("aimh5")
+    grp.attrs["format_name"] = np.bytes_("AIM HDF5")
+    grp.attrs["format_version"] = np.bytes_("1.0.0")
+    grp.attrs["hdf5_libver"] = np.bytes_("v110")
+    grp.attrs["units"] = np.bytes_("hartree_atomic_units")
+    grp.attrs["index_base"] = np.int32(0)
+    grp.attrs["producer"] = np.bytes_("DIRAC")
+    grp.attrs["source_format"] = np.bytes_(source_tag)
+    grp.attrs["title"] = np.bytes_(title_str.strip() or "DIRAC Wavefunction")
+
+
+def _open_aimh5_mol_root_ro(hf: h5py.File, mol_id: Optional[str]) -> h5py.Group:
+    if mol_id:
+        if "molecules" in hf and mol_id in hf["molecules"]:
+            return hf["molecules"][mol_id]
+        if mol_id == "default" and "geometry" in hf:
+            return hf
+        raise KeyError(f"Molecule {mol_id!r} not found in {hf.filename}")
+    if "geometry" in hf:
+        return hf
+    if "molecules" in hf:
+        mols = hf["molecules"]
+        if "project" in hf and "active_molecule" in hf["project"].attrs:
+            act = _decode_h5_str(hf["project"].attrs["active_molecule"])
+            if act and act in mols:
+                return mols[act]
+        if "project" in hf and "molecule_ids" in hf["project"]:
+            ids = _decode_h5_str_array(hf["project"]["molecule_ids"][:])
+            if ids and ids[0] in mols:
+                return mols[ids[0]]
+        keys = list(mols.keys())
+        if keys:
+            return mols[keys[0]]
+    raise KeyError(f"No molecule groups found in {hf.filename}")
+
+
+def write_aimh5_from_wfx(
+    wfx_path: Union[str, Path],
+    h5_path: Union[str, Path],
+    mol_id: Optional[str] = None,
+    smat_l: Optional[np.ndarray] = None,
+    smat_s: Optional[np.ndarray] = None,
+    potnuc: Optional[float] = None,
+) -> None:
+    """Write a canonical 14-group AIM HDF5 (aimh5 v1.0, libver V110) container from a .wfx file."""
+    text = Path(wfx_path).read_text(encoding="utf-8")
+    top_blocks = _extract_top_tags(text)
+    block_map = dict(top_blocks)
+
+    title_str = block_map.get("Title", "DIRAC Wavefunction").strip()
+    keywords_str = block_map.get("Keywords", "GTO").strip()
+    model_str = block_map.get("Model", "Unknown").strip()
+    n_nuc = int(block_map["Number of Nuclei"].strip())
+    n_prim_l = int(block_map["Number of Primitives"].strip())
+    n_occ = int(block_map["Number of Occupied Molecular Orbitals"].strip()) if "Number of Occupied Molecular Orbitals" in block_map else 0
+    n_ext_mo = int(block_map["Extended MO Count"].strip()) if "Extended MO Count" in block_map else 0
+    n_pert = int(block_map["Number of Perturbations"].strip()) if "Number of Perturbations" in block_map else 0
+    net_chg = float(block_map["Net Charge"].strip()) if "Net Charge" in block_map else 0.0
+    n_elec = float(block_map["Number of Electrons"].strip())
+    n_alpha = int(block_map["Number of Alpha Electrons"].strip()) if "Number of Alpha Electrons" in block_map else 0
+    n_beta = int(block_map["Number of Beta Electrons"].strip()) if "Number of Beta Electrons" in block_map else 0
+    mult = int(block_map["Electronic Spin Multiplicity"].strip()) if "Electronic Spin Multiplicity" in block_map else 1
+    e_tot = float(block_map["Energy = T + Vne + Vee + Vnn"].strip()) if "Energy = T + Vne + Vee + Vnn" in block_map else None
+    virial = float(block_map["Virial Ratio (-V/T)"].strip()) if "Virial Ratio (-V/T)" in block_map else 2.0
+
+    nuc_charges = np.fromstring(block_map["Nuclear Charges"], sep=" ", dtype=np.float64)
+    if "Atomic Numbers" in block_map:
+        atomic_nums = np.fromstring(block_map["Atomic Numbers"], sep=" ", dtype=np.float64)
+    else:
+        atomic_nums = np.rint(nuc_charges).astype(np.float64)
+    nuc_coords = np.fromstring(block_map["Nuclear Cartesian Coordinates"], sep=" ", dtype=np.float64).reshape(n_nuc, 3)
+    if "Nuclear Names" in block_map:
+        nuc_names = [ln.strip() for ln in block_map["Nuclear Names"].splitlines() if ln.strip()]
+    else:
+        nuc_names = [f"A{i + 1}" for i in range(n_nuc)]
+
+    p_ctr_l_1 = np.fromstring(block_map["Primitive Centers"], sep=" ", dtype=np.int32)
+    p_type_l = np.fromstring(block_map["Primitive Types"], sep=" ", dtype=np.int32)
+    p_exp_l = np.fromstring(block_map["Primitive Exponents"], sep=" ", dtype=np.float64)
+    lmn_l = _decode_lxyz_for_prims(block_map.get("Primitive Exponents Lx Ly Lz"), p_type_l, n_prim_l)
+
+    has_rel = "Relativistic 4c and X2C Spinor Blocks" in block_map
+    rel_blocks = _extract_top_tags(block_map["Relativistic 4c and X2C Spinor Blocks"]) if has_rel else []
+    rel_map = dict(rel_blocks)
+
+    c_au = float(block_map["Speed of Light au"].strip()) if "Speed of Light au" in block_map else 137.035999084
+    ham_str = "NONRELATIVISTIC"
+    nuc_model = "POINT"
+    nuc_gauss_exp: Optional[np.ndarray] = None
+    kramers_mode = "KR"
+    n_prim_s = 0
+    p_ctr_s_1 = np.zeros(0, dtype=np.int32)
+    p_type_s = np.zeros(0, dtype=np.int32)
+    p_exp_s = np.zeros(0, dtype=np.float64)
+    lmn_s = np.zeros((0, 3), dtype=np.int32)
+
+    if has_rel:
+        if "Relativistic Hamiltonian" in rel_map:
+            hp = rel_map["Relativistic Hamiltonian"].split()
+            ham_str = hp[0]
+            if len(hp) > 1:
+                c_au = float(hp[1])
+        if "Nuclear Charge Distribution" in rel_map:
+            nuc_model = rel_map["Nuclear Charge Distribution"].strip()
+        if "Nuclear Gaussian Exponents" in rel_map:
+            nuc_gauss_exp = np.fromstring(rel_map["Nuclear Gaussian Exponents"], sep=" ", dtype=np.float64)
+        if "Kramers Symmetry Mode" in rel_map:
+            kramers_mode = rel_map["Kramers Symmetry Mode"].strip()
+        if "Small Component Primitive Count" in rel_map:
+            n_prim_s = int(rel_map["Small Component Primitive Count"].strip())
+        if n_prim_s > 0:
+            p_ctr_s_1 = np.fromstring(rel_map["Small Component Primitive Centers"], sep=" ", dtype=np.int32)
+            p_type_s = np.fromstring(rel_map["Small Component Primitive Types"], sep=" ", dtype=np.int32)
+            p_exp_s = np.fromstring(rel_map["Small Component Primitive Exponents"], sep=" ", dtype=np.float64)
+            lmn_s = _decode_lxyz_for_prims(
+                rel_map.get("Small Component Primitive Exponents Lx Ly Lz"), p_type_s, n_prim_s
+            )
+
+    if smat_l is None:
+        coords_l = nuc_coords[p_ctr_l_1 - 1] if n_prim_l > 0 else np.zeros((0, 3), dtype=np.float64)
+        smat_l_arr = compute_raw_primitive_overlap(coords_l, lmn_l, p_exp_l) if n_prim_l > 0 else np.zeros((0, 0), dtype=np.float64)
+    else:
+        smat_l_arr = np.asarray(smat_l, dtype=np.float64)
+
+    if n_prim_s > 0:
+        if smat_s is None:
+            coords_s = nuc_coords[p_ctr_s_1 - 1]
+            smat_s_arr = compute_raw_primitive_overlap(coords_s, lmn_s, p_exp_s)
+        else:
+            smat_s_arr = np.asarray(smat_s, dtype=np.float64)
+    else:
+        smat_s_arr = np.zeros((0, 0), dtype=np.float64)
+
+    vnn_val = float(potnuc) if potnuc is not None else _compute_nuclear_repulsion_energy(nuc_charges, nuc_coords)
+
+    h5_p = Path(h5_path)
+    h5_p.parent.mkdir(parents=True, exist_ok=True)
+    pga_ver = block_map.get("PGA Extended WFX Version", "PGA-WFX-2.0  DIRAC" if has_rel else "").strip()
+    aim_ver = (block_map.get("AIM Extended WFX Version") or block_map.get("QTAIM Extended WFX Version") or "AIM-WFX-3.0  DIRAC").strip()
+    source_tag = pga_ver or aim_ver or "WFX"
+
+    if mol_id is None:
+        write_target = h5_p.with_suffix(h5_p.suffix + ".tmp")
+        open_mode = "w"
+    else:
+        for ch in mol_id:
+            if ch in ("/", "\\", "#") or ord(ch) < 0x20:
+                raise ValueError(f"Invalid AIM HDF5 molecule ID: {mol_id!r}")
+        write_target = h5_p
+        open_mode = "a" if h5_p.is_file() else "w"
+
+    with h5py.File(write_target, open_mode, libver=("v110", "v110")) as hf:
+        if mol_id is None:
+            root = hf
+            _write_aimh5_molecule_attrs(root, title_str, source_tag)
+        else:
+            if "format" not in hf.attrs:
+                hf.attrs["format"] = np.bytes_("aimh5")
+                hf.attrs["format_name"] = np.bytes_("AIM HDF5")
+                hf.attrs["format_version"] = np.bytes_("1.0.0")
+                hf.attrs["hdf5_libver"] = np.bytes_("v110")
+                hf.attrs["units"] = np.bytes_("hartree_atomic_units")
+                hf.attrs["index_base"] = np.int32(0)
+                hf.attrs["producer"] = np.bytes_("DIRAC")
+                hf.attrs["project_title"] = np.bytes_("DIRAC AIM HDF5 Project")
+            g_proj = hf.require_group("project")
+            g_mols = hf.require_group("molecules")
+            if mol_id in g_mols:
+                del g_mols[mol_id]
+            root = g_mols.create_group(mol_id)
+            _write_aimh5_molecule_attrs(root, title_str, source_tag)
+
+            existing_ids: List[str] = []
+            if "molecule_ids" in g_proj:
+                existing_ids = [s for s in _decode_h5_str_array(g_proj["molecule_ids"][:]) if s]
+            if mol_id not in existing_ids:
+                existing_ids.append(mol_id)
+            _replace_str_array_dset(g_proj, "molecule_ids", existing_ids, min_len=16)
+            g_proj.attrs["title"] = np.bytes_("DIRAC AIM HDF5 Project")
+            g_proj.attrs["active_molecule"] = np.bytes_(mol_id)
+            g_proj.attrs["molecule_count"] = np.int32(len(existing_ids))
+
+        g_geom = root.create_group("geometry")
+        g_sys = root.create_group("system")
+        g_bas = root.create_group("basis")
+        g_orb = root.create_group("orbitals")
+        g_rdm = root.create_group("rdm")
+        g_fld = root.create_group("fields")
+        g_mc = root.create_group("multicomponent")
+        g_int = root.create_group("integrals")
+        g_approx = root.create_group("approx_density")
+        g_qt = root.create_group("aim")
+        g_meta = root.create_group("metadata")
+        g_traj = root.create_group("trajectory")
+        g_resp = root.create_group("response")
+        g_pass = root.create_group("wfx_passthrough")
+
+        # 1. /geometry
+        g_geom.create_dataset("n_atoms", data=np.int32(n_nuc))
+        g_geom.create_dataset("atomic_numbers", data=atomic_nums)
+        g_geom.create_dataset("nuclear_charges", data=nuc_charges)
+        g_geom.create_dataset("coordinates_bohr", data=nuc_coords)
+        _put_h5_str_array(g_geom, "nuclear_names", nuc_names, min_len=8)
+        _put_h5_str_scalar(g_geom, "nuclear_charge_model", nuc_model)
+        if nuc_gauss_exp is not None:
+            g_geom.create_dataset("nuclear_gaussian_exponents", data=nuc_gauss_exp)
+
+        # 2. /system
+        _put_h5_str_scalar(g_sys, "title", title_str)
+        _put_h5_str_scalar(g_sys, "keywords", keywords_str)
+        _put_h5_str_scalar(g_sys, "model", model_str)
+        g_sys.create_dataset("net_charge", data=np.float64(net_chg))
+        g_sys.create_dataset("n_electrons", data=np.float64(n_elec))
+        g_sys.create_dataset("n_alpha_electrons", data=np.int32(n_alpha))
+        g_sys.create_dataset("n_beta_electrons", data=np.int32(n_beta))
+        g_sys.create_dataset("multiplicity", data=np.int32(mult))
+        g_sys.create_dataset("n_perturbations", data=np.int32(n_pert))
+        if e_tot is not None:
+            g_sys.create_dataset("energy_hartree", data=np.float64(e_tot))
+        g_sys.create_dataset("virial_ratio", data=np.float64(virial))
+        g_sys.create_dataset("is_four_component", data=np.int32(1 if has_rel else 0))
+        g_sys.create_dataset("is_spinor", data=np.int32(1 if has_rel else 0))
+        g_sys.create_dataset("is_spin_free", data=np.int32(0))
+        g_sys.create_dataset("c_au", data=np.float64(c_au))
+        if has_rel:
+            _put_h5_str_scalar(g_sys, "relativistic_hamiltonian", ham_str)
+            _put_h5_str_scalar(g_sys, "kramers_symmetry_mode", kramers_mode)
+        if pga_ver:
+            _put_h5_str_scalar(g_sys, "pga_extended_wfx_version", pga_ver)
+        if aim_ver:
+            _put_h5_str_scalar(g_sys, "aim_extended_wfx_version", aim_ver)
+
+        # 3. /basis (0-based center_index, explicit 1D lx/ly/lz)
+        g_elu = g_bas.create_group("electronic_large").create_group("unrolled_primitives")
+        g_elu.create_dataset("n_primitives", data=np.int32(n_prim_l))
+        if n_prim_l > 0:
+            g_elu.create_dataset("center_index", data=(p_ctr_l_1 - 1).astype(np.int32))
+            g_elu.create_dataset("lx", data=lmn_l[:, 0].astype(np.int32))
+            g_elu.create_dataset("ly", data=lmn_l[:, 1].astype(np.int32))
+            g_elu.create_dataset("lz", data=lmn_l[:, 2].astype(np.int32))
+            g_elu.create_dataset("exponents", data=p_exp_l.astype(np.float64))
+
+        if n_prim_s > 0:
+            g_esu = g_bas.create_group("electronic_small").create_group("unrolled_primitives")
+            g_esu.create_dataset("n_primitives", data=np.int32(n_prim_s))
+            g_esu.create_dataset("center_index", data=(p_ctr_s_1 - 1).astype(np.int32))
+            g_esu.create_dataset("lx", data=lmn_s[:, 0].astype(np.int32))
+            g_esu.create_dataset("ly", data=lmn_s[:, 1].astype(np.int32))
+            g_esu.create_dataset("lz", data=lmn_s[:, 2].astype(np.int32))
+            g_esu.create_dataset("exponents", data=p_exp_s.astype(np.float64))
+
+        # 4. /orbitals
+        g_orb.create_dataset("mo_count", data=np.int32(n_occ))
+        if n_occ > 0:
+            no_occ = np.fromstring(block_map["Molecular Orbital Occupation Numbers"], sep=" ", dtype=np.float64)
+            no_ene = (
+                np.fromstring(block_map["Molecular Orbital Energies"], sep=" ", dtype=np.float64)
+                if "Molecular Orbital Energies" in block_map
+                else np.zeros(n_occ, dtype=np.float64)
+            )
+            sp_types = (
+                [ln.strip() for ln in block_map["Molecular Orbital Spin Types"].splitlines() if ln.strip()]
+                if "Molecular Orbital Spin Types" in block_map
+                else ["Alpha and Beta"] * n_occ
+            )
+            mo_c = _parse_mo_coef_blocks(block_map["Molecular Orbital Primitive Coefficients"], n_occ, n_prim_l)
+            g_orb.create_dataset("occupations", data=no_occ)
+            g_orb.create_dataset("energies_hartree", data=no_ene)
+            _put_h5_str_array(g_orb, "spin_types", sp_types, min_len=16)
+            g_orb.create_dataset("prim_coeffs_re", data=mo_c)
+        if n_ext_mo > 0 and "Extended MO Primitive Coefficients" in block_map:
+            ext_c = _parse_mo_coef_blocks(block_map["Extended MO Primitive Coefficients"], n_ext_mo, n_prim_l)
+            g_orb.create_dataset("extended_mo_count", data=np.int32(n_ext_mo))
+            g_orb.create_dataset("extended_prim_coeffs_re", data=ext_c)
+
+        if has_rel:
+            n_kp = int(rel_map["Kramers Pair Spinor Count"].strip())
+            n_spinors = int(rel_map["Kramers Spinor Count"].strip()) if "Kramers Spinor Count" in rel_map else (2 * n_kp)
+            g_orb.create_dataset("n_spinors", data=np.int32(n_spinors))
+            g_orb.create_dataset("n_kramers_pairs", data=np.int32(n_kp))
+
+            if "Kramers Spinor Quaternion Coefficients" in rel_map:
+                pairs = re.findall(
+                    r"<Kramers Pair>\s*(.*?)\s*</Kramers Pair>",
+                    rel_map["Kramers Spinor Quaternion Coefficients"],
+                    re.DOTALL,
+                )
+                gkq = g_orb.create_group("kramers_quaternion")
+                p_idx0 = np.zeros(n_kp, dtype=np.int32)
+                p_ene = np.zeros(n_kp, dtype=np.float64)
+                p_occ = np.zeros(n_kp, dtype=np.float64)
+                p_cls = np.zeros(n_kp, dtype=np.int32)
+                ql = np.zeros((n_kp, n_prim_l, 4), dtype=np.float64)
+                qs = np.zeros((n_kp, n_prim_s, 4), dtype=np.float64) if n_prim_s > 0 else None
+                for pi, pblk in enumerate(pairs):
+                    ht = pblk.splitlines()[0].split()
+                    p_idx0[pi] = int(ht[0]) - 1
+                    p_ene[pi] = _float_or_nan(ht[1])
+                    p_occ[pi] = float(ht[2])
+                    p_cls[pi] = int(ht[3]) if len(ht) > 3 else 0
+                    sub = dict(_extract_top_tags(pblk))
+                    ql[pi] = np.fromstring(sub["Large Quaternion Q0 Q1 Q2 Q3"], sep=" ", dtype=np.float64).reshape(n_prim_l, 4)
+                    if n_prim_s > 0 and qs is not None:
+                        qs[pi] = np.fromstring(sub["Small Quaternion Q0 Q1 Q2 Q3"], sep=" ", dtype=np.float64).reshape(n_prim_s, 4)
+                gkq.create_dataset("pair_index", data=p_idx0)
+                gkq.create_dataset("energies_hartree", data=p_ene)
+                gkq.create_dataset("occupations", data=p_occ)
+                gkq.create_dataset("shell_class", data=p_cls)
+                gkq.create_dataset("large_q0123", data=ql)
+                if qs is not None:
+                    gkq.create_dataset("small_q0123", data=qs)
+
+            if "Quaternion Kramers Spinor Basis" in rel_map:
+                sp_body = rel_map["Quaternion Kramers Spinor Basis"]
+                sp_parts = re.split(r"<Spinor Number>\s*\d+\s*</Spinor Number>", sp_body)[1:]
+                n_sp_b = len(sp_parts)
+                gsp = g_orb.create_group("spinor_basis")
+                s_pair0 = np.zeros(n_sp_b, dtype=np.int32)
+                s_bar = np.zeros(n_sp_b, dtype=np.int32)
+                s_ene = np.zeros(n_sp_b, dtype=np.float64)
+                s_occ = np.zeros(n_sp_b, dtype=np.float64)
+                s_cls = np.zeros(n_sp_b, dtype=np.int32)
+                sl = np.zeros((n_sp_b, n_prim_l, 4), dtype=np.float64)
+                ss = np.zeros((n_sp_b, n_prim_s, 4), dtype=np.float64) if n_prim_s > 0 else None
+                for si, sblk in enumerate(sp_parts):
+                    slines = [ln for ln in sblk.splitlines() if ln.strip()]
+                    ht = slines[0].split()
+                    s_pair0[si] = int(ht[0]) - 1
+                    s_bar[si] = int(ht[1])
+                    s_ene[si] = _float_or_nan(ht[2])
+                    s_occ[si] = float(ht[3])
+                    s_cls[si] = int(ht[4])
+                    sub = dict(_extract_top_tags(sblk))
+                    sl[si] = np.fromstring(sub["Large Spinor AlphaRe AlphaIm BetaRe BetaIm"], sep=" ", dtype=np.float64).reshape(n_prim_l, 4)
+                    if n_prim_s > 0 and ss is not None:
+                        ss[si] = np.fromstring(sub["Small Spinor AlphaRe AlphaIm BetaRe BetaIm"], sep=" ", dtype=np.float64).reshape(n_prim_s, 4)
+                gsp.create_dataset("pair_index", data=s_pair0)
+                gsp.create_dataset("kramers_partner", data=s_bar)
+                gsp.create_dataset("energies_hartree", data=s_ene)
+                gsp.create_dataset("occupations", data=s_occ)
+                gsp.create_dataset("shell_class", data=s_cls)
+                gsp.create_dataset("large_alpha_beta_re_im", data=sl)
+                if ss is not None:
+                    gsp.create_dataset("small_alpha_beta_re_im", data=ss)
+
+        # 5. /rdm
+        if "State Ensemble Metadata" in block_map:
+            slines = [ln.strip() for ln in block_map["State Ensemble Metadata"].splitlines() if ln.strip()]
+            n_st = int(slines[0])
+            gens = g_rdm.create_group("state_ensemble")
+            gens.create_dataset("state_count", data=np.int32(n_st))
+            s_idx, s_mult, s_irr, s_wt, s_ene, s_lbl = [], [], [], [], [], []
+            for ln in slines[1 : 1 + n_st]:
+                toks = ln.split(None, 5)
+                s_idx.append(int(toks[0]) - 1)
+                s_mult.append(int(toks[1]))
+                s_irr.append(int(toks[2]))
+                s_wt.append(float(toks[3]))
+                s_ene.append(float(toks[4]))
+                s_lbl.append(toks[5])
+            gens.create_dataset("state_index", data=np.asarray(s_idx, dtype=np.int32))
+            gens.create_dataset("multiplicity", data=np.asarray(s_mult, dtype=np.int32))
+            gens.create_dataset("irrep", data=np.asarray(s_irr, dtype=np.int32))
+            gens.create_dataset("weight", data=np.asarray(s_wt, dtype=np.float64))
+            gens.create_dataset("energy_hartree", data=np.asarray(s_ene, dtype=np.float64))
+            _put_h5_str_array(gens, "label", s_lbl, min_len=64)
+
+        if "State Specific 1-RDMs" in block_map:
+            rblocks = re.findall(r"<RDM Block>\s*(.*?)\s*</RDM Block>", block_map["State Specific 1-RDMs"], re.DOTALL)
+            gss = g_rdm.create_group("state_specific_1rdm")
+            dim_1 = n_ext_mo if n_ext_mo > 0 else n_occ
+            gss.create_dataset("block_count", data=np.int32(len(rblocks)))
+            gss.create_dataset("dimension", data=np.int32(dim_1))
+            r_st, r_kind, r_mats = [], [], []
+            for blk in rblocks:
+                blines = [ln for ln in blk.splitlines() if ln.strip()]
+                hdr = blines[0].split()
+                r_st.append(int(hdr[0]) - 1)
+                r_kind.append(hdr[1])
+                r_mats.append(np.fromstring(" ".join(blines[1:]), sep=" ", dtype=np.float64).reshape(dim_1, dim_1))
+            gss.create_dataset("state_index", data=np.asarray(r_st, dtype=np.int32))
+            _put_h5_str_array(gss, "kind", r_kind, min_len=32)
+            gss.create_dataset("matrices", data=np.stack(r_mats, axis=0))
+
+        if "Active 2-RDMs" in block_map:
+            body_a2 = block_map["Active 2-RDMs"]
+            b_blocks = re.findall(r"<2RDM Block>\s*(.*?)\s*</2RDM Block>", body_a2, re.DOTALL)
+            pre = re.split(r"<2RDM Block>", body_a2, maxsplit=1)[0]
+            pre_ints = np.fromstring(pre, sep=" ", dtype=np.int32)
+            n_act = int(pre_ints[0])
+            act_idx0 = (pre_ints[1 : 1 + n_act] - 1).astype(np.int32)
+            ga2 = g_rdm.create_group("active_2rdm")
+            ga2.create_dataset("n_active", data=np.int32(n_act))
+            ga2.create_dataset("active_mo_indices", data=act_idx0)
+            a2_st, a2_tens = [], []
+            for blk in b_blocks:
+                blines = [ln for ln in blk.splitlines() if ln.strip()]
+                a2_st.append(int(blines[0].strip()) - 1)
+                a2_tens.append(np.fromstring(" ".join(blines[1:]), sep=" ", dtype=np.float64))
+            ga2.create_dataset("block_count", data=np.int32(len(b_blocks)))
+            ga2.create_dataset("state_index", data=np.asarray(a2_st, dtype=np.int32))
+            ga2.create_dataset("tensors", data=np.stack(a2_tens, axis=0))
+
+        if has_rel:
+            if "KR-SA-GASSCF Convergence" in rel_map:
+                clines = [ln.strip() for ln in rel_map["KR-SA-GASSCF Convergence"].splitlines() if ln.strip()]
+                gconv = g_rdm.create_group("kr_sa_gasscf")
+                _put_h5_str_scalar(gconv, "status", clines[0])
+                _put_h5_str_scalar(gconv, "detail", " ".join(clines[1:]) if len(clines) > 1 else clines[0])
+            if "GAS Subspace Specification" in rel_map:
+                glines = [ln.strip() for ln in rel_map["GAS Subspace Specification"].splitlines() if ln.strip()]
+                hdr = np.asarray([int(x) for x in glines[0].split()], dtype=np.int32)
+                tbl = np.asarray([[int(x) for x in ln.split()] for ln in glines[1:]], dtype=np.int32)
+                ggas = g_rdm.create_group("gas_subspace")
+                ggas.create_dataset("header", data=hdr)
+                ggas.create_dataset("table", data=tbl)
+            for ptag, dname in (
+                ("CCSDG Density Provenance", "ccsdg_density_provenance"),
+                ("CCSDG Density Basis Order", "ccsdg_density_basis_order"),
+                ("KRMC Natural Spinor Density Provenance", "krmc_natural_provenance"),
+                ("KRCI GASCIP Density Provenance", "krci_gascip_provenance"),
+                ("MP2 Unrelaxed Density Provenance", "mp2_unrelaxed_provenance"),
+                ("X2C Picture Change Density", "x2c_picture_change_density"),
+            ):
+                if ptag in rel_map:
+                    _put_h5_str_array(
+                        g_rdm, dname, [ln.strip() for ln in rel_map[ptag].splitlines() if ln.strip()]
+                    )
+            if "Kramers State Specific Spinor 1-RDMs" in rel_map:
+                kblks = re.findall(r"<KRDM Block>\s*(.*?)\s*</KRDM Block>", rel_map["Kramers State Specific Spinor 1-RDMs"], re.DOTALL)
+                gk1 = g_rdm.create_group("kramers_1rdm")
+                gk1.create_dataset("block_count", data=np.int32(len(kblks)))
+                k_st, k_kind, k_dim, k_re, k_im = [], [], [], [], []
+                for blk in kblks:
+                    hdr = [ln for ln in blk.splitlines() if ln.strip()][0].split()
+                    n_sp_r = int(hdr[2])
+                    k_st.append(int(hdr[0]) - 1)
+                    k_kind.append(hdr[1])
+                    k_dim.append(n_sp_r)
+                    sub = dict(_extract_top_tags(blk))
+                    k_re.append(np.fromstring(sub["Real Part"], sep=" ", dtype=np.float64).reshape(n_sp_r, n_sp_r))
+                    k_im.append(np.fromstring(sub["Imag Part"], sep=" ", dtype=np.float64).reshape(n_sp_r, n_sp_r))
+                gk1.create_dataset("state_index", data=np.asarray(k_st, dtype=np.int32))
+                _put_h5_str_array(gk1, "kind", k_kind, min_len=64)
+                gk1.create_dataset("dimension", data=np.asarray(k_dim, dtype=np.int32))
+                gk1.create_dataset("re", data=np.stack(k_re, axis=0))
+                gk1.create_dataset("im", data=np.stack(k_im, axis=0))
+            if "Kramers Transition Spinor 1-RDMs" in rel_map:
+                tblks = re.findall(r"<KTDM Block>\s*(.*?)\s*</KTDM Block>", rel_map["Kramers Transition Spinor 1-RDMs"], re.DOTALL)
+                gkt = g_rdm.create_group("kramers_transition_1rdm")
+                gkt.create_dataset("block_count", data=np.int32(len(tblks)))
+                t_bra, t_ket, t_re, t_im = [], [], [], []
+                n_sp_t = 0
+                for blk in tblks:
+                    hdr = [ln for ln in blk.splitlines() if ln.strip()][0].split()
+                    n_sp_t = int(hdr[2])
+                    t_bra.append(int(hdr[0]) - 1)
+                    t_ket.append(int(hdr[1]) - 1)
+                    sub = dict(_extract_top_tags(blk))
+                    t_re.append(np.fromstring(sub["Real Part"], sep=" ", dtype=np.float64).reshape(n_sp_t, n_sp_t))
+                    t_im.append(np.fromstring(sub["Imag Part"], sep=" ", dtype=np.float64).reshape(n_sp_t, n_sp_t))
+                gkt.create_dataset("bra_state", data=np.asarray(t_bra, dtype=np.int32))
+                gkt.create_dataset("ket_state", data=np.asarray(t_ket, dtype=np.int32))
+                gkt.create_dataset("dimension", data=np.int32(n_sp_t))
+                gkt.create_dataset("re", data=np.stack(t_re, axis=0))
+                gkt.create_dataset("im", data=np.stack(t_im, axis=0))
+            if "Kramers State Specific Active 2-RDMs" in rel_map:
+                k2body = rel_map["Kramers State Specific Active 2-RDMs"]
+                hdr_line = [ln.strip() for ln in k2body.splitlines() if ln.strip()][0]
+                hdr_ints = np.asarray([int(x) for x in hdr_line.split()], dtype=np.int32)
+                map_m = re.search(r"<Active Spinor Map>\s*(.*?)\s*</Active Spinor Map>", k2body, re.DOTALL)
+                amap0 = (np.fromstring(map_m.group(1), sep=" ", dtype=np.int32) - 1).astype(np.int32)
+                k2blks = re.findall(r"<K2RDM Block>\s*(.*?)\s*</K2RDM Block>", k2body, re.DOTALL)
+                k2_st, k2_kind, k2_re, k2_im = [], [], [], []
+                for blk in k2blks:
+                    bhdr = [ln for ln in blk.splitlines() if ln.strip()][0].split()
+                    k2_st.append(int(bhdr[0]) - 1)
+                    k2_kind.append(bhdr[1])
+                    sub = dict(_extract_top_tags(blk))
+                    k2_re.append(np.fromstring(sub["Real Part"], sep=" ", dtype=np.float64))
+                    k2_im.append(np.fromstring(sub["Imag Part"], sep=" ", dtype=np.float64))
+                gk2 = g_rdm.create_group("kramers_active_2rdm")
+                gk2.create_dataset("header", data=hdr_ints)
+                gk2.create_dataset("active_spinor_map", data=amap0)
+                gk2.create_dataset("state_index", data=np.asarray(k2_st, dtype=np.int32))
+                _put_h5_str_array(gk2, "kind", k2_kind, min_len=64)
+                gk2.create_dataset("re", data=np.stack(k2_re, axis=0))
+                gk2.create_dataset("im", data=np.stack(k2_im, axis=0))
+
+        # 6. /fields
+        ext_ef = np.zeros(3, dtype=np.float64)
+        ext_bf = np.zeros(3, dtype=np.float64)
+        vec_pot = np.zeros(3, dtype=np.float64)
+        if "External Electromagnetic Fields" in block_map:
+            eb = np.fromstring(block_map["External Electromagnetic Fields"], sep=" ", dtype=np.float64).reshape(4, 3)
+            ext_ef = eb[0]
+            ext_bf = eb[2]
+        g_fld.create_dataset("has_ext_field_frame", data=np.int32(0))
+        g_fld.create_dataset("ext_efield_au", data=ext_ef)
+        g_fld.create_dataset("ext_bfield_au", data=ext_bf)
+        if "Field Gauge Origin" in block_map:
+            g_fld.create_dataset(
+                "gauge_origin_bohr",
+                data=np.fromstring(block_map["Field Gauge Origin"], sep=" ", dtype=np.float64),
+            )
+        if "External Vector Potential" in block_map:
+            vec_pot = np.fromstring(block_map["External Vector Potential"], sep=" ", dtype=np.float64)
+            g_fld.create_dataset("vector_potential_au", data=vec_pot)
+        giao = int(block_map["London GIAO Flag"].strip()) if "London GIAO Flag" in block_map else 0
+        g_fld.create_dataset("london_giao", data=np.int32(giao))
+        if "Frequency Dependent Electromagnetic Fields" in block_map:
+            em_blocks = re.findall(
+                r"<EM Mode>\s*(.*?)\s*</EM Mode>",
+                block_map["Frequency Dependent Electromagnetic Fields"],
+                re.DOTALL,
+            )
+            gem = g_fld.create_group("pulse_modes")
+            nm = len(em_blocks)
+            gem.create_dataset("mode_count", data=np.int32(nm))
+            env = np.zeros(nm, dtype=np.int32)
+            params = np.zeros((nm, 5), dtype=np.float64)
+            e_re = np.zeros((nm, 3), dtype=np.float64)
+            e_im = np.zeros((nm, 3), dtype=np.float64)
+            b_re = np.zeros((nm, 3), dtype=np.float64)
+            b_im = np.zeros((nm, 3), dtype=np.float64)
+            a_re = np.zeros((nm, 3), dtype=np.float64)
+            a_im = np.zeros((nm, 3), dtype=np.float64)
+            for idx_m, blk in enumerate(em_blocks):
+                mlines = [ln.strip() for ln in blk.splitlines() if ln.strip()]
+                p0 = mlines[0].split()
+                env[idx_m] = 0 if p0[0].upper() == "MONOCHROMATIC" and abs(float(p0[1])) <= 1e-14 else 1
+                params[idx_m, :] = [float(x) for x in p0[1:6]]
+                rows3 = [[float(x) for x in mlines[1 + r].split()[:6]] for r in range(3)]
+                e_re[idx_m, :] = [rows3[r][0] for r in range(3)]
+                e_im[idx_m, :] = [rows3[r][1] for r in range(3)]
+                b_re[idx_m, :] = [rows3[r][2] for r in range(3)]
+                b_im[idx_m, :] = [rows3[r][3] for r in range(3)]
+                a_re[idx_m, :] = [rows3[r][4] for r in range(3)]
+                a_im[idx_m, :] = [rows3[r][5] for r in range(3)]
+            gem.create_dataset("envelope", data=env)
+            gem.create_dataset("params", data=params)
+            gem.create_dataset("e_re", data=e_re)
+            gem.create_dataset("e_im", data=e_im)
+            gem.create_dataset("b_re", data=b_re)
+            gem.create_dataset("b_im", data=b_im)
+            gem.create_dataset("a_re", data=a_re)
+            gem.create_dataset("a_im", data=a_im)
+
+        # 7. /multicomponent
+        g_mc.create_dataset("n_species", data=np.int32(0))
+
+        # 8. /integrals
+        g_int.create_dataset("has_integrals", data=np.int32(1))
+        _put_h5_str_scalar(g_int, "basis_space", "unrolled_primitives")
+        g_int.create_dataset("n_basis", data=np.int32(n_prim_l))
+        _put_h5_str_scalar(g_int, "eri_notation", "chemist_pq_rs")
+        _put_h5_str_scalar(g_int, "provider", "DIRAC")
+        g_int.create_dataset("core_energy_hartree", data=np.float64(vnn_val))
+        g_i1e = g_int.create_group("one_electron")
+        if n_prim_l > 0:
+            g_i1e.create_dataset("overlap", data=smat_l_arr)
+        g_irel = g_int.create_group("relativistic")
+        if n_prim_l > 0:
+            g_irel.create_dataset("overlap_large", data=smat_l_arr)
+        if n_prim_s > 0:
+            g_irel.create_dataset("overlap_small", data=smat_s_arr)
+
+        # 9. /approx_density
+        g_approx.create_dataset("present", data=np.int32(0))
+
+        # 10. /aim
+        _put_h5_str_scalar(g_qt, "status", "pending")
+        g_qt.create_dataset("has_topology", data=np.int32(0))
+        g_qt.create_dataset("has_basins", data=np.int32(0))
+        g_qt.create_dataset("has_iqa", data=np.int32(0))
+
+        # 11. /metadata
+        _put_h5_str_scalar(g_meta, "producer", "DIRAC")
+        _put_h5_str_scalar(g_meta, "format_version", "1.0.0")
+        _put_h5_str_scalar(g_meta, "wfx_source_tag", source_tag)
+
+        # 12. /trajectory (empty placeholder group)
+        _ = g_traj
+
+        # 13. /response
+        if has_rel:
+            if "Relativistic Density Invariants Summary" in rel_map:
+                ginv = g_resp.create_group("density_invariants")
+                for ln in rel_map["Relativistic Density Invariants Summary"].splitlines():
+                    toks = ln.split()
+                    if len(toks) == 2:
+                        ginv.create_dataset(toks[0], data=np.float64(float(toks[1])))
+            if "Relativistic Response Properties" in rel_map:
+                for rsp_tag, rsp_body in _extract_top_tags(rel_map["Relativistic Response Properties"]):
+                    if rsp_tag == "Magnetic Gauge Metadata":
+                        gmg = g_resp.create_group("magnetic_gauge")
+                        for ln in rsp_body.splitlines():
+                            toks = ln.split()
+                            if not toks:
+                                continue
+                            if toks[0] == "LONDON_GIAO":
+                                gmg.create_dataset("LONDON_GIAO", data=np.int32(int(toks[1])))
+                            elif toks[0] == "GAGORG":
+                                gmg.create_dataset("GAGORG_SET", data=np.int32(int(toks[1])))
+                                gmg.create_dataset("GAGORG", data=np.asarray([float(x) for x in toks[2:5]], dtype=np.float64))
+                    elif rsp_tag == "Linear Response Frequencies":
+                        flines = [ln.strip() for ln in rsp_body.splitlines() if ln.strip()]
+                        f0 = flines[0].split()
+                        nfr = int(f0[0])
+                        gfr = g_resp.create_group("linear_response_frequencies")
+                        gfr.create_dataset("frequency_count", data=np.int32(nfr))
+                        gfr.create_dataset("imaginary_flag", data=np.int32(int(f0[1])))
+                        gfr.create_dataset("damping", data=np.float64(float(f0[2])))
+                        freqs = np.asarray([float(ln.split()[1]) for ln in flines[1 : 1 + nfr]], dtype=np.float64)
+                        gfr.create_dataset("frequencies", data=freqs)
+                    else:
+                        sub_name = re.sub(r"[^A-Za-z0-9_]+", "_", rsp_tag.strip().lower()).strip("_")
+                        _write_generic_block(g_resp, sub_name, rsp_body)
+
+        # 14. /wfx_passthrough (store non-canonical text tags verbatim for lossless --to-wfx)
+        if "State Interaction Matrix Elements" in block_map:
+            _put_h5_str_scalar(g_pass, "state_interaction_matrix_elements", block_map["State Interaction Matrix Elements"])
+        if has_rel and "Relativistic Response Properties" in rel_map:
+            _put_h5_str_scalar(g_pass, "relativistic_response_properties_wfx", rel_map["Relativistic Response Properties"])
+
+    if mol_id is None:
+        os.replace(write_target, h5_p)
+
+
+write_wfx_hdf5_mirror = write_aimh5_from_wfx
+
+
+def export_aimh5_to_wfx(
+    h5_path: Union[str, Path],
+    wfx_path: Union[str, Path],
+    mol_id: Optional[str] = None,
+) -> None:
+    """Reconstruct a AIM-WFX-3.0 / PGA-WFX-2.0 .wfx file from an AIM HDF5 (.h5 / .aimh5) container."""
+    lines: List[str] = []
+    w = lines.append
+
+    def _emit_ints(tag: str, arr: Sequence[int]) -> None:
+        w(f"<{tag}>")
+        vals = [int(v) for v in arr]
+        for i in range(0, len(vals), 5):
+            w(" ".join(f"{v:10d}" for v in vals[i : i + 5]))
+        w(f"</{tag}>")
+
+    def _emit_lxyz(tag: str, lx: np.ndarray, ly: np.ndarray, lz: np.ndarray) -> None:
+        w(f"<{tag}>")
+        for a, b, c in zip(lx, ly, lz):
+            w(f" {int(a)} {int(b)} {int(c)}")
+        w(f"</{tag}>")
+
+    def _emit_reals(tag: str, arr: np.ndarray) -> None:
+        w(f"<{tag}>")
+        w(fmt_floats_5(np.asarray(arr, dtype=np.float64).ravel()))
+        w(f"</{tag}>")
+
+    with h5py.File(h5_path, "r") as hf:
+        root = _open_aimh5_mol_root_ro(hf, mol_id)
+        idx_base = int(root.attrs.get("index_base", 0))
+        shift = 1 if idx_base == 0 else 0
+
+        geom = root["geometry"]
+        sys_g = root["system"]
+        bas = root["basis"]
+        orb = root["orbitals"]
+        rdm = root["rdm"]
+        fld = root["fields"]
+        resp = root["response"]
+        pas = root["wfx_passthrough"]
+
+        n_atoms = int(geom["n_atoms"][()])
+        z_chg = np.asarray(geom["nuclear_charges"][:], dtype=np.float64)
+        atnum = np.asarray(geom["atomic_numbers"][:], dtype=np.float64) if "atomic_numbers" in geom else np.rint(z_chg)
+        coords = np.asarray(geom["coordinates_bohr"][:], dtype=np.float64).reshape(n_atoms, 3)
+        n_names = _decode_h5_str_array(geom["nuclear_names"][:]) if "nuclear_names" in geom else [f"A{i+1}" for i in range(n_atoms)]
+
+        elu = bas["electronic_large/unrolled_primitives"]
+        n_prim_l = int(elu["n_primitives"][()])
+        ctr_l_1 = np.asarray(elu["center_index"][:], dtype=np.int64) + shift
+        lx_l = np.asarray(elu["lx"][:], dtype=np.int64)
+        ly_l = np.asarray(elu["ly"][:], dtype=np.int64)
+        lz_l = np.asarray(elu["lz"][:], dtype=np.int64)
+        exp_l = np.asarray(elu["exponents"][:], dtype=np.float64)
+        ptyp_l = np.asarray([LMN_TO_WFX_TYPE.get((int(a), int(b), int(c)), 1) for a, b, c in zip(lx_l, ly_l, lz_l)], dtype=np.int64)
+
+        mo_cnt = int(orb["mo_count"][()]) if "mo_count" in orb else 0
+        has_rel = int(sys_g["is_four_component"][()]) != 0 or "spinor_basis" in orb or "kramers_quaternion" in orb
+
+        w("<Title>")
+        w(f" {_decode_h5_str(sys_g['title'][()])}")
+        w("</Title>")
+        w("<Keywords>")
+        w(f" {_decode_h5_str(sys_g['keywords'][()]) if 'keywords' in sys_g else 'GTO'}")
+        w("</Keywords>")
+        w("<Number of Nuclei>")
+        w(f" {n_atoms}")
+        w("</Number of Nuclei>")
+        w("<Number of Primitives>")
+        w(f" {n_prim_l}")
+        w("</Number of Primitives>")
+        if mo_cnt > 0:
+            w("<Number of Occupied Molecular Orbitals>")
+            w(f" {mo_cnt}")
+            w("</Number of Occupied Molecular Orbitals>")
+        if "n_perturbations" in sys_g:
+            w("<Number of Perturbations>")
+            w(f" {int(sys_g['n_perturbations'][()])}")
+            w("</Number of Perturbations>")
+        w("<Net Charge>")
+        w(f" {float(sys_g['net_charge'][()]):22.15E}")
+        w("</Net Charge>")
+        w("<Number of Electrons>")
+        w(f" {int(round(float(sys_g['n_electrons'][()])))}")
+        w("</Number of Electrons>")
+        if "n_alpha_electrons" in sys_g:
+            w("<Number of Alpha Electrons>")
+            w(f" {int(sys_g['n_alpha_electrons'][()])}")
+            w("</Number of Alpha Electrons>")
+        if "n_beta_electrons" in sys_g:
+            w("<Number of Beta Electrons>")
+            w(f" {int(sys_g['n_beta_electrons'][()])}")
+            w("</Number of Beta Electrons>")
+        if "multiplicity" in sys_g:
+            w("<Electronic Spin Multiplicity>")
+            w(f" {int(sys_g['multiplicity'][()])}")
+            w("</Electronic Spin Multiplicity>")
+        w("<Model>")
+        w(f" {_decode_h5_str(sys_g['model'][()]) if 'model' in sys_g else 'Unknown'}")
+        w("</Model>")
+        w("<Nuclear Names>")
+        for nm in n_names:
+            w(f" {nm}")
+        w("</Nuclear Names>")
+        _emit_ints("Atomic Numbers", [int(round(v)) for v in atnum])
+        _emit_reals("Nuclear Charges", z_chg)
+        w("<Nuclear Cartesian Coordinates>")
+        for row in coords:
+            w(f" {row[0]:22.15E} {row[1]:22.15E} {row[2]:22.15E}")
+        w("</Nuclear Cartesian Coordinates>")
+
+        _emit_ints("Primitive Centers", ctr_l_1)
+        _emit_ints("Primitive Types", ptyp_l)
+        _emit_reals("Primitive Exponents", exp_l)
+
+        if mo_cnt > 0:
+            _emit_reals("Molecular Orbital Occupation Numbers", orb["occupations"][:])
+            if "energies_hartree" in orb:
+                _emit_reals("Molecular Orbital Energies", orb["energies_hartree"][:])
+            if "spin_types" in orb:
+                w("<Molecular Orbital Spin Types>")
+                for st in _decode_h5_str_array(orb["spin_types"][:]):
+                    w(f" {st}")
+                w("</Molecular Orbital Spin Types>")
+            c_no = np.asarray(orb["prim_coeffs_re"][:], dtype=np.float64).reshape(mo_cnt, n_prim_l)
+            w("<Molecular Orbital Primitive Coefficients>")
+            for im in range(mo_cnt):
+                w("<MO Number>")
+                w(f" {im + 1}")
+                w("</MO Number>")
+                w(fmt_floats_5(c_no[im]))
+            w("</Molecular Orbital Primitive Coefficients>")
+
+        if "energy_hartree" in sys_g:
+            w("<Energy = T + Vne + Vee + Vnn>")
+            w(f" {float(sys_g['energy_hartree'][()]):22.15E}")
+            w("</Energy = T + Vne + Vee + Vnn>")
+        if "virial_ratio" in sys_g:
+            w("<Virial Ratio (-V/T)>")
+            w(f" {float(sys_g['virial_ratio'][()]):22.15E}")
+            w("</Virial Ratio (-V/T)>")
+
+        pga_v = _decode_h5_str(sys_g["pga_extended_wfx_version"][()]) if "pga_extended_wfx_version" in sys_g else ("PGA-WFX-2.0  DIRAC" if has_rel else "")
+        aim_v = _decode_h5_str(sys_g["aim_extended_wfx_version"][()]) if "aim_extended_wfx_version" in sys_g else "AIM-WFX-3.0  DIRAC"
+        if pga_v:
+            w("<PGA Extended WFX Version>")
+            w(f" {pga_v}")
+            w("</PGA Extended WFX Version>")
+        elif aim_v:
+            w("<AIM Extended WFX Version>")
+            w(f" {aim_v}")
+            w("</AIM Extended WFX Version>")
+        _emit_lxyz("Primitive Exponents Lx Ly Lz", lx_l, ly_l, lz_l)
+
+        if "extended_mo_count" in orb and "extended_prim_coeffs_re" in orb:
+            n_ext = int(orb["extended_mo_count"][()])
+            c_ext = np.asarray(orb["extended_prim_coeffs_re"][:], dtype=np.float64).reshape(n_ext, n_prim_l)
+            w("<Extended MO Count>")
+            w(f" {n_ext}")
+            w("</Extended MO Count>")
+            w("<Extended MO Primitive Coefficients>")
+            for im in range(n_ext):
+                w("<MO Number>")
+                w(f" {im + 1}")
+                w("</MO Number>")
+                w(fmt_floats_5(c_ext[im]))
+            w("</Extended MO Primitive Coefficients>")
+
+        if "ext_efield_au" in fld and "ext_bfield_au" in fld:
+            ef = np.asarray(fld["ext_efield_au"][:], dtype=np.float64)
+            bf = np.asarray(fld["ext_bfield_au"][:], dtype=np.float64)
+            w("<External Electromagnetic Fields>")
+            w(f" {ef[0]:22.15E} {ef[1]:22.15E} {ef[2]:22.15E}")
+            w(" 0.000000000000000E+00 0.000000000000000E+00 0.000000000000000E+00")
+            w(f" {bf[0]:22.15E} {bf[1]:22.15E} {bf[2]:22.15E}")
+            w(" 0.000000000000000E+00 0.000000000000000E+00 0.000000000000000E+00")
+            w("</External Electromagnetic Fields>")
+        if "gauge_origin_bohr" in fld:
+            _emit_reals("Field Gauge Origin", fld["gauge_origin_bohr"][:])
+        if "vector_potential_au" in fld:
+            _emit_reals("External Vector Potential", fld["vector_potential_au"][:])
+        if "london_giao" in fld:
+            w("<London GIAO Flag>")
+            w(f" {int(fld['london_giao'][()])}")
+            w("</London GIAO Flag>")
+
+        if "state_ensemble" in rdm:
+            gens = rdm["state_ensemble"]
+            n_st = int(gens["state_count"][()])
+            w("<State Ensemble Metadata>")
+            w(f" {n_st}")
+            sidx = np.asarray(gens["state_index"][:], dtype=np.int64) + shift
+            smul = np.asarray(gens["multiplicity"][:], dtype=np.int64)
+            sirr = np.asarray(gens["irrep"][:], dtype=np.int64)
+            swt = np.asarray(gens["weight"][:], dtype=np.float64)
+            sene = np.asarray(gens["energy_hartree"][:], dtype=np.float64)
+            slbl = _decode_h5_str_array(gens["label"][:])
+            for i in range(n_st):
+                w(f" {int(sidx[i])} {int(smul[i])} {int(sirr[i])} {swt[i]:22.15E} {sene[i]:22.15E} {slbl[i]}")
+            w("</State Ensemble Metadata>")
+
+        if "state_specific_1rdm" in rdm:
+            gss = rdm["state_specific_1rdm"]
+            sidx = np.asarray(gss["state_index"][:], dtype=np.int64) + shift
+            sknd = _decode_h5_str_array(gss["kind"][:])
+            mats = np.asarray(gss["matrices"][:], dtype=np.float64)
+            w("<State Specific 1-RDMs>")
+            for i in range(len(sidx)):
+                w("<RDM Block>")
+                w(f" {int(sidx[i])}  {sknd[i]}")
+                w(fmt_floats_5(mats[i].ravel()))
+                w("</RDM Block>")
+            w("</State Specific 1-RDMs>")
+
+        if "state_interaction_matrix_elements" in pas:
+            w("<State Interaction Matrix Elements>")
+            w(_decode_h5_str(pas["state_interaction_matrix_elements"][()]))
+            w("</State Interaction Matrix Elements>")
+
+        if has_rel:
+            w("<Relativistic 4c and X2C Spinor Blocks>")
+            ham = _decode_h5_str(sys_g["relativistic_hamiltonian"][()]) if "relativistic_hamiltonian" in sys_g else "DIRAC-COULOMB"
+            c_au = float(sys_g["c_au"][()]) if "c_au" in sys_g else 137.035999084
+            w("<Relativistic Hamiltonian>")
+            w(f" {ham} {c_au:22.15E}")
+            w("</Relativistic Hamiltonian>")
+            w("<Nuclear Charge Distribution>")
+            w(f" {_decode_h5_str(geom['nuclear_charge_model'][()]) if 'nuclear_charge_model' in geom else 'POINT'}")
+            w("</Nuclear Charge Distribution>")
+            if "nuclear_gaussian_exponents" in geom:
+                _emit_reals("Nuclear Gaussian Exponents", geom["nuclear_gaussian_exponents"][:])
+            w("<Kramers Symmetry Mode>")
+            w(f" {_decode_h5_str(sys_g['kramers_symmetry_mode'][()]) if 'kramers_symmetry_mode' in sys_g else 'KR'}")
+            w("</Kramers Symmetry Mode>")
+
+            n_prim_s = 0
+            if "electronic_small/unrolled_primitives" in bas:
+                esu = bas["electronic_small/unrolled_primitives"]
+                n_prim_s = int(esu["n_primitives"][()])
+            w("<Small Component Primitive Count>")
+            w(f" {n_prim_s}")
+            w("</Small Component Primitive Count>")
+            if n_prim_s > 0:
+                ctr_s_1 = np.asarray(esu["center_index"][:], dtype=np.int64) + shift
+                lx_s = np.asarray(esu["lx"][:], dtype=np.int64)
+                ly_s = np.asarray(esu["ly"][:], dtype=np.int64)
+                lz_s = np.asarray(esu["lz"][:], dtype=np.int64)
+                exp_s = np.asarray(esu["exponents"][:], dtype=np.float64)
+                ptyp_s = np.asarray([LMN_TO_WFX_TYPE.get((int(a), int(b), int(c)), 1) for a, b, c in zip(lx_s, ly_s, lz_s)], dtype=np.int64)
+                _emit_ints("Small Component Primitive Centers", ctr_s_1)
+                _emit_ints("Small Component Primitive Types", ptyp_s)
+                _emit_reals("Small Component Primitive Exponents", exp_s)
+                _emit_lxyz("Small Component Primitive Exponents Lx Ly Lz", lx_s, ly_s, lz_s)
+
+            n_sp = int(orb["n_spinors"][()]) if "n_spinors" in orb else 0
+            n_kp = int(orb["n_kramers_pairs"][()]) if "n_kramers_pairs" in orb else (n_sp // 2)
+            w("<Kramers Spinor Count>")
+            w(f" {n_sp}")
+            w("</Kramers Spinor Count>")
+            w("<Kramers Pair Spinor Count>")
+            w(f" {n_kp}")
+            w("</Kramers Pair Spinor Count>")
+
+            if "kramers_quaternion" in orb:
+                gkq = orb["kramers_quaternion"]
+                p_idx = np.asarray(gkq["pair_index"][:], dtype=np.int64) + shift
+                p_ene = np.asarray(gkq["energies_hartree"][:], dtype=np.float64)
+                p_occ = np.asarray(gkq["occupations"][:], dtype=np.float64)
+                p_cls = np.asarray(gkq["shell_class"][:], dtype=np.int64) if "shell_class" in gkq else np.zeros(n_kp, dtype=np.int64)
+                ql = np.asarray(gkq["large_q0123"][:], dtype=np.float64).reshape(n_kp, n_prim_l, 4)
+                qs = np.asarray(gkq["small_q0123"][:], dtype=np.float64).reshape(n_kp, n_prim_s, 4) if (n_prim_s > 0 and "small_q0123" in gkq) else None
+                w("<Kramers Spinor Quaternion Coefficients>")
+                for p in range(n_kp):
+                    w("<Kramers Pair>")
+                    e_txt = "UNAVAILABLE" if math.isnan(p_ene[p]) else f"{p_ene[p]:22.15E}"
+                    w(f" {int(p_idx[p])} {e_txt} {p_occ[p]:22.15E} {int(p_cls[p])}")
+                    w("<Large Quaternion Q0 Q1 Q2 Q3>")
+                    for row in ql[p]:
+                        w(f" {row[0]:22.15E} {row[1]:22.15E} {row[2]:22.15E} {row[3]:22.15E}")
+                    w("</Large Quaternion Q0 Q1 Q2 Q3>")
+                    if qs is not None:
+                        w("<Small Quaternion Q0 Q1 Q2 Q3>")
+                        for row in qs[p]:
+                            w(f" {row[0]:22.15E} {row[1]:22.15E} {row[2]:22.15E} {row[3]:22.15E}")
+                        w("</Small Quaternion Q0 Q1 Q2 Q3>")
+                    w("</Kramers Pair>")
+                w("</Kramers Spinor Quaternion Coefficients>")
+
+            if "spinor_basis" in orb:
+                gsp = orb["spinor_basis"]
+                s_pi = np.asarray(gsp["pair_index"][:], dtype=np.int64) + shift
+                s_kp = np.asarray(gsp["kramers_partner"][:], dtype=np.int64)
+                s_en = np.asarray(gsp["energies_hartree"][:], dtype=np.float64)
+                s_oc = np.asarray(gsp["occupations"][:], dtype=np.float64)
+                s_cl = np.asarray(gsp["shell_class"][:], dtype=np.int64)
+                sl = np.asarray(gsp["large_alpha_beta_re_im"][:], dtype=np.float64).reshape(n_sp, n_prim_l, 4)
+                ss = np.asarray(gsp["small_alpha_beta_re_im"][:], dtype=np.float64).reshape(n_sp, n_prim_s, 4) if (n_prim_s > 0 and "small_alpha_beta_re_im" in gsp) else None
+                w("<Quaternion Kramers Spinor Basis>")
+                for s in range(n_sp):
+                    w("<Spinor Number>")
+                    w(f" {s + 1}")
+                    w("</Spinor Number>")
+                    e_txt = "UNAVAILABLE" if math.isnan(s_en[s]) else f"{s_en[s]:22.15E}"
+                    w(f" {int(s_pi[s])} {int(s_kp[s]):+d} {e_txt} {s_oc[s]:22.15E} {int(s_cl[s])}")
+                    w("<Large Spinor AlphaRe AlphaIm BetaRe BetaIm>")
+                    for row in sl[s]:
+                        w(f" {row[0]:22.15E} {row[1]:22.15E} {row[2]:22.15E} {row[3]:22.15E}")
+                    w("</Large Spinor AlphaRe AlphaIm BetaRe BetaIm>")
+                    if ss is not None:
+                        w("<Small Spinor AlphaRe AlphaIm BetaRe BetaIm>")
+                        for row in ss[s]:
+                            w(f" {row[0]:22.15E} {row[1]:22.15E} {row[2]:22.15E} {row[3]:22.15E}")
+                        w("</Small Spinor AlphaRe AlphaIm BetaRe BetaIm>")
+                w("</Quaternion Kramers Spinor Basis>")
+
+            if "kramers_1rdm" in rdm:
+                gk1 = rdm["kramers_1rdm"]
+                kst = np.asarray(gk1["state_index"][:], dtype=np.int64) + shift
+                kkd = _decode_h5_str_array(gk1["kind"][:])
+                kdm = np.asarray(gk1["dimension"][:], dtype=np.int64)
+                kre = np.asarray(gk1["re"][:], dtype=np.float64)
+                kim = np.asarray(gk1["im"][:], dtype=np.float64)
+                w("<Kramers State Specific Spinor 1-RDMs>")
+                for b in range(len(kst)):
+                    d = int(kdm[b])
+                    w("<KRDM Block>")
+                    w(f" {int(kst[b])}  {kkd[b]}  {d}")
+                    _emit_reals("Real Part", kre[b].reshape(d, d))
+                    _emit_reals("Imag Part", kim[b].reshape(d, d))
+                    w("</KRDM Block>")
+                w("</Kramers State Specific Spinor 1-RDMs>")
+
+            if "density_invariants" in resp:
+                w("<Relativistic Density Invariants Summary>")
+                for k, ds in resp["density_invariants"].items():
+                    w(f" {k} {float(ds[()]):22.15E}")
+                w("</Relativistic Density Invariants Summary>")
+
+            w("<Relativistic Response Properties>")
+            if "relativistic_response_properties_wfx" in pas:
+                w(_decode_h5_str(pas["relativistic_response_properties_wfx"][()]))
+            else:
+                if "magnetic_gauge" in resp:
+                    gmg = resp["magnetic_gauge"]
+                    w("<Magnetic Gauge Metadata>")
+                    if "LONDON_GIAO" in gmg:
+                        w(f" LONDON_GIAO {int(gmg['LONDON_GIAO'][()])}")
+                    if "GAGORG" in gmg:
+                        gg = np.asarray(gmg["GAGORG"][:], dtype=np.float64)
+                        gset = int(gmg["GAGORG_SET"][()]) if "GAGORG_SET" in gmg else 1
+                        w(f" GAGORG {gset} {gg[0]:22.15E} {gg[1]:22.15E} {gg[2]:22.15E}")
+                    w("</Magnetic Gauge Metadata>")
+                if "linear_response_frequencies" in resp:
+                    gfr = resp["linear_response_frequencies"]
+                    nfr = int(gfr["frequency_count"][()])
+                    imf = int(gfr["imaginary_flag"][()])
+                    dmp = float(gfr["damping"][()])
+                    frq = np.asarray(gfr["frequencies"][:], dtype=np.float64)
+                    w("<Linear Response Frequencies>")
+                    w(f" {nfr} {imf} {dmp:22.15E}")
+                    for i, fv in enumerate(frq, start=1):
+                        w(f" {i} {fv:22.15E}")
+                    w("</Linear Response Frequencies>")
+            w("</Relativistic Response Properties>")
+            w("</Relativistic 4c and X2C Spinor Blocks>")
+
+        w("<End of WFX File>")
+
+    out_p = Path(wfx_path)
+    out_p.parent.mkdir(parents=True, exist_ok=True)
+    out_p.write_text("\n".join(lines) + "\n", encoding="utf-8")
+
+
+def verify_aimh5_against_wfx(
+    wfx_path: Union[str, Path],
+    h5_path: Union[str, Path],
+    mol_id: Optional[str] = None,
+    atol: float = 1e-13,
+    rtol: float = 1e-13,
+) -> None:
+    """Assert canonical 14-group AIM HDF5 (aimh5 v1.0, libver V110) parity against a .wfx file."""
+    text = Path(wfx_path).read_text(encoding="utf-8")
+    top_blocks = _extract_top_tags(text)
+    block_map = dict(top_blocks)
+    parsed = parse_expanded_wfx_relativistic(str(wfx_path))
+
+    with h5py.File(h5_path, "r") as hf:
+        root = _open_aimh5_mol_root_ro(hf, mol_id)
+
+        fmt = _decode_h5_str(root.attrs.get("format", ""))
+        fmt_name = _decode_h5_str(root.attrs.get("format_name", ""))
+        fmt_ver = _decode_h5_str(root.attrs.get("format_version", ""))
+        lv_attr = _decode_h5_str(root.attrs.get("hdf5_libver", ""))
+        idx_base = int(root.attrs.get("index_base", -1))
+        if fmt != "aimh5":
+            raise AssertionError(f"{h5_path}: expected format='aimh5', got {fmt!r}")
+        if fmt_name != "AIM HDF5":
+            raise AssertionError(f"{h5_path}: expected format_name='AIM HDF5', got {fmt_name!r}")
+        if fmt_ver != "1.0.0":
+            raise AssertionError(f"{h5_path}: expected format_version='1.0.0', got {fmt_ver!r}")
+        if lv_attr != "v110":
+            raise AssertionError(f"{h5_path}: expected hdf5_libver='v110', got {lv_attr!r}")
+        if idx_base != 0:
+            raise AssertionError(f"{h5_path}: expected index_base=0, got {idx_base!r}")
+
+        missing_grps = set(AIMH5_CANONICAL_GROUPS) - set(root.keys())
+        if missing_grps:
+            raise AssertionError(f"{h5_path}: missing canonical AIM HDF5 groups: {sorted(missing_grps)}")
+
+        geom = root["geometry"]
+        sys_g = root["system"]
+        bas = root["basis"]
+        orb = root["orbitals"]
+        rdm = root["rdm"]
+        g_int = root["integrals"]
+
+        if int(geom["n_atoms"][()]) != int(parsed["n_nuc"]):
+            raise AssertionError("geometry/n_atoms mismatch")
+        if int(round(float(sys_g["n_electrons"][()]))) != int(parsed["n_elec"]):
+            raise AssertionError("system/n_electrons mismatch")
+        if not np.allclose(geom["coordinates_bohr"][:], parsed["nuc_coords"], atol=atol, rtol=rtol):
+            raise AssertionError("geometry/coordinates_bohr mismatch")
+
+        elu = bas["electronic_large/unrolled_primitives"]
+        n_prim_l = int(elu["n_primitives"][()])
+        if n_prim_l != int(parsed["n_prim_l"]):
+            raise AssertionError("basis/electronic_large n_primitives mismatch")
+        p_ctr_l_1 = np.fromstring(block_map["Primitive Centers"], sep=" ", dtype=np.int32)
+        if not np.array_equal(np.asarray(elu["center_index"][:], dtype=np.int32), p_ctr_l_1 - 1):
+            raise AssertionError("basis/electronic_large center_index (0-based) mismatch")
+        p_type_l = np.fromstring(block_map["Primitive Types"], sep=" ", dtype=np.int32)
+        exp_lmn_l = _decode_lxyz_for_prims(block_map.get("Primitive Exponents Lx Ly Lz"), p_type_l, n_prim_l)
+        got_lmn_l = np.column_stack([elu["lx"][:], elu["ly"][:], elu["lz"][:]])
+        if not np.array_equal(got_lmn_l, exp_lmn_l):
+            raise AssertionError("basis/electronic_large lx/ly/lz mismatch")
+        p_exp_l = np.fromstring(block_map["Primitive Exponents"], sep=" ", dtype=np.float64)
+        if not np.allclose(elu["exponents"][:], p_exp_l, atol=atol, rtol=rtol):
+            raise AssertionError("basis/electronic_large exponents mismatch")
+
+        n_occ = int(orb["mo_count"][()])
+        occ_no = np.fromstring(block_map["Molecular Orbital Occupation Numbers"], sep=" ", dtype=np.float64)
+        if not np.allclose(orb["occupations"][:], occ_no, atol=atol, rtol=rtol):
+            raise AssertionError("orbitals/occupations mismatch")
+        mo_c = _parse_mo_coef_blocks(block_map["Molecular Orbital Primitive Coefficients"], n_occ, n_prim_l)
+        if not np.allclose(orb["prim_coeffs_re"][:], mo_c, atol=atol, rtol=rtol):
+            raise AssertionError("orbitals/prim_coeffs_re mismatch")
+
+        if not np.isclose(float(sys_g["energy_hartree"][()]), float(block_map["Energy = T + Vne + Vee + Vnn"].strip()), atol=atol, rtol=rtol):
+            raise AssertionError("system/energy_hartree mismatch")
+
+        if _decode_h5_str(sys_g["relativistic_hamiltonian"][()]) != parsed["hamiltonian"]:
+            raise AssertionError("system/relativistic_hamiltonian mismatch")
+        if not np.isclose(float(sys_g["c_au"][()]), float(parsed["c_au"]), atol=atol, rtol=rtol):
+            raise AssertionError("system/c_au mismatch")
+
+        n_prim_s = int(bas["electronic_small/unrolled_primitives/n_primitives"][()]) if "electronic_small" in bas else 0
+        if n_prim_s != int(parsed["n_prim_s"]):
+            raise AssertionError("Small Component Primitive Count mismatch")
+
+        gkq = orb["kramers_quaternion"]
+        if not np.allclose(gkq["large_q0123"][:], parsed["q_l"], atol=atol, rtol=rtol):
+            raise AssertionError("orbitals/kramers_quaternion/large_q0123 mismatch")
+        if n_prim_s > 0:
+            if not np.allclose(gkq["small_q0123"][:], parsed["q_s"], atol=atol, rtol=rtol):
+                raise AssertionError("orbitals/kramers_quaternion/small_q0123 mismatch")
+        if not np.allclose(gkq["occupations"][:], parsed["kp_occs"], atol=atol, rtol=rtol):
+            raise AssertionError("orbitals/kramers_quaternion/occupations mismatch")
+
+        if "spinor_basis" in orb and parsed.get("sp_basis_l") is not None:
+            sl_h5 = orb["spinor_basis/large_alpha_beta_re_im"][:]
+            sl_c = sl_h5[:, :, 0] + 1j * sl_h5[:, :, 1]
+            sl_b = sl_h5[:, :, 2] + 1j * sl_h5[:, :, 3]
+            if not np.allclose(np.stack([sl_c, sl_b], axis=-1), parsed["sp_basis_l"], atol=atol, rtol=rtol):
+                raise AssertionError("orbitals/spinor_basis/large_alpha_beta_re_im mismatch")
+
+        if "kramers_1rdm" in rdm and parsed.get("krdm_blocks"):
+            gk1 = rdm["kramers_1rdm"]
+            re_arr = gk1["re"][:]
+            im_arr = gk1["im"][:]
+            for idx_b, blk in enumerate(parsed["krdm_blocks"]):
+                if not np.allclose(re_arr[idx_b] + 1j * im_arr[idx_b], blk["rdm"], atol=atol, rtol=rtol):
+                    raise AssertionError(f"rdm/kramers_1rdm block {idx_b} mismatch between .wfx and .aim.h5")
+
+        if int(g_int["has_integrals"][()]) == 1 and "one_electron/overlap" in g_int:
+            s_ov = g_int["one_electron/overlap"][:]
+            if s_ov.shape != (n_prim_l, n_prim_l) or not np.allclose(s_ov, s_ov.T, atol=atol, rtol=rtol):
+                raise AssertionError("integrals/one_electron/overlap shape or symmetry mismatch")
+
+
+verify_wfx_hdf5_mirror = verify_aimh5_against_wfx
+
 
 def main() -> int:
     parser = argparse.ArgumentParser(
-        description="Convert DIRAC CHECKPOINT.h5 + DIRAC.OUT to PGA-WFX-2.0 Expanded .wfx"
+        description="Convert DIRAC CHECKPOINT.h5 + DIRAC.OUT to PGA-WFX-2.0 Expanded .wfx and canonical AIM HDF5 (.aim.h5 / .h5)"
     )
-    parser.add_argument("--h5", required=True, help="Path to CHECKPOINT.h5 / <job>.h5")
-    parser.add_argument("--wfx", required=True, help="Output Expanded .wfx path")
+    parser.add_argument("--h5", required=False, default=None, help="Path to CHECKPOINT.h5 / <job>.h5")
+    parser.add_argument("--wfx", required=False, default=None, help="Output (or with --to-wfx) Expanded .wfx path")
+    parser.add_argument("--aimh5", "--wfx-h5", dest="aimh5", default=None, help="Canonical AIM HDF5 container path (<job>.aim.h5 / .h5)")
+    parser.add_argument("--molecule", default=None, help="Optional molecule ID (/molecules/<mol_id>) inside a multi-molecule AIM HDF5 file")
+    parser.add_argument("--to-aimh5", "--mirror-wfx", dest="to_aimh5", default=None, help="Convert an existing .wfx file directly to --aimh5")
+    parser.add_argument("--to-wfx", dest="to_wfx", default=None, help="Export an existing AIM HDF5 file (or --molecule) to --wfx")
     parser.add_argument("--out", default=None, help="Optional DIRAC .out file for response/NMR/PV")
     parser.add_argument("--meta", default=None, help="Optional PGA_WFX_META.txt from scratch")
     parser.add_argument("--section", default="scf",
@@ -4005,6 +5323,28 @@ def main() -> int:
     parser.add_argument("--quiet", action="store_true", help="Suppress stdout summary")
     args = parser.parse_args()
 
+    if args.to_aimh5:
+        if not args.aimh5:
+            parser.error("--to-aimh5 requires --aimh5")
+        write_aimh5_from_wfx(args.to_aimh5, args.aimh5, mol_id=args.molecule)
+        verify_aimh5_against_wfx(args.to_aimh5, args.aimh5, mol_id=args.molecule)
+        if not args.quiet:
+            tgt = f"{args.aimh5}#{args.molecule}" if args.molecule else args.aimh5
+            print(f"  [AIM HDF5] Converted {args.to_aimh5} -> {tgt}")
+        return 0
+
+    if args.to_wfx:
+        if not args.wfx:
+            parser.error("--to-wfx requires --wfx")
+        export_aimh5_to_wfx(args.to_wfx, args.wfx, mol_id=args.molecule)
+        if not args.quiet:
+            src = f"{args.to_wfx}#{args.molecule}" if args.molecule else args.to_wfx
+            print(f"  [AIM HDF5] Exported {src} -> {args.wfx}")
+        return 0
+
+    if not args.h5 or not args.wfx:
+        parser.error("--h5 and --wfx are required unless --to-aimh5 or --to-wfx is given")
+
     summary = convert_dirac_to_expanded_wfx(
         h5_path=args.h5,
         wfx_path=args.wfx,
@@ -4014,8 +5354,8 @@ def main() -> int:
         summary_json_path=args.summary_json,
         state_root=args.state_root,
         state_symmetry=args.state_symmetry,
+        wfx_h5_path=args.aimh5,
     )
-
     if not args.quiet:
         print(
             f"  [PGA-WFX-2.0] Wrote {summary['wfx_path']} "

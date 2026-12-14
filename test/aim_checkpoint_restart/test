@@ -25,25 +25,31 @@ f.add(from_string = 'PGA-WFX-2.0 native Fortran file written to DIRAC.wfx',
       num_lines = 1)
 
 test.run(['scf.inp'], ['he2.xyz'])
-test.run(['restart.inp'], ['he2.xyz'], f, args='--put="scf_he2.h5=CHECKPOINT.h5" --get="DIRAC.wfx=fortran_he2.wfx"')
+test.run(['restart.inp'], ['he2.xyz'], f, args='--put="scf_he2.h5=CHECKPOINT.h5" --get="DIRAC.wfx=fortran_he2.wfx DIRAC.aim.h5=fortran_he2.aim.h5"')
 test.run(['scf_open.inp'], ['h2p.mol'])
-test.run(['restart_open.inp'], ['h2p.mol'], f, args='--put="scf_open_h2p.h5=CHECKPOINT.h5" --get="DIRAC.wfx=fortran_h2p.wfx"')
+test.run(['restart_open.inp'], ['h2p.mol'], f, args='--put="scf_open_h2p.h5=CHECKPOINT.h5" --get="DIRAC.wfx=fortran_h2p.wfx DIRAC.aim.h5=fortran_h2p.aim.h5"')
 
 if not test.skip_run:
     import numpy as np
     from dirac_to_expanded_wfx import (
         evaluate_wfx_relativistic_fields,
         parse_expanded_wfx_relativistic,
+        verify_aimh5_against_wfx,
     )
 
     for wfx_name in ('restart_he2.wfx', 'fortran_he2.wfx'):
         wfx_path = os.path.join(test.work_dir, wfx_name)
+        h5_path = os.path.splitext(wfx_path)[0] + '.aim.h5'
         if not os.path.isfile(wfx_path):
             sys.stderr.write('ERROR: missing %s\n' % wfx_name)
+            sys.exit(1)
+        if not os.path.isfile(h5_path):
+            sys.stderr.write('ERROR: missing %s\n' % os.path.basename(h5_path))
             sys.exit(1)
         if '<End of WFX File>' not in open(wfx_path, 'r', encoding='utf-8').read():
             sys.stderr.write('ERROR: incomplete WFX %s\n' % wfx_name)
             sys.exit(1)
+        verify_aimh5_against_wfx(wfx_path, h5_path)
         parsed = parse_expanded_wfx_relativistic(wfx_path)
         if int(parsed['n_elec']) != 4:
             sys.stderr.write('ERROR: %s expected n_elec=4, got %s\n' % (wfx_name, parsed['n_elec']))
@@ -55,12 +61,17 @@ if not test.skip_run:
 
     for wfx_name in ('restart_open_h2p.wfx', 'fortran_h2p.wfx'):
         wfx_path = os.path.join(test.work_dir, wfx_name)
+        h5_path = os.path.splitext(wfx_path)[0] + '.aim.h5'
         if not os.path.isfile(wfx_path):
             sys.stderr.write('ERROR: missing %s\n' % wfx_name)
+            sys.exit(1)
+        if not os.path.isfile(h5_path):
+            sys.stderr.write('ERROR: missing %s\n' % os.path.basename(h5_path))
             sys.exit(1)
         if '<End of WFX File>' not in open(wfx_path, 'r', encoding='utf-8').read():
             sys.stderr.write('ERROR: incomplete WFX %s\n' % wfx_name)
             sys.exit(1)
+        verify_aimh5_against_wfx(wfx_path, h5_path)
         parsed = parse_expanded_wfx_relativistic(wfx_path)
         if int(parsed['n_elec']) != 1:
             sys.stderr.write('ERROR: %s expected n_elec=1, got %s\n' % (wfx_name, parsed['n_elec']))

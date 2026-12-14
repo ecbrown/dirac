@@ -2,5 +2,7 @@
 #define DIRAC_AIM_CONFIG_H
 
 #cmakedefine ENABLE_AIM_WFX
+#cmakedefine ENABLE_AIM_H5
+#cmakedefine ENABLE_AIM_HDF5
 
 #endif

@@ -23,13 +23,18 @@ f.add(from_string = 'Elements of the electric dipole polarizability tensor',
       num_lines   = 8,
       abs_tolerance = 1.0e-3)
 
-test.run(['hf_sagas_field.inp'], ['hf_sagas_field.mol'], f, args='--wfx --get="DIRAC.wfx=fortran.wfx"')
+test.run(['hf_sagas_field.inp'], ['hf_sagas_field.mol'], f, args='--wfx --get="DIRAC.wfx=fortran.wfx DIRAC.aim.h5=fortran.aim.h5"')
 
 if not test.skip_run:
+    from dirac_to_expanded_wfx import verify_aimh5_against_wfx
     for wfx_name in ('hf_sagas_field.wfx', 'fortran.wfx'):
         wfx_path = os.path.join(test.work_dir, wfx_name)
+        h5_path = os.path.splitext(wfx_path)[0] + '.aim.h5'
         if not os.path.isfile(wfx_path):
             sys.stderr.write('ERROR: missing %s\n' % wfx_name)
+            sys.exit(1)
+        if not os.path.isfile(h5_path):
+            sys.stderr.write('ERROR: missing %s\n' % os.path.basename(h5_path))
             sys.exit(1)
         txt = open(wfx_path, 'r', encoding='utf-8').read()
         for tag in (
@@ -48,6 +53,7 @@ if not test.skip_run:
         if 'GAUSSIAN' not in txt:
             sys.stderr.write('ERROR: expected GAUSSIAN finite nucleus in %s\n' % wfx_name)
             sys.exit(1)
+        verify_aimh5_against_wfx(wfx_path, h5_path)
 
 f_chiral = Filter()
 f_chiral.add(from_string = 'Total energy                             :',
@@ -66,9 +72,10 @@ f_chiral.add(from_string = '@            isotropic shielding',
              num_lines   = 9,
              abs_tolerance = 1.0e-3)
 
-test.run(['h2o2_chiral_nmr_pv.inp'], ['h2o2_chiral_nmr_pv.mol'], f_chiral, args='--wfx --get="DIRAC.wfx=h2o2_chiral_nmr_pv_ft.wfx"')
+test.run(['h2o2_chiral_nmr_pv.inp'], ['h2o2_chiral_nmr_pv.mol'], f_chiral, args='--wfx --get="DIRAC.wfx=h2o2_chiral_nmr_pv_ft.wfx DIRAC.aim.h5=h2o2_chiral_nmr_pv_ft.aim.h5"')
 
 if not test.skip_run:
+    from dirac_to_expanded_wfx import verify_aimh5_against_wfx
     common_h2o2_tags = (
         '<Relativistic Hamiltonian>',
         '<Nuclear Charge Distribution>',
@@ -86,13 +93,18 @@ if not test.skip_run:
     )
     for wfx_name, extra in (('h2o2_chiral_nmr_pv.wfx', py_only_h2o2_tags), ('h2o2_chiral_nmr_pv_ft.wfx', ())):
         wfx_path = os.path.join(test.work_dir, wfx_name)
+        h5_path = os.path.splitext(wfx_path)[0] + '.aim.h5'
         if not os.path.isfile(wfx_path):
             sys.stderr.write('ERROR: missing %s\n' % wfx_name)
+            sys.exit(1)
+        if not os.path.isfile(h5_path):
+            sys.stderr.write('ERROR: missing %s\n' % os.path.basename(h5_path))
             sys.exit(1)
         txt = open(wfx_path, 'r', encoding='utf-8').read()
         for tag in common_h2o2_tags + extra:
             if tag not in txt:
                 sys.stderr.write('ERROR: tag %s missing from %s\n' % (tag, wfx_name))
                 sys.exit(1)
+        verify_aimh5_against_wfx(wfx_path, h5_path)
 
 sys.exit(test.return_code)

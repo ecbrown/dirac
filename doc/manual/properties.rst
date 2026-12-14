@@ -91,7 +91,7 @@ same converted file is obtained without this keyword with ``pam --wfx``. *defaul
 
 keyword(AIM)
 
-*Only in the* ``ecbrown`` *branch of DIRAC.* With ``ENABLE_AIM_WFX=ON`` (*default*), ``.WFX`` and ``.AIM`` under ``**PROPERTIES`` export expanded ``DIRAC.wfx`` (:ref:`PROPERTIES_.WFX`) together with the ``AIM_DENSITY`` metadata selector in ``PGA_WFX_META.txt`` and ``<job>.wfx`` from ``pam`` without linking ``libaim`` into ``dirac.x``.
+*Only in the* ``ecbrown`` *branch of DIRAC.* With ``ENABLE_AIM_WFX=ON`` (*default*) and ``ENABLE_AIM_H5=ON`` (*default*), ``.WFX``, ``.AIMH5``, and ``.AIM`` under ``**PROPERTIES`` export expanded ``DIRAC.wfx`` (:ref:`PROPERTIES_.WFX`) together with the ``AIM_DENSITY`` metadata selector in ``PGA_WFX_META.txt`` and native AIM HDF5 (``aimh5 v1.0``, ``libver V110``) container ``DIRAC.aim.h5`` when ``ENABLE_HDF5=ON``, plus ``<job>.aim.h5`` and ``<job>.wfx`` from ``pam`` (including ``pam --aimh5``) without linking ``libaim`` into ``dirac.x``.
 
 For a four-component wave function, ``.AIM``, ``.AIM FULL`` and ``.AIM J0`` record
 ``AIM_DENSITY J0`` (:math:`J^0 = \rho_L + \rho_S`). Use ``.AIM LARGE`` to record
@@ -105,8 +105,8 @@ of the density rather than the nuclear frame.
    :language: text
 
 The native SCF path uses the C1 checkpoint orbitals and occupations, including for a properties restart.
-Run ``pam --inp=job.inp --mol=job.mol --get="DIRAC.wfx"`` to keep both ``<job>.wfx``
-and the native Fortran ``DIRAC.wfx`` for standalone ``libaim`` analysis.
+Run ``pam --inp=job.inp --mol=job.mol --get="DIRAC.aim.h5 DIRAC.wfx"`` to keep both ``<job>.aim.h5`` / ``<job>.wfx``
+and the native Fortran ``DIRAC.aim.h5`` / ``DIRAC.wfx`` for standalone ``libaim`` analysis.
 The :doc:`export reference <pga_wfx>` describes state selection and the converter output.
 
 

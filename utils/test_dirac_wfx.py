@@ -38,6 +38,7 @@ from dirac_to_expanded_wfx import (
     mp2_c1_column_to_native_map,
     parse_expanded_wfx_relativistic,
     unfold_c1_basis_group,
+    verify_aimh5_against_wfx,
     verify_mp2_energy_components,
 )
 
@@ -77,6 +78,8 @@ class TestDiracExpandedWFX(unittest.TestCase):
         (wdir / "mol.mol").write_text(mol_txt, encoding="utf-8")
         (wdir / "job.inp").write_text(inp_txt, encoding="utf-8")
         cmd = [str(self.pam_bin), "--noarch", "--nobackup", "--wfx", "--mol=mol.mol", "--inp=job.inp"]
+        if get_spec and "DIRAC.wfx=fortran.wfx" in get_spec and "DIRAC.aim.h5" not in get_spec:
+            get_spec = f"{get_spec} DIRAC.aim.h5=fortran.aim.h5"
         if get_spec:
             cmd.append(f"--get={get_spec}")
         proc = subprocess.run(cmd, cwd=str(wdir), capture_output=True, text=True)
@@ -87,8 +90,13 @@ class TestDiracExpandedWFX(unittest.TestCase):
         )
         wfx = wdir / "job_mol.wfx"
         self.assertTrue(wfx.is_file(), f"Expected {wfx} to be generated")
+        aim_h5 = wdir / "job_mol.aim.h5"
+        self.assertTrue(aim_h5.is_file(), f"Expected {aim_h5} to be generated")
+        verify_aimh5_against_wfx(wfx, aim_h5)
         if get_spec and "DIRAC.wfx=fortran.wfx" in get_spec:
             self.assertTrue((wdir / "fortran.wfx").is_file(), f"Expected {wdir / 'fortran.wfx'} to be fetched")
+            self.assertTrue((wdir / "fortran.aim.h5").is_file(), f"Expected {wdir / 'fortran.aim.h5'} to be fetched")
+            verify_aimh5_against_wfx(wdir / "fortran.wfx", wdir / "fortran.aim.h5")
         return wdir
 
     def _assert_required_tags(self, wfx_text: str, require_small: bool, require_si: bool = False) -> None:
@@ -556,6 +564,26 @@ name=ed id_grid=1 purpose=visualization outpri=yes export=hdf5 file_out=ed.h5
             parsed = parse_expanded_wfx_relativistic(str(wpath))
             fields = evaluate_wfx_relativistic_fields(parsed, pts)
             self.assertLess(np.max(np.abs(fields["psi_dag_psi"] - ed_ref)), 1e-12)
+
+    def test_05_aimh5_cli_multi_molecule_and_wfx_roundtrip(self) -> None:
+        wfx_in = self.tmpdir / "lih_4c" / "job_mol.wfx"
+        if not wfx_in.is_file():
+            self.skipTest("Run test_01_lih_4cdhf_fortran_and_python_visual_agreement first or run full suite")
+        converter = REPO_ROOT / "utils" / "dirac_to_expanded_wfx.py"
+        multi_h5 = self.tmpdir / "multi_proj.h5"
+        rt_wfx = self.tmpdir / "multi_rt.wfx"
+        subprocess.run(
+            [sys.executable, str(converter), "--to-aimh5", str(wfx_in), "--aimh5", str(multi_h5),
+             "--molecule", "lih_4c_mol", "--quiet"],
+            check=True,
+        )
+        verify_aimh5_against_wfx(wfx_in, multi_h5, mol_id="lih_4c_mol")
+        subprocess.run(
+            [sys.executable, str(converter), "--to-wfx", str(multi_h5), "--molecule", "lih_4c_mol",
+             "--wfx", str(rt_wfx), "--quiet"],
+            check=True,
+        )
+        verify_aimh5_against_wfx(rt_wfx, multi_h5, mol_id="lih_4c_mol")
 
 
 def main() -> int:

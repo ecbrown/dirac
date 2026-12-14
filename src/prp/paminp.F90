@@ -47,7 +47,7 @@
 #include "priunit.h"
 #include "aim_config.h"
       PARAMETER(D0=0.0D0,D1=1.0D0)
-      PARAMETER (NDIR = 11, NTABLE = 46)
+      PARAMETER (NDIR = 11, NTABLE = 47)
 #include "maxorb.h"
 #include "mxcent.h"
 #include "dcbham.h"
@@ -96,8 +96,8 @@
      &             '.BZLAO ','.EFFDEN','.EFFDE2','.SHIEL2',             &
 !                    41        42        43        44
      &             '.RDCCDM','.PVCSR ','.HDF5IO','.PVCEFG',             &
-!                    45        46
-     &             '.WFX   ','.AIM   ' /
+!                    45        46        47
+     &             '.WFX   ','.AIM   ','.AIMH5 ' /
 !
       CALL QENTER('PRPINP')
 #include "memint.h"
@@ -220,7 +220,7 @@
      &                117,118,119,120,121,122,123,124,                  &
      &                125,126,127,128,129,130,131,132,                  &
      &                133,134,135,136,137,138,139,140,                  &
-     &                141,142,143,144,145,146), I
+     &                141,142,143,144,145,146,147), I
             END IF
   99    CONTINUE
             IF (WORD .EQ. '.OPTION') THEN
@@ -517,13 +517,23 @@
   146    CONTINUE
 !&&&& .AIM [FULL|J0|LARGE] - AIM wavefunction export
             DOAIM = .FALSE.
-#ifdef ENABLE_AIM_WFX
+#if defined(ENABLE_AIM_WFX) || defined(ENABLE_AIM_HDF5)
             DOWFX   = .TRUE.
 #else
             CALL QUIT('*** ERROR in PRPINP *** ' //                     &
-     &           '.AIM requested but DIRAC built with ENABLE_AIM_WFX=OFF')
+     &           '.AIM requested without ENABLE_AIM_WFX or ENABLE_AIM_H5')
 #endif
             CALL PGA_PARSE_AIM_INPUT(LUCMD, LUPRI)
+            GOTO 100
+  147    CONTINUE
+!&&&& .AIMH5 - AIM HDF5 wavefunction export (DIRAC.aim.h5)
+#ifdef ENABLE_AIM_HDF5
+            DOWFX   = .TRUE.
+            CALL PGA_REQUEST_AIMH5()
+#else
+            CALL QUIT('*** ERROR in PRPINP *** ' //                     &
+     &           '.AIMH5 requested but DIRAC built without ENABLE_AIM_H5 / HDF5')
+#endif
             GOTO 100
 !
       ELSE IF (PROMPT .EQ. '*') THEN

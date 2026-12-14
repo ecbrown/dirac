@@ -16,12 +16,14 @@
 !      Levy-Leblond, and KR-MCSCF/KR-CI runs, plus PGA_WFX_META.txt with exact
 !      16-digit Bohr nuclear coordinates, run speed of light c_au (CVAL),
 !      exported AIM density selector (AIM_DENSITY), and external fields.
-!   2) Direct native Fortran PGA-WFX-2.0 (DIRAC.wfx) file when .WFX or .AIM is
+!   2) Direct native Fortran aimh5 v1.0 (DIRAC.aimh5, when ENABLE_HDF5=ON) and
+!      PGA-WFX-2.0 / AIM-WFX-3.0 (DIRAC.wfx) files when .WFX or .AIM is
 !      active under **PROPERTIES, unfolding all contracted/uncontracted Cartesian
-!      and 2c-spherical shells (S..I), analytically verifying spinor metric
-!      orthonormality and integrating both osmotic density
-!      (psi^+ psi = |psi_L|^2 + |psi_S|^2) and Dirac scalar density
-!      (bar(psi) psi = |psi_L|^2 - |psi_S|^2).
+!      and 2c-spherical shells (S..I) with explicit 1D (lx, ly, lz), analytically
+!      verifying spinor metric orthonormality and integrating both osmotic
+!      density (psi^+ psi = |psi_L|^2 + |psi_S|^2) and Dirac scalar density
+!      (bar(psi) psi = |psi_L|^2 - |psi_S|^2), plus native /integrals overlap
+!      and nuclear repulsion energy and initialized /aim project group.
 !   3) .AIM / .AIM LARGE under **PROPERTIES enables export and records
 !      AIM_DENSITY (J0 or RHO_L) in PGA_WFX_META.txt for standalone
 !      libaim analysis.
@@ -34,6 +36,10 @@ module pga_wfx_export_mod
   use checkpoint
   use dircmo
   use basis_set_datatypes, only: basis_set_info_t, compress_unc_shell
+#ifdef ENABLE_AIM_HDF5
+  use, intrinsic :: iso_fortran_env, only: int64
+  use mh5
+#endif
 
   implicit none
   private
@@ -42,7 +48,7 @@ module pga_wfx_export_mod
   public :: pga_export_wfx_impl
   public :: pga_save_x2c_pct_checkpoint_impl
   public :: pga_record_scf_energy_impl, pga_record_occ_input_impl
-  public :: pga_set_aim_large_only_impl, pga_parse_aim_input_impl
+  public :: pga_set_aim_large_only_impl, pga_parse_aim_input_impl, pga_request_aimh5_impl
 
   ! SCF total energy of the last SCF output of this run (see pga_record_scf_energy_impl)
   real(8), save :: run_scf_energy = 0.0d0
@@ -50,7 +56,7 @@ module pga_wfx_export_mod
   ! whether an SCF ran in this run, and whether the input gave the occupation (.CLOSED SHELL / .OPEN SHELL)
   logical, save :: run_scf_done = .false., occ_in_input = .false.
   ! whether .AIM was requested in **PROPERTIES, and whether .AIM LARGE (rho_L only instead of J0 = rho_L + rho_S) was chosen
-  logical, save :: aim_requested_in_run = .false., aim_large_only = .false.
+  logical, save :: aim_requested_in_run = .false., aim_large_only = .false., aimh5_requested_in_run = .false.
 
   ! KR-SA-GASSCF ensemble from /result/krmcscf_sagasscf on CHECKPOINT.h5 (see read_sagas_ensemble)
   type :: sagas_ensemble_t
@@ -95,6 +101,125 @@ module pga_wfx_export_mod
 
 contains
 
+#ifdef ENABLE_AIM_HDF5
+  subroutine h5_put_i0(gid, name, val)
+    integer(int64), intent(in) :: gid
+    character(len=*), intent(in) :: name
+    integer, intent(in) :: val
+    call mh5_init_dset(gid, name, int(val, int64))
+  end subroutine h5_put_i0
+
+  subroutine h5_put_r0(gid, name, val)
+    integer(int64), intent(in) :: gid
+    character(len=*), intent(in) :: name
+    real(8), intent(in) :: val
+    call mh5_init_dset(gid, name, val)
+  end subroutine h5_put_r0
+
+  subroutine h5_put_s0(gid, name, val)
+    integer(int64), intent(in) :: gid
+    character(len=*), intent(in) :: name, val
+    integer :: lt
+    lt = len_trim(val)
+    if (lt <= 0) then
+       call mh5_init_dset(gid, name, ' ')
+    else
+       call mh5_init_dset(gid, name, val(1:lt))
+    end if
+  end subroutine h5_put_s0
+
+  subroutine h5_put_i1(gid, name, n, arr)
+    integer(int64), intent(in) :: gid
+    character(len=*), intent(in) :: name
+    integer, intent(in) :: n, arr(n)
+    integer(int64), allocatable :: buf(:)
+    integer(int64) :: d(1)
+    if (n <= 0) return
+    allocate(buf(n))
+    buf = int(arr, int64)
+    d(1) = int(n, int64)
+    call mh5_init_dset(gid, name, 1_int64, d, buf)
+    deallocate(buf)
+  end subroutine h5_put_i1
+
+  subroutine h5_put_i2(gid, name, d1, d2, arr)
+    integer(int64), intent(in) :: gid
+    character(len=*), intent(in) :: name
+    integer, intent(in) :: d1, d2, arr(d1, d2)
+    integer(int64), allocatable :: buf(:)
+    integer(int64) :: d(2)
+    if (d1 <= 0 .or. d2 <= 0) return
+    allocate(buf(d1 * d2))
+    buf = reshape(int(arr, int64), [d1 * d2])
+    d(1) = int(d1, int64)
+    d(2) = int(d2, int64)
+    call mh5_init_dset(gid, name, 2_int64, d, buf)
+    deallocate(buf)
+  end subroutine h5_put_i2
+
+  subroutine h5_put_r1(gid, name, n, arr)
+    integer(int64), intent(in) :: gid
+    character(len=*), intent(in) :: name
+    integer, intent(in) :: n
+    real(8), intent(in) :: arr(n)
+    integer(int64) :: d(1)
+    if (n <= 0) return
+    d(1) = int(n, int64)
+    call mh5_init_dset(gid, name, 1_int64, d, arr)
+  end subroutine h5_put_r1
+
+  subroutine h5_put_r2(gid, name, d1, d2, arr)
+    integer(int64), intent(in) :: gid
+    character(len=*), intent(in) :: name
+    integer, intent(in) :: d1, d2
+    real(8), intent(in) :: arr(d1, d2)
+    integer(int64) :: d(2), did
+    if (d1 <= 0 .or. d2 <= 0) return
+    d(1) = int(d1, int64)
+    d(2) = int(d2, int64)
+    did = mh5_create_dset_real(gid, name, 2_int64, d)
+    call mh5_put_dset(did, arr)
+    call mh5_close_dset(did)
+  end subroutine h5_put_r2
+
+  subroutine h5_put_r3(gid, name, d1, d2, d3, arr)
+    integer(int64), intent(in) :: gid
+    character(len=*), intent(in) :: name
+    integer, intent(in) :: d1, d2, d3
+    real(8), intent(in) :: arr(d1, d2, d3)
+    integer(int64) :: d(3), did
+    if (d1 <= 0 .or. d2 <= 0 .or. d3 <= 0) return
+    d(1) = int(d1, int64)
+    d(2) = int(d2, int64)
+    d(3) = int(d3, int64)
+    did = mh5_create_dset_real(gid, name, 3_int64, d)
+    call mh5_put_dset(did, arr)
+    call mh5_close_dset(did)
+  end subroutine h5_put_r3
+
+  subroutine h5_put_s1(gid, name, n, slen, arr)
+    integer(int64), intent(in) :: gid
+    character(len=*), intent(in) :: name
+    integer, intent(in) :: n, slen
+    character(len=*), intent(in) :: arr(n)
+    character(len=1), allocatable :: cbuf(:)
+    integer(int64) :: d(1), l64
+    integer :: i, k, lt
+    if (n <= 0 .or. slen <= 0) return
+    l64 = int(slen, int64)
+    d(1) = int(n, int64)
+    allocate(cbuf(n * slen))
+    cbuf = achar(0)
+    do i = 1, n
+       lt = min(slen, len_trim(arr(i)))
+       do k = 1, lt
+          cbuf((i - 1) * slen + k) = arr(i)(k:k)
+       end do
+    end do
+    call mh5_init_dset(gid, name, 1_int64, d, cbuf, l64)
+    deallocate(cbuf)
+  end subroutine h5_put_s1
+#endif
 
   subroutine read_ccsdg_density(cc, ok, reason)
     type(ccsdg_density_t), intent(out) :: cc
@@ -302,8 +427,13 @@ contains
   subroutine pga_set_aim_large_only_impl(flag)
     logical, intent(in) :: flag
     aim_requested_in_run = .false.
+    aimh5_requested_in_run = .false.
     aim_large_only       = flag
   end subroutine pga_set_aim_large_only_impl
+
+  subroutine pga_request_aimh5_impl()
+    aimh5_requested_in_run = .true.
+  end subroutine pga_request_aimh5_impl
 
   ! Called by PRPINP when .AIM is matched under **PROPERTIES.
   ! Accepts optional density selector on the same line (.AIM LARGE, .AIM FULL, .AIM J0)
@@ -2382,6 +2512,31 @@ contains
     integer :: lu, npert
 
     ! aimh5 v1.0 binary container handles & buffers (when ENABLE_HDF5=ON)
+#ifdef ENABLE_AIM_HDF5
+    integer(int64) :: lu_h5, g_geom, g_sys, g_bas, g_el, g_elu, g_es, g_esu
+    integer(int64) :: g_orb, g_rdm, g_fld, g_mc, g_int, g_i1e, g_irel
+    integer(int64) :: g_qt, g_approx, g_meta, g_traj, g_resp, g_pass
+    integer(int64) :: g_ens, g_ss, g_a2, g_spb, g_kq, g_cck, g_inv, g_mg, g_frq, g_em
+    logical :: use_h5
+    real(8), allocatable :: atnum_r_h5(:), vec_pot_h5(:)
+    integer, allocatable :: ctr0_l_h5(:), ctr0_s_h5(:), pair0_h5(:), sp_pair0_h5(:)
+    integer, allocatable :: sp_bar_h5(:), sp_cls_h5(:), a2_idx0_h5(:)
+    character(len=16), allocatable :: spin_types_h5(:)
+    integer, allocatable :: ens_idx_h5(:), ens_mult_h5(:), ens_irrep_h5(:)
+    real(8), allocatable :: ens_w_h5(:), ens_e_h5(:)
+    character(len=64), allocatable :: ens_lbl_h5(:)
+    integer, allocatable :: ss_state_h5(:)
+    character(len=32), allocatable :: ss_kind_h5(:)
+    real(8), allocatable :: ss_mats_h5(:,:,:)
+    integer :: nb_ss_h5, ss_blk_i, s_num_h5(1)
+    integer, allocatable :: em_env_h5(:)
+    real(8), allocatable :: em_p5_h5(:,:), em_e_h5(:,:), em_b_h5(:,:), em_a_h5(:,:), em_z_h5(:,:)
+    real(8), allocatable :: sp_ene_h5(:)
+    real(8), allocatable :: ql_h5(:,:,:), qs_h5(:,:,:), sl_h5(:,:,:), ss_spinor_h5(:,:,:)
+    real(8), allocatable :: frq_vals_h5(:)
+    character(len=160) :: cc_prov_h5(2), cc_ord_h5(3)
+    character(len=64) :: krdm_kind_h5(1)
+#endif
 
     ! KR-SA-GASSCF: the density is the state-averaged spinor 1-RDM of /result/krmcscf_sagasscf
     ! (off-diagonal elements included), as in utils/dirac_to_expanded_wfx.py
@@ -2696,7 +2851,11 @@ contains
     write(lupri, '(A,ES24.16)')    '   Integrated Small    |psi_S|^2         : ', q_small
     write(lupri, '(A,ES16.8)')     '   Max |<psi_p|psi_q> - delta_pq|        : ', max_ortho_err
 
+#ifdef ENABLE_AIM_WFX
     open(newunit=lu, file='DIRAC.wfx', status='replace', action='write', form='formatted')
+#else
+    open(newunit=lu, status='scratch', action='readwrite', form='formatted')
+#endif
     write(lu, '(A)') '<Title>'
     if (sagas_act) then
        ! not "WF=DHF": the property pass that calls this export is not the wave function written here
@@ -2900,16 +3059,44 @@ contains
        call write_real_block_5(lu, rdm_flat, n_orth * n_orth)
        write(lu, '(A)') '</RDM Block>'
        write(lu, '(A)') '</State Specific 1-RDMs>'
+#ifdef ENABLE_AIM_HDF5
+       allocate(ens_idx_h5(1), ens_mult_h5(1), ens_irrep_h5(1), ens_w_h5(1), ens_e_h5(1), ens_lbl_h5(1))
+       ens_idx_h5(1) = 1; ens_mult_h5(1) = mult_2s1; ens_irrep_h5(1) = 1
+       ens_w_h5(1) = 1.0d0; ens_e_h5(1) = toterg; ens_lbl_h5(1) = trim(model_str)//'_GS'
+       nb_ss_h5 = 1
+       allocate(ss_state_h5(1), ss_kind_h5(1), ss_mats_h5(n_orth, n_orth, 1))
+       ss_state_h5(1) = 1
+       ss_kind_h5(1) = merge('CCSDG_LAMBDA_UNRELAXED', 'CI_UNRELAXED          ', ccsdg_act)
+       ss_mats_h5(:,:,1) = 0.0d0
+       do i = 1, n_orth
+          ss_mats_h5(i, i, 1) = no_occ(i)
+       end do
+#endif
     else
        ! KR-SA-GASSCF: every root with its weight and energy, and each root's spinor 1-RDM projected
        ! on the scalar natural orbitals of the state-averaged density (as utils/dirac_to_expanded_wfx.py).
        ! The multiplicity is the placeholder (N mod 2) + 1 of the converter.
        write(lu, '(A)') '<State Ensemble Metadata>'
        write(lu, '(1X,I0)') ens%n_roots
+#ifdef ENABLE_AIM_HDF5
+       allocate(ens_idx_h5(ens%n_roots), ens_mult_h5(ens%n_roots), ens_irrep_h5(ens%n_roots), &
+            ens_w_h5(ens%n_roots), ens_e_h5(ens%n_roots), ens_lbl_h5(ens%n_roots))
+       nb_ss_h5 = ens%n_roots * (1 + ens%has_zvec)
+       allocate(ss_state_h5(nb_ss_h5), ss_kind_h5(nb_ss_h5), ss_mats_h5(n_orth, n_orth, nb_ss_h5))
+       ss_blk_i = 0
+#endif
        do ir = 1, ens%n_roots
           write(lu, '(1X,I0,1X,I0,1X,I0,1X,ES23.15,1X,ES23.15,1X,A,I0)') &
                ir, mod(n_elec_int, 2) + 1, ens%root_irrep(ir), ens%weights(ir), ens%energies(ir), &
                'KR_SA_GASSCF_R', ir
+#ifdef ENABLE_AIM_HDF5
+          ens_idx_h5(ir) = ir
+          ens_mult_h5(ir) = mod(n_elec_int, 2) + 1
+          ens_irrep_h5(ir) = ens%root_irrep(ir)
+          ens_w_h5(ir) = ens%weights(ir)
+          ens_e_h5(ir) = ens%energies(ir)
+          write(ens_lbl_h5(ir), '(A,I0)') 'KR_SA_GASSCF_R', ir
+#endif
        end do
        write(lu, '(A)') '</State Ensemble Metadata>'
 
@@ -2925,9 +3112,17 @@ contains
              end if
              call spinor_rdm_to_ao(n_sp, nao_l, xa_l, xb_l, droot, d_root_ao)
              rdm_sc = matmul(transpose(sc_proj), matmul(d_root_ao, sc_proj))
+#ifdef ENABLE_AIM_HDF5
+             ss_blk_i = ss_blk_i + 1
+             ss_state_h5(ss_blk_i) = ir
+             ss_kind_h5(ss_blk_i) = merge('CI_UNRELAXED', 'ZVEC_RELAXED', ks == 1)
+#endif
              do i = 1, n_orth
                 do j = 1, n_orth
                    rdm_flat((i - 1) * n_orth + j) = rdm_sc(i, j)
+#ifdef ENABLE_AIM_HDF5
+                   ss_mats_h5(j, i, ss_blk_i) = rdm_sc(i, j)
+#endif
                 end do
              end do
              write(lu, '(A)') '<RDM Block>'
@@ -3009,9 +3204,27 @@ contains
 
     allocate(ql_prim(prim_l%n_prim, 4))
     if (prim_s%n_prim > 0) allocate(qs_prim(prim_s%n_prim, 4))
+#ifdef ENABLE_AIM_HDF5
+    use_h5 = mh5_is_available()
+    if (use_h5) then
+       allocate(ql_h5(4, prim_l%n_prim, n_kp))
+       allocate(sl_h5(4, prim_l%n_prim, 2 * n_kp))
+       if (prim_s%n_prim > 0) then
+          allocate(qs_h5(4, prim_s%n_prim, n_kp))
+          allocate(ss_spinor_h5(4, prim_s%n_prim, 2 * n_kp))
+       end if
+    end if
+#endif
     write(lu, '(A)') '<Kramers Spinor Quaternion Coefficients>'
     do p = 1, n_kp
        ql_prim = matmul(prim_l%prim_to_ao, c_elec(1:nao_l, p, 1:4))
+#ifdef ENABLE_AIM_HDF5
+       if (use_h5) then
+          do i = 1, prim_l%n_prim
+             ql_h5(1:4, i, p) = ql_prim(i, 1:4)
+          end do
+       end if
+#endif
        write(lu, '(A)') '<Kramers Pair>'
        write(lu, '(1X,I0,1X,ES23.15,1X,ES23.15,1X,I0)') p, eig_elec(p), occ_elec(p), shid_elec(p)
        write(lu, '(A)') '<Large Quaternion Q0 Q1 Q2 Q3>'
@@ -3021,6 +3234,13 @@ contains
        write(lu, '(A)') '</Large Quaternion Q0 Q1 Q2 Q3>'
        if (prim_s%n_prim > 0) then
           qs_prim = matmul(prim_s%prim_to_ao, c_elec(nao_l+1:nao_l+nao_s, p, 1:4))
+#ifdef ENABLE_AIM_HDF5
+          if (use_h5) then
+             do i = 1, prim_s%n_prim
+                qs_h5(1:4, i, p) = qs_prim(i, 1:4)
+             end do
+          end if
+#endif
           write(lu, '(A)') '<Small Quaternion Q0 Q1 Q2 Q3>'
           do i = 1, prim_s%n_prim
              write(lu, '(4(1X,ES23.15))') qs_prim(i, 1), qs_prim(i, 2), qs_prim(i, 3), qs_prim(i, 4)
@@ -3045,12 +3265,28 @@ contains
        write(lu, '(A)') '<Large Spinor AlphaRe AlphaIm BetaRe BetaIm>'
        do i = 1, prim_l%n_prim
           write(lu, '(4(1X,ES23.15))') ql_prim(i, 1), ql_prim(i, 2), -ql_prim(i, 3), ql_prim(i, 4)
+#ifdef ENABLE_AIM_HDF5
+          if (use_h5) then
+             sl_h5(1, i, 2*p-1) =  ql_prim(i, 1)
+             sl_h5(2, i, 2*p-1) =  ql_prim(i, 2)
+             sl_h5(3, i, 2*p-1) = -ql_prim(i, 3)
+             sl_h5(4, i, 2*p-1) =  ql_prim(i, 4)
+          end if
+#endif
        end do
        write(lu, '(A)') '</Large Spinor AlphaRe AlphaIm BetaRe BetaIm>'
        if (prim_s%n_prim > 0) then
           write(lu, '(A)') '<Small Spinor AlphaRe AlphaIm BetaRe BetaIm>'
           do i = 1, prim_s%n_prim
              write(lu, '(4(1X,ES23.15))') qs_prim(i, 1), qs_prim(i, 2), -qs_prim(i, 3), qs_prim(i, 4)
+#ifdef ENABLE_AIM_HDF5
+             if (use_h5) then
+                ss_spinor_h5(1, i, 2*p-1) =  qs_prim(i, 1)
+                ss_spinor_h5(2, i, 2*p-1) =  qs_prim(i, 2)
+                ss_spinor_h5(3, i, 2*p-1) = -qs_prim(i, 3)
+                ss_spinor_h5(4, i, 2*p-1) =  qs_prim(i, 4)
+             end if
+#endif
           end do
           write(lu, '(A)') '</Small Spinor AlphaRe AlphaIm BetaRe BetaIm>'
        end if
@@ -3062,12 +3298,28 @@ contains
        write(lu, '(A)') '<Large Spinor AlphaRe AlphaIm BetaRe BetaIm>'
        do i = 1, prim_l%n_prim
           write(lu, '(4(1X,ES23.15))') ql_prim(i, 3), ql_prim(i, 4), ql_prim(i, 1), -ql_prim(i, 2)
+#ifdef ENABLE_AIM_HDF5
+          if (use_h5) then
+             sl_h5(1, i, 2*p) =  ql_prim(i, 3)
+             sl_h5(2, i, 2*p) =  ql_prim(i, 4)
+             sl_h5(3, i, 2*p) =  ql_prim(i, 1)
+             sl_h5(4, i, 2*p) = -ql_prim(i, 2)
+          end if
+#endif
        end do
        write(lu, '(A)') '</Large Spinor AlphaRe AlphaIm BetaRe BetaIm>'
        if (prim_s%n_prim > 0) then
           write(lu, '(A)') '<Small Spinor AlphaRe AlphaIm BetaRe BetaIm>'
           do i = 1, prim_s%n_prim
              write(lu, '(4(1X,ES23.15))') qs_prim(i, 3), qs_prim(i, 4), qs_prim(i, 1), -qs_prim(i, 2)
+#ifdef ENABLE_AIM_HDF5
+             if (use_h5) then
+                ss_spinor_h5(1, i, 2*p) =  qs_prim(i, 3)
+                ss_spinor_h5(2, i, 2*p) =  qs_prim(i, 4)
+                ss_spinor_h5(3, i, 2*p) =  qs_prim(i, 1)
+                ss_spinor_h5(4, i, 2*p) = -qs_prim(i, 2)
+             end if
+#endif
           end do
           write(lu, '(A)') '</Small Spinor AlphaRe AlphaIm BetaRe BetaIm>'
        end if
@@ -3160,8 +3412,352 @@ contains
     write(lu, '(A)') '<End of WFX File>'
     close(lu)
 
+#ifdef ENABLE_AIM_WFX
     write(lupri, '(A/)') ' * PGA-WFX-2.0 native Fortran file written to DIRAC.wfx'
+#endif
 
+#ifdef ENABLE_AIM_HDF5
+    if (use_h5) then
+       lu_h5 = mh5_create_file('DIRAC.aim.h5')
+       call mh5_init_attr(lu_h5, 'format', 'aimh5')
+       call mh5_init_attr(lu_h5, 'format_name', 'AIM HDF5')
+       call mh5_init_attr(lu_h5, 'format_version', '1.0.0')
+       call mh5_init_attr(lu_h5, 'hdf5_libver', 'v110')
+       call mh5_init_attr(lu_h5, 'units', 'hartree_atomic_units')
+       call mh5_init_attr(lu_h5, 'index_base', 0_int64)
+       call mh5_init_attr(lu_h5, 'producer', 'DIRAC')
+       call mh5_init_attr(lu_h5, 'source_format', 'PGA-WFX-2.0')
+       call mh5_init_attr(lu_h5, 'title', trim(title_str))
+
+       g_geom = mh5_create_group(lu_h5, 'geometry')
+       g_sys  = mh5_create_group(lu_h5, 'system')
+       g_bas  = mh5_create_group(lu_h5, 'basis')
+       g_orb  = mh5_create_group(lu_h5, 'orbitals')
+       g_rdm  = mh5_create_group(lu_h5, 'rdm')
+       g_fld  = mh5_create_group(lu_h5, 'fields')
+       g_mc   = mh5_create_group(lu_h5, 'multicomponent')
+       g_int  = mh5_create_group(lu_h5, 'integrals')
+       g_approx = mh5_create_group(lu_h5, 'approx_density')
+       g_qt   = mh5_create_group(lu_h5, 'aim')
+       g_meta = mh5_create_group(lu_h5, 'metadata')
+       g_traj = mh5_create_group(lu_h5, 'trajectory')
+       g_resp = mh5_create_group(lu_h5, 'response')
+       g_pass = mh5_create_group(lu_h5, 'wfx_passthrough')
+
+       ! /geometry
+       call h5_put_i0(g_geom, 'n_atoms', nucdep)
+       allocate(atnum_r_h5(nucdep))
+       atnum_r_h5 = dble(all_atomic_number)
+       call h5_put_r1(g_geom, 'atomic_numbers', nucdep, atnum_r_h5)
+       deallocate(atnum_r_h5)
+       call h5_put_r1(g_geom, 'nuclear_charges', nucdep, all_charge)
+       call h5_put_r2(g_geom, 'coordinates_bohr', 3, nucdep, all_coord)
+       call h5_put_s1(g_geom, 'nuclear_names', nucdep, 8, all_names)
+       call h5_put_s0(g_geom, 'nuclear_charge_model', merge('GAUSSIAN', 'POINT   ', gaunuc))
+       call h5_put_r1(g_geom, 'nuclear_gaussian_exponents', nucdep, all_gnuexp)
+
+       ! /system
+       call h5_put_s0(g_sys, 'title', trim(title_str))
+       call h5_put_s0(g_sys, 'keywords', 'GTO')
+       call h5_put_s0(g_sys, 'model', trim(model_str))
+       call h5_put_r0(g_sys, 'net_charge', net_chg)
+       call h5_put_r0(g_sys, 'n_electrons', dble(n_elec_int))
+       call h5_put_i0(g_sys, 'n_alpha_electrons', n_alpha)
+       call h5_put_i0(g_sys, 'n_beta_electrons', n_beta)
+       call h5_put_i0(g_sys, 'multiplicity', mult_2s1)
+       call h5_put_i0(g_sys, 'n_perturbations', npert)
+       call h5_put_r0(g_sys, 'energy_hartree', toterg)
+       call h5_put_r0(g_sys, 'virial_ratio', 2.0d0)
+       call h5_put_i0(g_sys, 'is_four_component', 1)
+       call h5_put_i0(g_sys, 'is_spinor', 1)
+       call h5_put_i0(g_sys, 'is_spin_free', 0)
+       call h5_put_r0(g_sys, 'c_au', cval)
+       call h5_put_s0(g_sys, 'relativistic_hamiltonian', trim(ham_str))
+       call h5_put_s0(g_sys, 'kramers_symmetry_mode', &
+            merge('KU', 'KR', maxval(dabs(bfield)) > 1.0d-14 .or. (sagas_act .and. ens%ku_mode == 1)))
+       call h5_put_s0(g_sys, 'aim_extended_wfx_version', 'AIM-WFX-3.0  DIRAC')
+       call h5_put_s0(g_sys, 'pga_extended_wfx_version', 'PGA-WFX-2.0  DIRAC')
+
+       ! /basis (unrolled explicit 1D lx, ly, lz, 0-based center_index, zero keith_type)
+       g_el  = mh5_create_group(g_bas, 'electronic_large')
+       g_elu = mh5_create_group(g_el, 'unrolled_primitives')
+       call h5_put_i0(g_elu, 'n_primitives', prim_l%n_prim)
+       if (prim_l%n_prim > 0) then
+          allocate(ctr0_l_h5(prim_l%n_prim))
+          ctr0_l_h5 = prim_l%center - 1
+          call h5_put_i1(g_elu, 'center_index', prim_l%n_prim, ctr0_l_h5)
+          deallocate(ctr0_l_h5)
+          call h5_put_i1(g_elu, 'lx', prim_l%n_prim, prim_l%lx)
+          call h5_put_i1(g_elu, 'ly', prim_l%n_prim, prim_l%ly)
+          call h5_put_i1(g_elu, 'lz', prim_l%n_prim, prim_l%lz)
+          call h5_put_r1(g_elu, 'exponents', prim_l%n_prim, prim_l%exponent)
+       end if
+       call mh5_close_group(g_elu)
+       call mh5_close_group(g_el)
+
+       if (prim_s%n_prim > 0) then
+          g_es  = mh5_create_group(g_bas, 'electronic_small')
+          g_esu = mh5_create_group(g_es, 'unrolled_primitives')
+          call h5_put_i0(g_esu, 'n_primitives', prim_s%n_prim)
+          allocate(ctr0_s_h5(prim_s%n_prim))
+          ctr0_s_h5 = prim_s%center - 1
+          call h5_put_i1(g_esu, 'center_index', prim_s%n_prim, ctr0_s_h5)
+          deallocate(ctr0_s_h5)
+          call h5_put_i1(g_esu, 'lx', prim_s%n_prim, prim_s%lx)
+          call h5_put_i1(g_esu, 'ly', prim_s%n_prim, prim_s%ly)
+          call h5_put_i1(g_esu, 'lz', prim_s%n_prim, prim_s%lz)
+          call h5_put_r1(g_esu, 'exponents', prim_s%n_prim, prim_s%exponent)
+          call mh5_close_group(g_esu)
+          call mh5_close_group(g_es)
+       end if
+
+       ! /orbitals (scalar NOs + 4c Kramers spinor basis & quaternions)
+       call h5_put_i0(g_orb, 'mo_count', n_occ_no)
+       call h5_put_r1(g_orb, 'occupations', n_occ_no, no_occ(1:n_occ_no))
+       call h5_put_r1(g_orb, 'energies_hartree', n_occ_no, no_ene(1:n_occ_no))
+       allocate(spin_types_h5(n_occ_no))
+       spin_types_h5 = 'Alpha and Beta'
+       call h5_put_s1(g_orb, 'spin_types', n_occ_no, 16, spin_types_h5)
+       deallocate(spin_types_h5)
+       call h5_put_r2(g_orb, 'prim_coeffs_re', prim_l%n_prim, n_occ_no, c_no_prim(:, 1:n_occ_no))
+       call h5_put_i0(g_orb, 'extended_mo_count', n_orth)
+       call h5_put_r2(g_orb, 'extended_prim_coeffs_re', prim_l%n_prim, n_orth, c_no_prim(:, 1:n_orth))
+       call h5_put_i0(g_orb, 'n_spinors', 2 * n_kp)
+       call h5_put_i0(g_orb, 'n_kramers_pairs', n_kp)
+
+       allocate(pair0_h5(n_kp), sp_pair0_h5(2*n_kp), sp_bar_h5(2*n_kp), sp_cls_h5(2*n_kp), sp_ene_h5(2*n_kp))
+       do p = 1, n_kp
+          pair0_h5(p) = p - 1
+          sp_pair0_h5(2*p-1) = p - 1;     sp_pair0_h5(2*p) = p - 1
+          sp_bar_h5(2*p-1) = 1;           sp_bar_h5(2*p) = -1
+          sp_ene_h5(2*p-1) = eig_elec(p); sp_ene_h5(2*p) = eig_elec(p)
+          sp_cls_h5(2*p-1) = sp_class(p); sp_cls_h5(2*p) = sp_class(p)
+       end do
+
+       g_spb = mh5_create_group(g_orb, 'spinor_basis')
+       call h5_put_i1(g_spb, 'pair_index', 2 * n_kp, sp_pair0_h5)
+       call h5_put_i1(g_spb, 'kramers_partner', 2 * n_kp, sp_bar_h5)
+       call h5_put_r1(g_spb, 'energies_hartree', 2 * n_kp, sp_ene_h5)
+       call h5_put_r1(g_spb, 'occupations', 2 * n_kp, occ_sp(1:2*n_kp))
+       call h5_put_i1(g_spb, 'shell_class', 2 * n_kp, sp_cls_h5)
+       call h5_put_r3(g_spb, 'large_alpha_beta_re_im', 4, prim_l%n_prim, 2 * n_kp, sl_h5)
+       if (prim_s%n_prim > 0) then
+          call h5_put_r3(g_spb, 'small_alpha_beta_re_im', 4, prim_s%n_prim, 2 * n_kp, ss_spinor_h5)
+       end if
+       call mh5_close_group(g_spb)
+
+       g_kq = mh5_create_group(g_orb, 'kramers_quaternion')
+       call h5_put_i1(g_kq, 'pair_index', n_kp, pair0_h5)
+       call h5_put_r1(g_kq, 'energies_hartree', n_kp, eig_elec(1:n_kp))
+       call h5_put_r1(g_kq, 'occupations', n_kp, occ_elec(1:n_kp))
+       call h5_put_i1(g_kq, 'shell_class', n_kp, shid_elec(1:n_kp))
+       call h5_put_r3(g_kq, 'large_q0123', 4, prim_l%n_prim, n_kp, ql_h5)
+       if (prim_s%n_prim > 0) then
+          call h5_put_r3(g_kq, 'small_q0123', 4, prim_s%n_prim, n_kp, qs_h5)
+       end if
+       call mh5_close_group(g_kq)
+       deallocate(pair0_h5, sp_pair0_h5, sp_bar_h5, sp_cls_h5, sp_ene_h5)
+
+       ! /rdm
+       g_ens = mh5_create_group(g_rdm, 'state_ensemble')
+       call h5_put_i0(g_ens, 'state_count', size(ens_idx_h5))
+       ens_idx_h5 = ens_idx_h5 - 1
+       call h5_put_i1(g_ens, 'state_index', size(ens_idx_h5), ens_idx_h5)
+       call h5_put_i1(g_ens, 'multiplicity', size(ens_mult_h5), ens_mult_h5)
+       call h5_put_i1(g_ens, 'irrep', size(ens_irrep_h5), ens_irrep_h5)
+       call h5_put_r1(g_ens, 'weight', size(ens_w_h5), ens_w_h5)
+       call h5_put_r1(g_ens, 'energy_hartree', size(ens_e_h5), ens_e_h5)
+       call h5_put_s1(g_ens, 'label', size(ens_lbl_h5), 64, ens_lbl_h5)
+       call mh5_close_group(g_ens)
+
+       g_ss = mh5_create_group(g_rdm, 'state_specific_1rdm')
+       call h5_put_i0(g_ss, 'block_count', nb_ss_h5)
+       call h5_put_i0(g_ss, 'dimension', n_orth)
+       ss_state_h5 = ss_state_h5 - 1
+       call h5_put_i1(g_ss, 'state_index', nb_ss_h5, ss_state_h5)
+       call h5_put_s1(g_ss, 'kind', nb_ss_h5, 32, ss_kind_h5)
+       call h5_put_r3(g_ss, 'matrices', n_orth, n_orth, nb_ss_h5, ss_mats_h5)
+       call mh5_close_group(g_ss)
+
+       if (sagas_act .and. n_act_no_2rdm > 0) then
+          g_a2 = mh5_create_group(g_rdm, 'active_2rdm')
+          call h5_put_i0(g_a2, 'n_active', n_act_no_2rdm)
+          allocate(a2_idx0_h5(n_act_no_2rdm))
+          a2_idx0_h5 = act_no_1based - 1
+          call h5_put_i1(g_a2, 'active_mo_indices', n_act_no_2rdm, a2_idx0_h5)
+          deallocate(a2_idx0_h5)
+          call h5_put_i0(g_a2, 'block_count', 1)
+          s_num_h5(1) = 0
+          call h5_put_i1(g_a2, 'state_index', 1, s_num_h5)
+          call h5_put_r2(g_a2, 'tensors', n_act_no_2rdm**4, 1, reshape(p2_no_flat, [n_act_no_2rdm**4, 1]))
+          call mh5_close_group(g_a2)
+       end if
+
+       if (ccsdg_act) then
+          cc_prov_h5(1) = trim(cc_rdm%density_kind)
+          write(cc_prov_h5(2), '(2(1X,I0),5(1X,ES23.15),2(1X,I0))') &
+               cc_rdm%n_electrons_reference, cc_rdm%n_open_shells, cc_rdm%electron_count, cc_rdm%amplitude_rms, &
+               cc_rdm%amplitude_tolerance, cc_rdm%lambda_rms, cc_rdm%lambda_tolerance, &
+               cc_rdm%amplitude_iterations, cc_rdm%lambda_iterations
+          cc_prov_h5(2) = adjustl(cc_prov_h5(2))
+          call h5_put_s1(g_rdm, 'ccsdg_density_provenance', 2, 160, cc_prov_h5)
+          cc_ord_h5(1) = 'DIRAC quaternion MO order: irrep-major Kramers pairs'
+          cc_ord_h5(2) = 'Spinor index 2p-1 is unbarred; 2p is barred'
+          cc_ord_h5(3) = 'Exported C1 pair p maps to source pair mo_index_C1[p]; positronic pairs excluded'
+          call h5_put_s1(g_rdm, 'ccsdg_density_basis_order', 3, 160, cc_ord_h5)
+
+          g_cck = mh5_create_group(g_rdm, 'kramers_1rdm')
+          call h5_put_i0(g_cck, 'block_count', 1)
+          s_num_h5(1) = 0
+          call h5_put_i1(g_cck, 'state_index', 1, s_num_h5)
+          krdm_kind_h5(1) = 'CCSDG_LAMBDA_UNRELAXED'
+          call h5_put_s1(g_cck, 'kind', 1, 64, krdm_kind_h5)
+          s_num_h5(1) = n_sp
+          call h5_put_i1(g_cck, 'dimension', 1, s_num_h5)
+          call h5_put_r3(g_cck, 're', n_sp, n_sp, 1, reshape(spinor_rdm_re, [n_sp, n_sp, 1]))
+          call h5_put_r3(g_cck, 'im', n_sp, n_sp, 1, reshape(spinor_rdm_im, [n_sp, n_sp, 1]))
+          call mh5_close_group(g_cck)
+       else if (.not. sagas_act .and. n_sp > 0) then
+          g_cck = mh5_create_group(g_rdm, 'kramers_1rdm')
+          call h5_put_i0(g_cck, 'block_count', 1)
+          s_num_h5(1) = 0
+          call h5_put_i1(g_cck, 'state_index', 1, s_num_h5)
+          krdm_kind_h5(1) = 'CI_UNRELAXED'
+          call h5_put_s1(g_cck, 'kind', 1, 64, krdm_kind_h5)
+          s_num_h5(1) = n_sp
+          call h5_put_i1(g_cck, 'dimension', 1, s_num_h5)
+          call h5_put_r3(g_cck, 're', n_sp, n_sp, 1, reshape(spinor_rdm_re, [n_sp, n_sp, 1]))
+          call h5_put_r3(g_cck, 'im', n_sp, n_sp, 1, reshape(spinor_rdm_im, [n_sp, n_sp, 1]))
+          call mh5_close_group(g_cck)
+       end if
+
+       call write_sagasscf_wfx_blocks_fortran(0, gid_rdm_in=g_rdm)
+
+       ! /fields
+       call h5_put_i0(g_fld, 'has_ext_field_frame', 0)
+       call h5_put_r1(g_fld, 'ext_efield_au', 3, efield)
+       call h5_put_r1(g_fld, 'ext_bfield_au', 3, bfield)
+       if (has_gauge_origin) call h5_put_r1(g_fld, 'gauge_origin_bohr', 3, gauge_origin)
+       if (maxval(dabs(vec_pot)) > 1.0d-15) call h5_put_r1(g_fld, 'vector_potential_au', 3, vec_pot)
+       call h5_put_i0(g_fld, 'london_giao', merge(1, 0, london_flag))
+       if (doxlr .and. nbfreq > 0) then
+          g_em = mh5_create_group(g_fld, 'pulse_modes')
+          call h5_put_i0(g_em, 'mode_count', nbfreq)
+          allocate(em_env_h5(nbfreq), em_p5_h5(5, nbfreq))
+          allocate(em_e_h5(3, nbfreq), em_b_h5(3, nbfreq), em_a_h5(3, nbfreq), em_z_h5(3, nbfreq))
+          em_p5_h5 = 0.0d0
+          em_z_h5  = 0.0d0
+          do i = 1, nbfreq
+             em_env_h5(i) = merge(0, 1, dabs(bfreq(i)) <= 1.0d-14)
+             em_p5_h5(1, i) = dble(bfreq(i))
+             em_p5_h5(2, i) = merge(dble(dmpfrlr), 0.0d0, xlr_imfreq)
+             em_e_h5(1:3, i) = efield(1:3)
+             em_b_h5(1:3, i) = bfield(1:3)
+             em_a_h5(1:3, i) = vec_pot(1:3)
+          end do
+          call h5_put_i1(g_em, 'envelope', nbfreq, em_env_h5)
+          call h5_put_r2(g_em, 'params', 5, nbfreq, em_p5_h5)
+          call h5_put_r2(g_em, 'e_re', 3, nbfreq, em_e_h5)
+          call h5_put_r2(g_em, 'e_im', 3, nbfreq, em_z_h5)
+          call h5_put_r2(g_em, 'b_re', 3, nbfreq, em_b_h5)
+          call h5_put_r2(g_em, 'b_im', 3, nbfreq, em_z_h5)
+          call h5_put_r2(g_em, 'a_re', 3, nbfreq, em_a_h5)
+          call h5_put_r2(g_em, 'a_im', 3, nbfreq, em_z_h5)
+          deallocate(em_env_h5, em_p5_h5, em_e_h5, em_b_h5, em_a_h5, em_z_h5)
+          call mh5_close_group(g_em)
+       end if
+
+       ! /multicomponent (purely electronic in DIRAC)
+       call h5_put_i0(g_mc, 'n_species', 0)
+
+       ! /integrals
+       call h5_put_i0(g_int, 'has_integrals', 1)
+       call h5_put_s0(g_int, 'basis_space', 'unrolled_primitives')
+       call h5_put_i0(g_int, 'n_basis', prim_l%n_prim)
+       call h5_put_s0(g_int, 'eri_notation', 'chemist_pq_rs')
+       call h5_put_s0(g_int, 'provider', 'DIRAC')
+       call h5_put_r0(g_int, 'core_energy_hartree', potnuc)
+       g_i1e = mh5_create_group(g_int, 'one_electron')
+       if (prim_l%n_prim > 0) then
+          call h5_put_r2(g_i1e, 'overlap', prim_l%n_prim, prim_l%n_prim, smat_l)
+       end if
+       call mh5_close_group(g_i1e)
+       g_irel = mh5_create_group(g_int, 'relativistic')
+       if (prim_l%n_prim > 0) then
+          call h5_put_r2(g_irel, 'overlap_large', prim_l%n_prim, prim_l%n_prim, smat_l)
+       end if
+       if (prim_s%n_prim > 0) then
+          call h5_put_r2(g_irel, 'overlap_small', prim_s%n_prim, prim_s%n_prim, smat_s)
+       end if
+       call mh5_close_group(g_irel)
+
+       ! /approx_density project placeholder
+       call h5_put_i0(g_approx, 'present', 0)
+
+       ! /aim project placeholder (populated later by libaim)
+       call h5_put_s0(g_qt, 'status', 'pending')
+       call h5_put_i0(g_qt, 'has_topology', 0)
+       call h5_put_i0(g_qt, 'has_basins', 0)
+       call h5_put_i0(g_qt, 'has_iqa', 0)
+
+       ! /metadata
+       call h5_put_s0(g_meta, 'producer', 'DIRAC')
+       call h5_put_s0(g_meta, 'format_version', '1.0.0')
+       call h5_put_s0(g_meta, 'wfx_source_tag', 'PGA-WFX-2.0  DIRAC')
+
+       ! /response
+       g_inv = mh5_create_group(g_resp, 'density_invariants')
+       call h5_put_r0(g_inv, 'Integrated_PsiDag_Psi', q_osmotic)
+       call h5_put_r0(g_inv, 'Integrated_PsiBar_Psi', q_dirac_bar)
+       call h5_put_r0(g_inv, 'Integrated_Large_RhoL', q_large)
+       call h5_put_r0(g_inv, 'Integrated_Small_RhoS', q_small)
+       call h5_put_r0(g_inv, 'Max_Spinor_Orthonormality_Error', max_ortho_err)
+       call mh5_close_group(g_inv)
+       if (london_flag .or. has_gauge_origin) then
+          g_mg = mh5_create_group(g_resp, 'magnetic_gauge')
+          call h5_put_i0(g_mg, 'LONDON_GIAO', merge(1, 0, london_flag))
+          call h5_put_i0(g_mg, 'GAGORG_SET', merge(1, 0, has_gauge_origin))
+          call h5_put_r1(g_mg, 'GAGORG', 3, gauge_origin)
+          call mh5_close_group(g_mg)
+       end if
+       if (doxlr .and. nbfreq > 0) then
+          g_frq = mh5_create_group(g_resp, 'linear_response_frequencies')
+          call h5_put_i0(g_frq, 'frequency_count', nbfreq)
+          call h5_put_i0(g_frq, 'imaginary_flag', merge(1, 0, xlr_imfreq))
+          call h5_put_r0(g_frq, 'damping', merge(dble(dmpfrlr), 0.0d0, xlr_imfreq))
+          allocate(frq_vals_h5(nbfreq))
+          do i = 1, nbfreq
+             frq_vals_h5(i) = dble(bfreq(i))
+          end do
+          call h5_put_r1(g_frq, 'frequencies', nbfreq, frq_vals_h5)
+          deallocate(frq_vals_h5)
+          call mh5_close_group(g_frq)
+       end if
+
+       call mh5_close_group(g_pass)
+       call mh5_close_group(g_resp)
+       call mh5_close_group(g_traj)
+       call mh5_close_group(g_meta)
+       call mh5_close_group(g_qt)
+       call mh5_close_group(g_approx)
+       call mh5_close_group(g_int)
+       call mh5_close_group(g_mc)
+       call mh5_close_group(g_fld)
+       call mh5_close_group(g_rdm)
+       call mh5_close_group(g_orb)
+       call mh5_close_group(g_bas)
+       call mh5_close_group(g_sys)
+       call mh5_close_group(g_geom)
+       call mh5_close_file(lu_h5)
+       write(lupri, '(A/)') ' * AIM HDF5 (aimh5 v1.0) native HDF5 file written to DIRAC.aim.h5'
+    end if
+    if (allocated(ql_h5)) deallocate(ql_h5)
+    if (allocated(qs_h5)) deallocate(qs_h5)
+    if (allocated(sl_h5)) deallocate(sl_h5)
+    if (allocated(ss_spinor_h5)) deallocate(ss_spinor_h5)
+    if (allocated(ens_idx_h5)) deallocate(ens_idx_h5, ens_mult_h5, ens_irrep_h5, ens_w_h5, ens_e_h5, ens_lbl_h5)
+    if (allocated(ss_state_h5)) deallocate(ss_state_h5, ss_kind_h5, ss_mats_h5)
+#endif
     if (allocated(spinor_rdm_re)) deallocate(spinor_rdm_re, spinor_rdm_im)
     if (allocated(act_no_1based)) deallocate(act_no_1based, p2_no_flat)
 
@@ -3179,8 +3775,18 @@ contains
     if (allocated(cc_rdm%n_mo_per_irrep)) deallocate(cc_rdm%n_mo_per_irrep)
   end subroutine pga_export_wfx_impl
 
-  subroutine write_sagasscf_wfx_blocks_fortran(lu)
+  subroutine write_sagasscf_wfx_blocks_fortran(lu, gid_rdm_in)
     integer, intent(in) :: lu
+#ifdef ENABLE_AIM_HDF5
+    integer(int64), intent(in), optional :: gid_rdm_in
+    integer(int64) :: g_conv, g_gas, g_k1, g_kt, g_k2
+    logical :: do_h5
+    integer :: nb_k, blk_i
+    integer, allocatable :: k1_st(:), k1_dim(:), kt_bra(:), kt_ket(:), k2_st(:), k2_map0(:)
+    character(len=64), allocatable :: k1_kind(:)
+    character(len=64), allocatable :: k2_kind(:)
+    real(8), allocatable :: k1_re(:,:), k1_im(:,:), kt_re(:,:), kt_im(:,:), p2_mat(:,:)
+#endif
     logical :: sagas_act, do_wfx
     integer :: iv1(1), n_gas, n_inact, n_aelec, n_sp, n_roots, n_ktdm, has_zvec, k, n2
     integer, allocatable :: gas_tbl(:), ktdm_p(:)
@@ -3192,7 +3798,13 @@ contains
     real(8), allocatable :: p2_re(:), p2_im(:)
 
     do_wfx = (lu /= 0)
+#ifdef ENABLE_AIM_HDF5
+    do_h5 = .false.
+    if (present(gid_rdm_in)) do_h5 = (gid_rdm_in > 0_int64)
+    if (.not. do_wfx .and. .not. do_h5) return
+#else
     if (.not. do_wfx) return
+#endif
 
     call checkpoint_query('/result/krmcscf_sagasscf/active', exist=sagas_act)
     if (.not. sagas_act) return
@@ -3224,6 +3836,14 @@ contains
        write(lu, '(1X,A)') trim(conv_txt)
        write(lu, '(A)') '</KR-SA-GASSCF Convergence>'
     end if
+#ifdef ENABLE_AIM_HDF5
+    if (do_h5) then
+       g_conv = mh5_create_group(gid_rdm_in, 'kr_sa_gasscf')
+       call h5_put_s0(g_conv, 'status', merge('CONVERGED    ', 'NOT CONVERGED', conv_ok))
+       call h5_put_s0(g_conv, 'detail', trim(conv_txt))
+       call mh5_close_group(g_conv)
+    end if
+#endif
 
     allocate(gas_tbl(4 * n_gas))
     call checkpoint_read('/result/krmcscf_sagasscf/gas_table', idata=gas_tbl)
@@ -3235,6 +3855,14 @@ contains
        end do
        write(lu, '(A)') '</GAS Subspace Specification>'
     end if
+#ifdef ENABLE_AIM_HDF5
+    if (do_h5) then
+       g_gas = mh5_create_group(gid_rdm_in, 'gas_subspace')
+       call h5_put_i1(g_gas, 'header', 3, [n_gas, n_inact, n_aelec])
+       call h5_put_i2(g_gas, 'table', 4, n_gas, reshape(gas_tbl, [4, n_gas]))
+       call mh5_close_group(g_gas)
+    end if
+#endif
     deallocate(gas_tbl)
 
     n2 = n_sp * n_sp
@@ -3272,6 +3900,38 @@ contains
        end do
        write(lu, '(A)') '</Kramers State Specific Spinor 1-RDMs>'
     end if
+#ifdef ENABLE_AIM_HDF5
+    if (do_h5) then
+       nb_k = n_roots * (1 + merge(1, 0, has_zvec == 1))
+       allocate(k1_st(nb_k), k1_dim(nb_k), k1_kind(nb_k), k1_re(n2, nb_k), k1_im(n2, nb_k))
+       blk_i = 0
+       do k = 1, n_roots
+          blk_i = blk_i + 1
+          k1_st(blk_i) = k - 1
+          k1_dim(blk_i) = n_sp
+          k1_kind(blk_i) = 'CI_UNRELAXED'
+          k1_re(:, blk_i) = rdm_re((k-1)*n2 + 1 : k*n2)
+          k1_im(:, blk_i) = rdm_im((k-1)*n2 + 1 : k*n2)
+          if (has_zvec == 1) then
+             blk_i = blk_i + 1
+             k1_st(blk_i) = k - 1
+             k1_dim(blk_i) = n_sp
+             k1_kind(blk_i) = 'ZVEC_RELAXED'
+             k1_re(:, blk_i) = rdm_rrel((k-1)*n2 + 1 : k*n2)
+             k1_im(:, blk_i) = rdm_irel((k-1)*n2 + 1 : k*n2)
+          end if
+       end do
+       g_k1 = mh5_create_group(gid_rdm_in, 'kramers_1rdm')
+       call h5_put_i0(g_k1, 'block_count', nb_k)
+       call h5_put_i1(g_k1, 'state_index', nb_k, k1_st)
+       call h5_put_s1(g_k1, 'kind', nb_k, 64, k1_kind)
+       call h5_put_i1(g_k1, 'dimension', nb_k, k1_dim)
+       call h5_put_r3(g_k1, 're', n_sp, n_sp, nb_k, reshape(k1_re, [n_sp, n_sp, nb_k]))
+       call h5_put_r3(g_k1, 'im', n_sp, n_sp, nb_k, reshape(k1_im, [n_sp, n_sp, nb_k]))
+       call mh5_close_group(g_k1)
+       deallocate(k1_st, k1_dim, k1_kind, k1_re, k1_im)
+    end if
+#endif
     deallocate(rdm_re, rdm_im, rdm_rrel, rdm_irel)
 
     if (n_ktdm > 0) then
@@ -3294,6 +3954,26 @@ contains
           end do
           write(lu, '(A)') '</Kramers Transition Spinor 1-RDMs>'
        end if
+#ifdef ENABLE_AIM_HDF5
+       if (do_h5) then
+          allocate(kt_bra(n_ktdm), kt_ket(n_ktdm), kt_re(n2, n_ktdm), kt_im(n2, n_ktdm))
+          do k = 1, n_ktdm
+             kt_bra(k) = ktdm_p(2*k - 1) - 1
+             kt_ket(k) = ktdm_p(2*k) - 1
+             kt_re(:, k) = tdm_re((k-1)*n2 + 1 : k*n2)
+             kt_im(:, k) = tdm_im((k-1)*n2 + 1 : k*n2)
+          end do
+          g_kt = mh5_create_group(gid_rdm_in, 'kramers_transition_1rdm')
+          call h5_put_i0(g_kt, 'block_count', n_ktdm)
+          call h5_put_i1(g_kt, 'bra_state', n_ktdm, kt_bra)
+          call h5_put_i1(g_kt, 'ket_state', n_ktdm, kt_ket)
+          call h5_put_i0(g_kt, 'dimension', n_sp)
+          call h5_put_r3(g_kt, 're', n_sp, n_sp, n_ktdm, reshape(kt_re, [n_sp, n_sp, n_ktdm]))
+          call h5_put_r3(g_kt, 'im', n_sp, n_sp, n_ktdm, reshape(kt_im, [n_sp, n_sp, n_ktdm]))
+          call mh5_close_group(g_kt)
+          deallocate(kt_bra, kt_ket, kt_re, kt_im)
+       end if
+#endif
        deallocate(ktdm_p, tdm_re, tdm_im)
      end if
 
@@ -3335,6 +4015,32 @@ contains
              end do
              write(lu, '(A)') '</Kramers State Specific Active 2-RDMs>'
           end if
+#ifdef ENABLE_AIM_HDF5
+          if (do_h5) then
+             allocate(k2_map0(n_act_k2), k2_st(n_roots), k2_kind(n_roots), p2_mat(n4, n_roots))
+             k2_map0 = k2_map - 1
+             do k = 1, n_roots
+                k2_st(k) = k - 1
+                k2_kind(k) = 'CI_UNRELAXED_GAMMA_APRQ'
+                p2_mat(:, k) = p2_re((k-1)*n4 + 1 : k*n4)
+             end do
+             g_k2 = mh5_create_group(gid_rdm_in, 'kramers_active_2rdm')
+             call h5_put_i0(g_k2, 'n_roots', n_roots)
+             call h5_put_i0(g_k2, 'n_active', n_act_k2)
+             call h5_put_i0(g_k2, 'n_spinors', n_sp)
+             call h5_put_i1(g_k2, 'active_spinor_map', n_act_k2, k2_map0)
+             call h5_put_i0(g_k2, 'block_count', n_roots)
+             call h5_put_i1(g_k2, 'state_index', n_roots, k2_st)
+             call h5_put_s1(g_k2, 'kind', n_roots, 64, k2_kind)
+             call h5_put_r2(g_k2, 're', n4, n_roots, p2_mat)
+             do k = 1, n_roots
+                p2_mat(:, k) = p2_im((k-1)*n4 + 1 : k*n4)
+             end do
+             call h5_put_r2(g_k2, 'im', n4, n_roots, p2_mat)
+             call mh5_close_group(g_k2)
+             deallocate(k2_map0, k2_st, k2_kind, p2_mat)
+          end if
+#endif
           deallocate(k2_map, p2_re, p2_im)
        end if
     end if
@@ -3559,6 +4265,12 @@ subroutine pga_parse_aim_input(lucmd, lupri)
   integer, intent(in) :: lucmd, lupri
   call pga_parse_aim_input_impl(lucmd, lupri)
 end subroutine pga_parse_aim_input
+
+subroutine pga_request_aimh5()
+  use pga_wfx_export_mod, only: pga_request_aimh5_impl
+  implicit none
+  call pga_request_aimh5_impl()
+end subroutine pga_request_aimh5
 
 subroutine pga_export_wfx(wf)
   use pga_wfx_export_mod, only: pga_export_wfx_impl

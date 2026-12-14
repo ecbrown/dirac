@@ -191,7 +191,11 @@ void chunk_dimensions(int rank, const hsize_t *src, hsize_t *dst) {
 INT mh5c_create_file (char* filename) {
         hid_t fapl_id = H5Pcreate(H5P_FILE_ACCESS);
         H5Pset_fclose_degree(fapl_id, H5F_CLOSE_STRONG);
+#if H5_VERSION_GE(1, 10, 0)
+        H5Pset_libver_bounds(fapl_id, H5F_LIBVER_V110, H5F_LIBVER_V110);
+#endif
         hid_t file_id = H5Fcreate(filename, H5F_ACC_TRUNC, H5P_DEFAULT, fapl_id);
+        H5Pclose(fapl_id);
         hid_t attr_id = mh5c_create_attr_scalar_str(file_id, "DIRAC_VERSION", sizeof(_DIRAC_VERSION_));
         mh5c_put_attr_scalar_str(attr_id, _DIRAC_VERSION_);
         mh5c_close_attr(attr_id);

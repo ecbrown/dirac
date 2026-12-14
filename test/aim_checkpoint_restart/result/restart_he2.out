@@ -786,6 +786,8 @@ Total no. of orbitals      (NORB):     2       2       4
    Max |<psi_p|psi_q> - delta_pq|        :   1.33226763E-15
  * PGA-WFX-2.0 native Fortran file written to DIRAC.wfx
 
+ * AIM HDF5 (aimh5 v1.0) native HDF5 file written to DIRAC.aim.h5
+
 
  * Closing HDF5 checkpoint file 
     - Checkpoint file contains all required data, can be used for restarts

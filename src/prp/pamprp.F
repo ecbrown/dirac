@@ -315,7 +315,7 @@ C
          call fde_export_to_file(wf)
       END IF
 
-#ifdef ENABLE_AIM_WFX
+#if defined(ENABLE_AIM_WFX) || defined(ENABLE_AIM_HDF5)
       IF (DOWFX .OR. DOAIM) THEN
          CALL TITLER('Output PGA-WFX-2.0 Expanded Wavefunction','*',118)
          CALL PGA_EXPORT_WFX(WF)

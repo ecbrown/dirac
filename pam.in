@@ -255,6 +255,7 @@ class pam_enviroment:
     # if possible, create or check the hdf5 checkpoint file
         self.checkpoint = True
         self.wfx = False
+        self.aimh5 = False
         self.wfx_section = None
         self.wfx_state_root = None
         self.wfx_state_symmetry = None
@@ -273,6 +274,7 @@ class pam_enviroment:
             'DIRAC.INP',
             '*.cube',
             '*.wfx',
+            '*.aim.h5',
             'AOPROPER',
             'AOMOMAT',
             'BSSMAT',
@@ -642,6 +644,10 @@ Options are also read from ~/.diracrc"""
         group.add_option('--wfx', action='store_true',
                          dest='dest_wfx', default=False,
                          help='export PGA-WFX-2.0 Expanded .wfx file (<output>.wfx) [default: %default]'
+                         )
+        group.add_option('--aimh5', action='store_true',
+                         dest='dest_aimh5', default=False,
+                         help='export canonical AIM HDF5 file (<output>.aim.h5) [default: %default]'
                          )
         group.add_option('--wfx-section', type='choice',
                          choices=('mp2-unrelaxed', 'krci-gascip', 'ccsdg'),
@@ -1084,6 +1090,8 @@ Options are also read from ~/.diracrc"""
             self.checkpoint = False
         if options.dest_wfx or self.wfx_section is not None:
             self.wfx = True
+        if options.dest_aimh5:
+            self.aimh5 = True
 
         if options.dest_noarch:
             self.archive = False
@@ -2129,13 +2137,19 @@ Options are also read from ~/.diracrc"""
             except OSError as exc:
                 print_error_message('PAM ERROR: could not append selected WFX failure to DIRAC output: %s' % exc)
 
-    def convert_selected_wfx(self, command, destination):
+    def convert_selected_wfx(self, command, destination, h5_destination=None):
         pending = None
+        pending_h5 = None
         try:
             descriptor, pending = tempfile.mkstemp(prefix=os.path.basename(destination) + '.selected-',
                                                     suffix='.tmp', dir=self.input_directory)
             os.close(descriptor)
             full_cmd = command + ['--wfx', pending]
+            if h5_destination is not None:
+                desc_h5, pending_h5 = tempfile.mkstemp(prefix=os.path.basename(h5_destination) + '.selected-',
+                                                       suffix='.tmp', dir=self.input_directory)
+                os.close(desc_h5)
+                full_cmd.extend(['--aimh5', pending_h5])
             status = subprocess.call(full_cmd)
             if status != 0:
                 raise ValueError('converter returned status %s' % status)
@@ -2145,17 +2159,21 @@ Options are also read from ~/.diracrc"""
                     raise ValueError('converter produced an incomplete WFX file')
             os.replace(pending, destination)
             pending = None
+            if h5_destination is not None and pending_h5 and os.path.isfile(pending_h5):
+                os.replace(pending_h5, h5_destination)
+                pending_h5 = None
         except (OSError, ValueError) as exc:
             self.mark_selected_wfx_export_failure(str(exc))
         finally:
-            if pending and os.path.isfile(pending):
-                try:
-                    os.remove(pending)
-                except OSError as exc:
-                    print_error_message('PAM WARNING: could not remove temporary WFX %s: %s' % (pending, exc))
+            for tmp_p in (pending, pending_h5):
+                if tmp_p and os.path.isfile(tmp_p):
+                    try:
+                        os.remove(tmp_p)
+                    except OSError as exc:
+                        print_error_message('PAM WARNING: could not remove temporary WFX %s: %s' % (tmp_p, exc))
 
     def export_pga_wfx(self):
-        """Export PGA-WFX (.wfx) using converter or Fortran fallback."""
+        """Export PGA-WFX (.wfx + optional AIM HDF5 .aim.h5) using converter or Fortran fallback."""
         selected_section = getattr(self, 'wfx_section', None)
         if getattr(self, 'dirac_p', None) is not None and self.dirac_p.returncode != 0:
             if selected_section is not None:
@@ -2163,8 +2181,13 @@ Options are also read from ~/.diracrc"""
                     'DIRAC exited with status %s before conversion' % self.dirac_p.returncode)
             return
         enable_aim_wfx = '@ENABLE_AIM_WFX@'.upper() in ('ON', 'TRUE', '1', 'YES')
+        enable_aim_aimh5 = '@ENABLE_AIM_H5@'.upper() in ('ON', 'TRUE', '1', 'YES')
+        enable_hdf5 = '@ENABLE_HDF5@'.upper() in ('ON', 'TRUE', '1', 'YES')
+        do_aimh5 = enable_hdf5 and enable_aim_aimh5
         scr_wfx = os.path.join(self.scratch_dir, 'DIRAC.wfx')
         local_dirac_wfx = os.path.join(self.input_directory, 'DIRAC.wfx')
+        scr_aim_h5 = os.path.join(self.scratch_dir, 'DIRAC.aim.h5')
+        local_dirac_aim_h5 = os.path.join(self.input_directory, 'DIRAC.aim.h5')
         scr_meta = os.path.join(self.scratch_dir, 'PGA_WFX_META.txt')
         scr_h5 = os.path.join(self.scratch_dir, 'CHECKPOINT.h5')
         local_h5 = os.path.join(self.input_directory, self.output_name + '.h5')
@@ -2179,9 +2202,14 @@ Options are also read from ~/.diracrc"""
                       else (local_chk_h5 if os.path.isfile(local_chk_h5) else None))
             )
         wfx_fallback = scr_wfx if os.path.isfile(scr_wfx) else (local_dirac_wfx if os.path.isfile(local_dirac_wfx) else None)
+        aim_h5_fallback = (
+            scr_aim_h5 if os.path.isfile(scr_aim_h5)
+            else (local_dirac_aim_h5 if os.path.isfile(local_dirac_aim_h5) else None)
+        )
         dest_wfx = os.path.join(self.input_directory, self.output_name + '.wfx')
+        dest_aim_h5 = os.path.join(self.input_directory, self.output_name + '.aim.h5')
 
-        if not (self.wfx or (enable_aim_wfx and wfx_fallback is not None)):
+        if not (self.wfx or self.aimh5 or (enable_aim_wfx and wfx_fallback is not None) or (do_aimh5 and aim_h5_fallback is not None)):
             return
 
         converter_candidates = [
@@ -2223,13 +2251,30 @@ Options are also read from ~/.diracrc"""
                 if selected_section == 'krci-gascip':
                     cmd.extend(['--state-root', str(self.wfx_state_root),
                                 '--state-symmetry', str(self.wfx_state_symmetry)])
-                self.convert_selected_wfx(cmd, dest_wfx)
+                self.convert_selected_wfx(cmd, dest_wfx, dest_aim_h5 if do_aimh5 else None)
                 return
-            if subprocess.call(cmd + ['--wfx', dest_wfx]) == 0 and os.path.isfile(dest_wfx):
-                return
+            if self.aimh5 and not self.wfx and do_aimh5:
+                fd_tmp, wfx_tmp = tempfile.mkstemp(prefix=self.output_name + '.', suffix='.wfx.tmp', dir=self.input_directory)
+                os.close(fd_tmp)
+                try:
+                    if subprocess.call(cmd + ['--wfx', wfx_tmp, '--aimh5', dest_aim_h5]) == 0 and os.path.isfile(dest_aim_h5):
+                        return
+                finally:
+                    if os.path.isfile(wfx_tmp):
+                        os.remove(wfx_tmp)
+            else:
+                h5_args = ['--aimh5', dest_aim_h5] if do_aimh5 else []
+                if subprocess.call(cmd + ['--wfx', dest_wfx] + h5_args) == 0 and os.path.isfile(dest_wfx):
+                    return
 
-        if wfx_fallback is not None:
-            self.copy_file(wfx_fallback, dest_wfx)
+        if wfx_fallback is not None or aim_h5_fallback is not None:
+            if wfx_fallback is not None:
+                self.copy_file(wfx_fallback, dest_wfx)
+            if do_aimh5:
+                if aim_h5_fallback is not None:
+                    self.copy_file(aim_h5_fallback, dest_aim_h5)
+                elif converter and os.path.isfile(dest_wfx):
+                    subprocess.call([py_exe, converter, '--to-aimh5', dest_wfx, '--aimh5', dest_aim_h5, '--quiet'])
 
     def archive_working_files(self):
         """
