@@ -1,0 +1,4051 @@
+#!/usr/bin/env python3
+"""
+DIRAC -> Unified Backward-Compatible Expanded .wfx Converter (PGA-WFX-2.0)
+
+Converts DIRAC HDF5 checkpoint files (CHECKPOINT.h5 / *.h5) + DIRAC output
+(*.out) + optional PGA_WFX_META.txt into a 100% compliant PGA-WFX-2.0 Expanded
+.wfx file covering:
+  - Standard AIMAll / Multiwfn / critic2 core tags with exact real orthonormal
+    Large-component / X2C scalar natural orbitals on unnormalized Cartesian
+    primitives (types 1..35, S..G);
+  - <PGA Extended WFX Version> (PGA-WFX-2.0  DIRAC), <Extended MO Count>,
+    <Extended MO Primitive Coefficients>, <External Electromagnetic Fields>,
+    <State Ensemble Metadata>, <State Specific 1-RDMs>, and
+    <State Interaction Matrix Elements>;
+  - <Relativistic 4c and X2C Spinor Blocks>:
+      * <Relativistic Hamiltonian> (4C-DC | 4C-DCG | X2C | LEVY-LEBLOND | ZORA | SF-DYALL + c_au)
+      * <Small Component Primitive Count> + Small-component RKB primitives (when 4c)
+      * <Kramers Pair Spinor Count> + <Kramers Spinor Quaternion Coefficients>
+        storing (q0, q1, q2, q3) on unnormalized Cartesian primitives
+      * <Relativistic Density Invariants Summary> (psi^+ psi vs bar(psi) psi)
+      * <Relativistic Response Properties> (PAMPRPRSP excitations, oscillator
+        strengths, transition dipoles, static/dynamic polarizability tensors
+        alpha(omega), relativistic NMR shielding tensors sigma, and E_PV).
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import math
+import os
+import re
+import sys
+from pathlib import Path
+from typing import Any, Dict, List, Optional, Sequence, Tuple, Union
+
+import h5py
+import numpy as np
+
+from periodic_table import element_symbols
+
+
+# ---------------------------------------------------------------------------
+# Standard WFX primitive types through the AIM density engine's I-shell limit.
+# ---------------------------------------------------------------------------
+WFX_MAX_ANGULAR_MOMENTUM = 6
+WFX_TYPE_TO_LMN: Dict[int, Tuple[int, int, int]] = {
+    1: (0, 0, 0),
+    # P
+    2: (1, 0, 0), 3: (0, 1, 0), 4: (0, 0, 1),
+    # D
+    5: (2, 0, 0), 6: (0, 2, 0), 7: (0, 0, 2),
+    8: (1, 1, 0), 9: (1, 0, 1), 10: (0, 1, 1),
+    # F
+    11: (3, 0, 0), 12: (0, 3, 0), 13: (0, 0, 3),
+    14: (2, 1, 0), 15: (2, 0, 1), 16: (0, 2, 1),
+    17: (1, 2, 0), 18: (1, 0, 2), 19: (0, 1, 2),
+    20: (1, 1, 1),
+    # G
+    21: (4, 0, 0), 22: (0, 4, 0), 23: (0, 0, 4),
+    24: (3, 1, 0), 25: (3, 0, 1), 26: (1, 3, 0),
+    27: (0, 3, 1), 28: (1, 0, 3), 29: (0, 1, 3),
+    30: (2, 2, 0), 31: (2, 0, 2), 32: (0, 2, 2),
+    33: (2, 1, 1), 34: (1, 2, 1), 35: (1, 1, 2),
+}
+
+# Keith's H-shell and higher ordering uses ascending x and then ascending y.
+WFX_TYPE_TO_LMN.update(enumerate((
+    (lx, ly, degree - lx - ly)
+    for degree in range(5, WFX_MAX_ANGULAR_MOMENTUM + 1)
+    for lx in range(degree + 1)
+    for ly in range(degree - lx + 1)
+), start=36))
+
+LMN_TO_WFX_TYPE: Dict[Tuple[int, int, int], int] = {
+    lmn: idx for idx, lmn in WFX_TYPE_TO_LMN.items()
+}
+
+ATOMIC_SYMBOLS = {z: symbol.strip() for z, symbol in enumerate(element_symbols) if z}
+ATOMIC_NUMBERS = {symbol.casefold(): z for z, symbol in ATOMIC_SYMBOLS.items()}
+
+
+
+def _h5_string(dset) -> str:
+    """Scalar HDF5 string dataset of a DIRAC checkpoint (blank-padded) as a stripped str."""
+    v = dset[()]
+    if isinstance(v, np.ndarray):
+        v = v.reshape(-1)[0] if v.size else b""
+    if isinstance(v, (bytes, np.bytes_)):
+        v = v.decode("utf-8", errors="replace")
+    return str(v).strip()
+
+def hermit_cartesian_lmn_order(l_val: int) -> List[Tuple[int, int, int]]:
+    """Canonical HERMIT / DIRAC Cartesian AO ordering for shell angular momentum L."""
+    out: List[Tuple[int, int, int]] = []
+    for lx in range(l_val, -1, -1):
+        for ly in range(l_val - lx, -1, -1):
+            lz = l_val - lx - ly
+            out.append((lx, ly, lz))
+    return out
+
+
+def double_fact_odd(n_odd: int) -> float:
+    """Computes n_odd!! for odd integer (with (-1)!! = 1)."""
+    if n_odd <= 0:
+        return 1.0
+    res = 1.0
+    for k in range(n_odd, 1, -2):
+        res *= float(k)
+    return res
+
+
+def setup_hermit_c2s_matrix(l_val: int) -> np.ndarray:
+    """
+    Exact Cartesian-to-Spherical transformation matrix tmat of shape (n_cart, 2*l+1)
+    matching DIRAC's src/xcint/interface_ao.F90 setup_c2s_mat().
+    """
+    nc = (l_val + 1) * (l_val + 2) // 2
+    if l_val <= 1:
+        return np.eye(nc, dtype=np.float64)
+    ns = 2 * l_val + 1
+    legendre = np.zeros(l_val + 1, dtype=np.float64)
+    for k in range(l_val // 2 + 1):
+        legendre[l_val - 2 * k] = (
+            ((-1.0) ** k) / (2.0 ** l_val)
+            * math.comb(l_val, k)
+            * math.comb(2 * (l_val - k), l_val)
+        )
+    cossin = np.zeros((l_val + 1, l_val + 1), dtype=np.float64)
+    for m in range(l_val + 1):
+        cossin[m, 0] = 1.0
+        for k in range(1, m + 1):
+            cossin[m, k] = cossin[m - 1, k - 1] * ((-1.0) ** (k - 1))
+            if m > k:
+                cossin[m, k] += cossin[m - 1, k]
+
+    tmat = np.zeros((nc, ns), dtype=np.float64)
+    for m in range(l_val + 1):
+        if m == 0:
+            cm = 1.0
+        else:
+            cm = math.sqrt(2.0 * math.factorial(l_val - m) / math.factorial(l_val + m))
+        cm /= math.sqrt(double_fact_odd(2 * l_val - 1))
+        for k in range((l_val - m) % 2, l_val - m + 1, 2):
+            if m > 0:
+                legendre[k] = float(k + 1) * legendre[k + 1]
+            cmk = cm * legendre[k]
+            half_lkm = (l_val - k - m) // 2
+            for i in range(half_lkm + 1):
+                cmki = cmk * math.comb(half_lkm, i)
+                for j in range(i + 1):
+                    cmkij = cmki * math.comb(i, j)
+                    for n in range(m + 1):
+                        ix = l_val - 2 * j - m + n
+                        ix_1based = ix * (ix + 1) // 2 + l_val + 1 - m - 2 * i
+                        if n % 2 == 1:
+                            ilm_1based = 1 + l_val - m
+                        else:
+                            ilm_1based = 1 + l_val + m
+                        tmat[ix_1based - 1, ilm_1based - 1] += cmkij * cossin[m, n]
+    return tmat
+
+
+def overlap_1d_unnormalized(
+    la: int, lb: int, xa: float, xb: float, alpha: float, beta: float
+) -> float:
+    """Exact 1D overlap integral of unnormalized monomial Gaussians."""
+    p = alpha + beta
+    mu = (alpha * beta) / p
+    px = (alpha * xa + beta * xb) / p
+    dpa = px - xa
+    dpb = px - xb
+    ssum = 0.0
+    for i in range(la + 1):
+        ca = math.comb(la, i) * (dpa ** (la - i) if la > i else 1.0)
+        for j in range(lb + 1):
+            s = i + j
+            if s % 2 == 0:
+                cb = math.comb(lb, j) * (dpb ** (lb - j) if lb > j else 1.0)
+                ssum += ca * cb * double_fact_odd(s - 1) / ((2.0 * p) ** (s // 2))
+    return math.sqrt(math.pi / p) * math.exp(-mu * (xa - xb) ** 2) * ssum
+
+
+def compute_raw_primitive_overlap(
+    coords: np.ndarray, lmn: np.ndarray, exponents: np.ndarray
+) -> np.ndarray:
+    """Computes exact analytical overlap matrix S_prim (N_prim x N_prim)."""
+    n_prim = len(exponents)
+    smat = np.zeros((n_prim, n_prim), dtype=np.float64)
+    for j in range(n_prim):
+        xj, yj, zj = coords[j]
+        lxj, lyj, lzj = int(lmn[j, 0]), int(lmn[j, 1]), int(lmn[j, 2])
+        aj = float(exponents[j])
+        for i in range(j + 1):
+            xi, yi, zi = coords[i]
+            lxi, lyi, lzi = int(lmn[i, 0]), int(lmn[i, 1]), int(lmn[i, 2])
+            ai = float(exponents[i])
+            val = (
+                overlap_1d_unnormalized(lxi, lxj, xi, xj, ai, aj)
+                * overlap_1d_unnormalized(lyi, lyj, yi, yj, ai, aj)
+                * overlap_1d_unnormalized(lzi, lzj, zi, zj, ai, aj)
+            )
+            smat[i, j] = val
+            smat[j, i] = val
+    return smat
+
+
+# ---------------------------------------------------------------------------
+# Metadata & DIRAC.OUT Parser (Energies, Fields, Excitations, Alpha(w), NMR, PV)
+# ---------------------------------------------------------------------------
+def parse_pga_meta(meta_path: Optional[str]) -> Dict[str, Any]:
+    meta: Dict[str, Any] = {}
+    if not meta_path or not os.path.isfile(meta_path):
+        return meta
+    atoms = []
+    with open(meta_path, "r", encoding="utf-8", errors="replace") as f:
+        for raw in f:
+            parts = raw.strip().split()
+            if not parts:
+                continue
+            key = parts[0]
+            if key in ("HAMILTONIAN", "MODEL", "AIM_DENSITY", "QTAIM_DENSITY") and len(parts) >= 2:
+                meta[key] = parts[1]
+            elif key in ("C_AU", "XTANG", "TOTERG", "POTNUC") and len(parts) >= 2:
+                meta[key] = float(parts[1].replace("D", "E"))
+            elif key in ("MC", "NZC1", "DOCART", "NOSMLV", "KRMCSCF_NATORB", "NOPEN", "NUCDEP",
+                         "GAGORG_SET", "LONDON", "XLR_NFREQ", "XLR_IMFREQ") and len(parts) >= 2:
+                meta[key] = int(parts[1])
+            elif key == "XLR_DMPFRLR" and len(parts) >= 2:
+                meta[key] = float(parts[1].replace("D", "E"))
+            elif key == "XLR_FREQ" and len(parts) >= 3:
+                meta.setdefault("XLR_FREQS", []).append(float(parts[2].replace("D", "E")))
+            elif key in ("EFIELD", "BFIELD", "VECPOT", "GAGORG") and len(parts) >= 4:
+                meta[key] = [float(x.replace("D", "E")) for x in parts[1:4]]
+            elif key == "ATOM" and len(parts) >= 7:
+                atoms.append({
+                    "index": int(parts[1]),
+                    "name": parts[2],
+                    "charge": float(parts[3].replace("D", "E")),
+                    "xyz_bohr": [float(x.replace("D", "E")) for x in parts[4:7]],
+                })
+    if atoms:
+        meta["ATOMS"] = atoms
+    return meta
+
+
+def parse_dirac_output(out_path: Optional[str]) -> Dict[str, Any]:
+    info: Dict[str, Any] = {
+        "energies": {},
+        "dipole_au": None,
+        "excitations": [],
+        "polarizabilities": [],
+        "nmr_shieldings": [],
+        "epv_au": None,
+        "efield": [0.0, 0.0, 0.0],
+        "bfield": [0.0, 0.0, 0.0],
+        "coords_bohr": [],
+    }
+    if not out_path or not os.path.isfile(out_path):
+        return info
+
+    with open(out_path, "r", encoding="utf-8", errors="replace") as f:
+        text = f.read()
+    lines = text.splitlines()
+    n_lines = len(lines)
+
+    # 1. Speed of light & xtang
+    m_c = re.search(r"The speed of light\s*:\s*([0-9.+\-EeDd]+)", text)
+    if m_c:
+        info["c_au"] = float(m_c.group(1).replace("D", "E"))
+    m_cs = re.search(r"The speed of light scaled by\s+[0-9.+\-EeDd]+\s+to\s*:\s*([0-9.+\-EeDd]+)", text)
+    if m_cs:
+        info["c_au"] = float(m_cs.group(1).replace("D", "E"))
+    m_xt = re.search(r"1 bohr\s*=\s*([0-9.+\-EeDd]+)\s*A", text)
+    if m_xt:
+        info["xtang"] = float(m_xt.group(1).replace("D", "E"))
+
+    # 2. Energies (SCF, MP2, MCSCF, KR-CI, CCSD)
+    for m in re.finditer(r"Total energy\s*:\s*([+\-]?[0-9]+\.[0-9]+(?:[EeDd][+\-]?[0-9]+)?)", text):
+        info["energies"]["scf"] = float(m.group(1).replace("D", "E"))
+    for m in re.finditer(r"Total MP2 energy\s*:\s*([+\-]?[0-9]+\.[0-9]+)", text):
+        info["energies"]["mp2"] = float(m.group(1))
+    mp2_component_pattern = re.compile(
+        r"MP2 results\s+SCF energy\s*:\s*([+\-]?[0-9]+\.[0-9]+)"
+        r"\s+MP2 correlation energy\s*:\s*([+\-]?[0-9]+\.[0-9]+)"
+        r"\s+Total MP2 energy\s*:\s*([+\-]?[0-9]+\.[0-9]+)",
+        re.MULTILINE,
+    )
+    mp2_components = list(mp2_component_pattern.finditer(text))
+    if mp2_components:
+        component = mp2_components[-1]
+        info["energies"]["mp2_scf_component"] = float(component.group(1))
+        info["energies"]["mp2_correlation_component"] = float(component.group(2))
+        info["energies"]["mp2_total_component"] = float(component.group(3))
+    for m in re.finditer(r"(?:Total|Final)\s+(?:KR-)?MCSCF energy\s*:\s*([+\-]?[0-9]+\.[0-9]+)", text):
+        info["energies"]["krmcscf"] = float(m.group(1))
+    for m in re.finditer(r"Total CCSD energy\s*:\s*([+\-]?[0-9]+\.[0-9]+)", text):
+        info["energies"]["ccsd"] = float(m.group(1))
+    for m in re.finditer(r"Nuclear repulsion energy\s*:\s*([+\-]?[0-9]+\.[0-9]+)", text):
+        info["energies"]["vnn"] = float(m.group(1))
+    krci_roots = []
+    for m in re.finditer(r"Eigenvalue no\.\s*(\d+)\s+is\s+([+\-]?[0-9]+\.[0-9]+)", text):
+        krci_roots.append((int(m.group(1)), float(m.group(2))))
+    if krci_roots:
+        info["krci_roots"] = krci_roots
+
+    # 3. Cartesian Coordinates (bohr) printed by HERMIT
+    for i, ln in enumerate(lines):
+        if "Cartesian Coordinates (bohr)" in ln:
+            coords_tmp: List[float] = []
+            for k in range(i + 1, min(n_lines, i + 120)):
+                if "Cartesian coordinates in XYZ" in lines[k] or "Interatomic" in lines[k]:
+                    break
+                mc = re.match(
+                    r"^\s*\d+\s+(?:([A-Za-z0-9]+)\s+)?([xyz])\s+([+\-]?[0-9]+\.[0-9]+)",
+                    lines[k],
+                )
+                if mc:
+                    coords_tmp.append(float(mc.group(3)))
+            if len(coords_tmp) >= 3 and len(coords_tmp) % 3 == 0:
+                info["coords_bohr"] = [
+                    coords_tmp[3 * a : 3 * a + 3] for a in range(len(coords_tmp) // 3)
+                ]
+            break
+
+    # Optimized geometry, in the same atom order as the checkpoint molecule.
+    for i, line in enumerate(lines):
+        if line.strip() != "Final geometry (bohr)":
+            continue
+        final_coords = []
+        final_names = []
+        for row in lines[i + 1:]:
+            fields = row.split()
+            if not final_coords and (not fields or row.strip().startswith("---")):
+                continue
+            if len(fields) == 5 and fields[1].isdigit():
+                del fields[1]
+            if len(fields) != 4:
+                break
+            try:
+                xyz = [float(value.replace("D", "E")) for value in fields[1:]]
+            except ValueError:
+                break
+            final_names.append(fields[0])
+            final_coords.append(xyz)
+        if final_coords:
+            info["final_coords_bohr"] = final_coords
+            info["final_atom_names"] = final_names
+
+    # 4. Dipole moment (a.u.); also by property wave function ("Properties for KRMC wave function", ...)
+    info["dipole_au_by_wf"] = {}
+    cur_prp_wf = None
+    for i, ln in enumerate(lines):
+        m_wf = re.search(r"Properties for (\S+) wave function", ln)
+        if m_wf:
+            cur_prp_wf = m_wf.group(1)
+        if "* Dipole moment:" in ln:
+            dip: Dict[str, List[float]] = {"elec": [0.0, 0.0, 0.0], "nuc": [0.0, 0.0, 0.0], "tot": [0.0, 0.0, 0.0]}
+            found_au = False
+            for k in range(i + 1, min(n_lines, i + 25)):
+                md = re.match(
+                    r"^\s*([xyz])\s+([+\-]?[0-9]+\.[0-9]+)\s+a\.u\.\s+([+\-]?[0-9]+\.[0-9]+)\s+a\.u\.\s+([+\-]?[0-9]+\.[0-9]+)\s+a\.u\.",
+                    lines[k],
+                )
+                if md:
+                    ax = {"x": 0, "y": 1, "z": 2}[md.group(1)]
+                    dip["elec"][ax] = float(md.group(2))
+                    dip["nuc"][ax] = float(md.group(3))
+                    dip["tot"][ax] = float(md.group(4))
+                    found_au = True
+            if found_au:
+                info["dipole_au"] = dip
+                info["dipole_au_by_wf"][cur_prp_wf] = dip
+
+    # 5. PAMPRPRSP Linear Response Excitations (*EXCITATION)
+    exc_list: List[Dict[str, Any]] = []
+    cur_sym = "A"
+    i = 0
+    while i < n_lines:
+        ln = lines[i]
+        msym = re.search(r"\*\*\*\s+Excitations of boson symmetry\s+\d+\s*:\s*(\S+)", ln)
+        if msym:
+            cur_sym = msym.group(1)
+        mexc = re.match(
+            r"^\s*Excitation no\.\s*(\d+)\s+excitation energy\s+([+\-]?[0-9]+\.[0-9]+(?:[EeDd][+\-]?[0-9]+)?)\s*a\.u\.",
+            ln,
+        )
+        if mexc:
+            idx_local = int(mexc.group(1))
+            omega_au = float(mexc.group(2).replace("D", "E"))
+            omega_ev = omega_au * 27.211386245988
+            tdm = {"x": 0.0, "y": 0.0, "z": 0.0}
+            k = i + 1
+            while k < min(n_lines, i + 25) and not lines[k].strip().startswith("----") and not lines[k].strip().startswith("===="):
+                mev = re.search(r"([+\-]?[0-9]+\.[0-9]+)\s*eV", lines[k])
+                if mev:
+                    omega_ev = float(mev.group(1))
+                mtdm = re.match(
+                    r"^\s*A\s*-\s*(\S.*?)\s{2,}\S+\s+T[+\-]\s+([+\-]?[0-9]+\.[0-9]+(?:[EeDd][+\-]?[0-9]+)?)\s*a\.u\.",
+                    lines[k],
+                )
+                if mtdm:
+                    op_name = mtdm.group(1).strip().upper()
+                    val = float(mtdm.group(2).replace("D", "E"))
+                    if "EPOLL01X01Y00Z00" in op_name or "XDIPLEN" in op_name or "X-DIPOLE" in op_name:
+                        tdm["x"] = val
+                    elif "EPOLL01X00Y01Z00" in op_name or "YDIPLEN" in op_name or "Y-DIPOLE" in op_name:
+                        tdm["y"] = val
+                    elif "EPOLL01X00Y00Z01" in op_name or "ZDIPLEN" in op_name or "Z-DIPOLE" in op_name:
+                        tdm["z"] = val
+                k += 1
+            mu2 = tdm["x"] ** 2 + tdm["y"] ** 2 + tdm["z"] ** 2
+            f_len = (2.0 / 3.0) * omega_au * mu2
+            exc_list.append({
+                "sym": cur_sym,
+                "sym_idx": idx_local,
+                "omega_au": omega_au,
+                "omega_ev": omega_ev,
+                "f_length": f_len,
+                "f_velocity": 0.0,
+                "tdm_x": tdm["x"],
+                "tdm_y": tdm["y"],
+                "tdm_z": tdm["z"],
+            })
+            i = k
+            continue
+        i += 1
+
+    # Also enrich f_length / f_velocity from Isotropic oscillator strengths summary tables if printed
+    if exc_list:
+        exc_list.sort(key=lambda d: d["omega_au"])
+        for idx_g, ex in enumerate(exc_list, start=1):
+            ex["level"] = idx_g
+
+        for gauge_key, header_pat in [
+            ("f_velocity", "Isotropic oscillator strengths (generalized velocity gauge)"),
+            ("f_length", "Isotropic oscillator strengths (generalized length gauge)"),
+        ]:
+            pos = text.find(header_pat)
+            if pos >= 0:
+                sub_lines = text[pos:].splitlines()
+                for sl in sub_lines[1:60]:
+                    if "Sum of oscillator strengths" in sl:
+                        break
+                    mf = re.match(
+                        r"^\s*(\d+)\s+([0-9.+\-]+)\s+(\S+)(?:\s+\S+)?\s+([0-9.+\-EeDd]+)\s+([0-9.+\-EeDd]+)",
+                        sl,
+                    )
+                    if mf:
+                        lvl = int(mf.group(1))
+                        f0 = float(mf.group(5).replace("D", "E"))
+                        if 1 <= lvl <= len(exc_list):
+                            exc_list[lvl - 1][gauge_key] = f0
+        info["excitations"] = exc_list
+
+    # 6. Static & Dynamic Polarizabilities (.POLARIZABILITY / <<A,B>> linear response)
+    pol_by_freq: Dict[float, Dict[str, float]] = {}
+    # First parse full-precision <<A,B>> linear response tables (note: alpha_ab(w) = -<<mu_a; mu_b>>_w)
+    axis_map = {"X-DIPOLE LENGTH": "x", "Y-DIPOLE LENGTH": "y", "Z-DIPOLE LENGTH": "z",
+                "XDIPLEN": "x", "YDIPLEN": "y", "ZDIPLEN": "z"}
+    i = 0
+    while i < n_lines:
+        if "linear response function (real):" in lines[i]:
+            op_a, op_b = None, None
+            for k in range(i + 1, min(n_lines, i + 8)):
+                ma = re.match(r"^\s*A\s*-\s*(.+?)\s{2,}", lines[k])
+                mb = re.match(r"^\s*B\s*-\s*(.+?)\s{2,}", lines[k])
+                if ma:
+                    op_a = axis_map.get(ma.group(1).strip().upper())
+                if mb:
+                    op_b = axis_map.get(mb.group(1).strip().upper())
+            if op_a and op_b:
+                comp = "".join(sorted([op_a, op_b])) if op_a <= op_b else op_b + op_a
+                comp_key = op_a + op_b
+                for k in range(i + 5, min(n_lines, i + 40)):
+                    if lines[k].strip().startswith("<<") or "Electric dipole polarizability" in lines[k]:
+                        break
+                    mfr = re.match(
+                        r"^\s*([0-9]+\.[0-9]+)\s*a\.u\.\s+([+\-]?[0-9]+\.[0-9]+(?:[EeDd][+\-]?[0-9]+)?)\s*a\.u\.",
+                        lines[k],
+                    )
+                    if mfr:
+                        w = round(float(mfr.group(1)), 10)
+                        alpha_val = -float(mfr.group(2).replace("D", "E"))
+                        d = pol_by_freq.setdefault(
+                            w, {"xx": 0.0, "xy": 0.0, "xz": 0.0, "yy": 0.0, "yz": 0.0, "zz": 0.0}
+                        )
+                        if comp_key in d:
+                            d[comp_key] = alpha_val
+                        elif comp in d:
+                            d[comp] = alpha_val
+        i += 1
+
+    # Also fallback/supplement with @ frequency summary block
+    cur_w: Optional[float] = None
+    for ln in lines:
+        mw = re.match(r"^@\s+frequency\s+([0-9.+\-EeDd]+)\s*a\.u\.", ln)
+        if mw:
+            cur_w = round(float(mw.group(1).replace("D", "E")), 10)
+            pol_by_freq.setdefault(
+                cur_w, {"xx": 0.0, "xy": 0.0, "xz": 0.0, "yy": 0.0, "yz": 0.0, "zz": 0.0}
+            )
+            continue
+        if cur_w is not None:
+            mcmp = re.match(r"^@\s+(xx|xy|xz|yy|yz|zz)\s+([+\-]?[0-9]+\.[0-9]+)\s*a\.u\.", ln)
+            if mcmp:
+                ckey = mcmp.group(1)
+                if abs(pol_by_freq[cur_w][ckey]) == 0.0:
+                    pol_by_freq[cur_w][ckey] = float(mcmp.group(2))
+
+    for w in sorted(pol_by_freq.keys()):
+        d = pol_by_freq[w]
+        iso = (d["xx"] + d["yy"] + d["zz"]) / 3.0
+        aniso_sq = 0.5 * (
+            (d["xx"] - d["yy"]) ** 2
+            + (d["yy"] - d["zz"]) ** 2
+            + (d["zz"] - d["xx"]) ** 2
+            + 6.0 * (d["xy"] ** 2 + d["xz"] ** 2 + d["yz"] ** 2)
+        )
+        d_entry = dict(d)
+        d_entry["omega_au"] = w
+        d_entry["iso"] = iso
+        d_entry["aniso"] = math.sqrt(max(0.0, aniso_sq))
+        info["polarizabilities"].append(d_entry)
+
+    # 7. Relativistic NMR Chemical Shieldings (.SHIELDING) — keep static (first frequency) block
+    shieldings: List[Dict[str, Any]] = []
+    i = 0
+    while i < n_lines:
+        if shieldings and (
+            "Summary of chemical shieldings" in lines[i]
+            or "e-p response part of shielding" in lines[i]
+            or "DIRAC  - NMR SHIELDINGS" in lines[i]
+        ):
+            break
+        msh = re.match(r"^\s*Chemical shielding for\s+(\S.*?)\s*:\s*$", lines[i])
+        if msh:
+            label = msh.group(1).strip().replace(" ", "_")
+            sigma_iso = 0.0
+            sigma_dia = 0.0
+            sigma_para = 0.0
+            tensor = [[0.0, 0.0, 0.0], [0.0, 0.0, 0.0], [0.0, 0.0, 0.0]]
+            k = i + 1
+            while k < min(n_lines, i + 75):
+                if k > i + 3 and ("Chemical shielding for" in lines[k] or "Summary of chemical shieldings" in lines[k]):
+                    break
+                miso = re.search(r"Shielding constant:\s*([+\-]?[0-9]+\.[0-9]+)\s*ppm", lines[k])
+                if miso:
+                    sigma_iso = float(miso.group(1))
+                mdia = re.search(
+                    r'(?:Diamagnetic|e-p\s+"diamagnetic")\s+contribution:\s*([+\-]?[0-9]+\.[0-9]+)\s+(?:Paramagnetic|e-e\s+"paramagnetic"):\s*([+\-]?[0-9]+\.[0-9]+)',
+                    lines[k],
+                )
+                if mdia:
+                    sigma_dia = float(mdia.group(1))
+                    sigma_para = float(mdia.group(2))
+                if "Total shielding tensor (ppm):" in lines[k]:
+                    for r in range(k + 1, min(n_lines, k + 12)):
+                        mt = re.match(
+                            r"^\s*\S+(?:\s+\S+)?\s+([xyz])\s+([+\-]?[0-9]+\.[0-9]+)\s+([+\-]?[0-9]+\.[0-9]+)\s+([+\-]?[0-9]+\.[0-9]+)",
+                            lines[r],
+                        )
+                        if mt:
+                            row_idx = {"x": 0, "y": 1, "z": 2}[mt.group(1)]
+                            tensor[row_idx] = [float(mt.group(2)), float(mt.group(3)), float(mt.group(4))]
+                k += 1
+            if sigma_iso == 0.0:
+                sigma_iso = (tensor[0][0] + tensor[1][1] + tensor[2][2]) / 3.0
+            shieldings.append({
+                "atom_index": len(shieldings) + 1,
+                "label": label,
+                "sigma_iso": sigma_iso,
+                "sigma_dia": sigma_dia,
+                "sigma_para": sigma_para,
+                "tensor": tensor,
+            })
+            i = k
+            continue
+        i += 1
+
+    # Fallback to '@ Summary of chemical shieldings' table when .PRINT < 2
+    if not shieldings:
+        in_sum = False
+        for ln in lines:
+            if "Summary of chemical shieldings" in ln:
+                in_sum = True
+                continue
+            if in_sum:
+                if "E N D   of   D I R A C" in ln or "**" in ln:
+                    break
+                ms = re.match(
+                    r"^@([A-Za-z0-9]+(?:\s+\d+)?)\s+([+\-]?[0-9]+\.[0-9]+)\s+([+\-]?[0-9]+\.[0-9]+)\s+([+\-]?[0-9]+\.[0-9]+)",
+                    ln.strip(),
+                )
+                if ms:
+                    lbl = re.sub(r"\s+", "_", ms.group(1).strip())
+                    s_iso = float(ms.group(2))
+                    s_dia = float(ms.group(3))
+                    s_par = float(ms.group(4))
+                    shieldings.append({
+                        "atom_index": len(shieldings) + 1,
+                        "label": lbl,
+                        "sigma_iso": s_iso,
+                        "sigma_dia": s_dia,
+                        "sigma_para": s_par,
+                        "tensor": [[s_iso, 0.0, 0.0], [0.0, s_iso, 0.0], [0.0, 0.0, s_iso]],
+                    })
+    info["nmr_shieldings"] = shieldings
+
+    # 8. Parity violation E_PV (.PVC)
+    mpv = re.search(r"Total EPV\s*=\s*([+\-]?[0-9]+\.[0-9]+(?:[EeDd][+\-]?[0-9]+)?)", text)
+    if mpv:
+        info["epv_au"] = float(mpv.group(1).replace("D", "E"))
+
+    return info
+
+
+def parse_inp_lines_for_ham_and_fields(inp_lines: List[str]) -> Tuple[str, str, List[float], List[float]]:
+    """Fallback parser for /input/dirac_inp stored inside CHECKPOINT.h5."""
+    ham = "4C-DC"
+    model = "4C-DHF"
+    efield = [0.0, 0.0, 0.0]
+    bfield = [0.0, 0.0, 0.0]
+    clean = [ln.strip() for ln in inp_lines if not ln.strip().startswith(("!", "#"))]
+    joined = "\n".join(clean).upper()
+    if ".LEVY-L" in joined or ".NONREL" in joined:
+        ham = "LEVY-LEBLOND"
+        model = "LEVY-LEBLOND-KRMCSCF" if ".KRMCSC" in joined else "LEVY-LEBLOND-RHF"
+    elif ".X2C" in joined or ".BSS" in joined:
+        ham = "SF-X2C" if ".SPINFR" in joined else "2C-X2C"
+        model = "X2C-KRMCSCF" if ".KRMCSC" in joined else "X2C-SCF"
+    elif re.search(r"(?m)^\.ECP(?:[^\S\n]*[!#].*)?$", joined):
+        ham = "2C-ECP"
+        model = "ECP-KRMCSCF" if ".KRMCSC" in joined else "ECP-SCF"
+    elif ".ZORA" in joined:
+        ham = "ZORA"
+        model = "ZORA-SCF"
+    elif ".SPINFR" in joined:
+        ham = "SF-DYALL"
+        model = "SF-4C-DHF"
+    elif ".GAUNT" in joined:
+        ham = "4C-DCG"
+        model = "4C-DCG-KRMCSCF" if ".KRMCSC" in joined else "4C-DCG-DHF"
+    else:
+        ham = "4C-DC"
+        model = "4C-KRMCSCF" if ".KRMCSC" in joined else "4C-DHF"
+
+    i = 0
+    while i < len(clean):
+        if clean[i].upper().startswith(".OPERAT"):
+            op_name = ""
+            fac = 0.0
+            for k in range(i + 1, min(len(clean), i + 6)):
+                tok = clean[k].strip("'\"").upper()
+                if tok.startswith(".") or tok.startswith("*"):
+                    break
+                if tok in ("XDIPLEN", "YDIPLEN", "ZDIPLEN", "XANGMOM", "YANGMOM", "ZANGMOM"):
+                    op_name = tok
+                elif tok.startswith("COMFAC") and k + 1 < len(clean):
+                    try:
+                        fac = float(clean[k + 1].replace("D", "E").replace("d", "e"))
+                    except ValueError:
+                        pass
+            if op_name == "XDIPLEN":
+                efield[0] += fac
+            elif op_name == "YDIPLEN":
+                efield[1] += fac
+            elif op_name == "ZDIPLEN":
+                efield[2] += fac
+            elif op_name == "XANGMOM":
+                bfield[0] += 2.0 * fac
+            elif op_name == "YANGMOM":
+                bfield[1] += 2.0 * fac
+            elif op_name == "ZANGMOM":
+                bfield[2] += 2.0 * fac
+        i += 1
+    return ham, model, efield, bfield
+
+
+def parse_inp_lines_for_em_meta(inp_lines: List[str], c_au: float) -> Dict[str, Any]:
+    """Extract fallback GAGORG, LONDON, VECPOT, and XLR frequency metadata from /input/dirac_inp."""
+    clean = [ln.split("!")[0].split("#")[0].strip() for ln in inp_lines if ln.split("!")[0].split("#")[0].strip()]
+    out: Dict[str, Any] = {
+        "vec_pot": [0.0, 0.0, 0.0],
+        "gauge_origin": [0.0, 0.0, 0.0],
+        "has_gauge_origin": False,
+        "london": False,
+        "xlr_freqs": [],
+        "xlr_imfreq": False,
+        "xlr_dmpfrlr": 0.0,
+    }
+    in_xlr = False
+    i = 0
+    while i < len(clean):
+        up = clean[i].upper()
+        if up.startswith("**"):
+            in_xlr = (up.startswith("**PROPERTIES") or up.startswith("**LINEAR"))
+        elif up.startswith("*LINEAR"):
+            in_xlr = True
+        elif up == ".LONDON":
+            out["london"] = True
+        elif up.startswith(".GAGORG") or up.startswith(".GAUGEO"):
+            vals = clean[i].split()[1:]
+            if len(vals) < 3 and i + 1 < len(clean):
+                vals = clean[i + 1].split()
+            if len(vals) >= 3:
+                try:
+                    out["gauge_origin"] = [float(v.replace("D", "E").replace("d", "e")) for v in vals[:3]]
+                    out["has_gauge_origin"] = True
+                except ValueError:
+                    pass
+        elif up.startswith(".OPERAT"):
+            op_name = ""
+            fac = 0.0
+            for k in range(i + 1, min(len(clean), i + 6)):
+                tok = clean[k].strip("'\"").upper()
+                if tok.startswith(".") or tok.startswith("*"):
+                    break
+                if tok in ("XALPHA", "YALPHA", "ZALPHA"):
+                    op_name = tok
+                elif tok.startswith("COMFAC") and k + 1 < len(clean):
+                    try:
+                        fac = float(clean[k + 1].replace("D", "E").replace("d", "e"))
+                    except ValueError:
+                        pass
+            if op_name == "XALPHA":
+                out["vec_pot"][0] += fac / max(c_au, 1.0)
+            elif op_name == "YALPHA":
+                out["vec_pot"][1] += fac / max(c_au, 1.0)
+            elif op_name == "ZALPHA":
+                out["vec_pot"][2] += fac / max(c_au, 1.0)
+        elif in_xlr and (up.startswith(".B FREQ") or up.startswith(".FREQUE")) and i + 2 < len(clean):
+            try:
+                nf = int(clean[i + 1].split()[0])
+                raw_fs: List[float] = []
+                k = i + 2
+                while k < len(clean) and len(raw_fs) < nf and not clean[k].startswith((".", "*")):
+                    for tok in clean[k].split():
+                        if len(raw_fs) < nf:
+                            raw_fs.append(float(tok.replace("D", "E").replace("d", "e")))
+                    k += 1
+                if len(raw_fs) == nf:
+                    out["xlr_freqs"] = raw_fs
+            except ValueError:
+                pass
+        elif in_xlr and up.startswith(".DAMPIN") and i + 1 < len(clean):
+            try:
+                out["xlr_dmpfrlr"] = float(clean[i + 1].split()[0].replace("D", "E").replace("d", "e"))
+                out["xlr_imfreq"] = abs(out["xlr_dmpfrlr"]) > 0.0
+            except ValueError:
+                pass
+        i += 1
+    return out
+
+
+def parse_inp_cvalue(inp_lines: List[str]) -> Optional[float]:
+    """Extract .CVALUE speed of light from /input/dirac_inp when present."""
+    clean = [ln.split("!")[0].split("#")[0].strip() for ln in inp_lines]
+    clean = [ln for ln in clean if ln]
+    for i, ln in enumerate(clean):
+        up = ln.upper()
+        if up.startswith(".CVALUE"):
+            parts = ln.split()
+            cand = parts[1] if len(parts) >= 2 else (clean[i + 1].split()[0] if i + 1 < len(clean) else "")
+            if cand and not cand.startswith((".", "*")):
+                try:
+                    return float(cand.replace("D", "E").replace("d", "e"))
+                except ValueError:
+                    pass
+    return None
+
+
+# ---------------------------------------------------------------------------
+# Basis Unfolding (C1 Shells -> Unnormalized Cartesian Primitives)
+# ---------------------------------------------------------------------------
+def align_geometry_to_basis(coords: np.ndarray, shell_centers: np.ndarray) -> Optional[np.ndarray]:
+    """Use exact checkpoint centres when the labelled geometry identifies each centre."""
+    aligned = coords.copy()
+    assigned = set()
+    for center in np.unique(shell_centers, axis=0):
+        distances = np.linalg.norm(coords - center, axis=1)
+        atom = int(np.argmin(distances))
+        # The old snap radius allows for the printed geometry and Angstrom conversion.
+        if not distances[atom] < 1.0e-4 or atom in assigned:
+            return None
+        assigned.add(atom)
+        aligned[atom] = center
+    return aligned
+
+
+def unfold_c1_basis_group(
+    h5_group: h5py.Group, atom_coords_bohr: np.ndarray
+) -> Dict[str, Any]:
+    """
+    Unfolds a C1 AO basis HDF5 group (/input/aobasis/1 or 3 for Large, 2 or 4 for Small)
+    into unique unnormalized Cartesian primitives and builds P (N_prim x N_ao).
+    """
+    n_ao = int(h5_group["n_ao"][0])
+    n_shells = int(h5_group["n_shells"][0])
+    orbmom = np.asarray(h5_group["orbmom"][:], dtype=int)
+    n_prim_sh = np.asarray(h5_group["n_prim"][:], dtype=int)
+    n_cont_sh = np.asarray(h5_group["n_cont"][:], dtype=int)
+    centers = np.asarray(h5_group["center"][:], dtype=np.float64).reshape(n_shells, 3)
+    exponents = np.asarray(h5_group["exponents"][:], dtype=np.float64)
+    contractions = np.asarray(h5_group["contractions"][:], dtype=np.float64)
+
+    l_vals = orbmom - 1
+    sum_cart = int(sum(((l + 1) * (l + 2) // 2) * nc for l, nc in zip(l_vals, n_cont_sh)))
+    sum_sph = int(sum((2 * l + 1) * nc for l, nc in zip(l_vals, n_cont_sh)))
+    is_spherical = (n_ao != sum_cart and n_ao == sum_sph)
+
+    # Map each shell center to 1-based atom index
+    shell_atom_idx = np.zeros(n_shells, dtype=int)
+    for ish in range(n_shells):
+        dists = np.linalg.norm(atom_coords_bohr - centers[ish], axis=1)
+        best = int(np.argmin(dists))
+        if not np.array_equal(atom_coords_bohr[best], centers[ish]):
+            raise ValueError(f"Checkpoint shell {ish + 1} in {h5_group.name} has no exact WFX centre.")
+        shell_atom_idx[ish] = best + 1
+
+    prim_list: List[Tuple[int, int, int, int, int, float, np.ndarray]] = []
+    prim_key_map: Dict[Tuple[int, int, float], int] = {}
+
+    exp_off = 0
+    coef_off = 0
+    shell_records = []
+    for ish in range(n_shells):
+        np_i = int(n_prim_sh[ish])
+        nc_i = int(n_cont_sh[ish])
+        l_i = int(l_vals[ish])
+        if not 0 <= l_i <= WFX_MAX_ANGULAR_MOMENTUM:
+            raise ValueError(
+                f"Shell angular momentum l={l_i} is outside the supported WFX range "
+                f"0..{WFX_MAX_ANGULAR_MOMENTUM}."
+            )
+        exps = exponents[exp_off : exp_off + np_i]
+        coefs = contractions[coef_off : coef_off + np_i * nc_i].reshape(nc_i, np_i)
+        exp_off += np_i
+        coef_off += np_i * nc_i
+        atom_id = int(shell_atom_idx[ish])
+        xyz = centers[ish].copy()
+        lmn_order = hermit_cartesian_lmn_order(l_i)
+        for lx, ly, lz in lmn_order:
+            wtype = LMN_TO_WFX_TYPE[(lx, ly, lz)]
+            for ip in range(np_i):
+                if np.all(np.abs(coefs[:, ip]) <= 1e-300):
+                    continue
+                alpha = float(exps[ip])
+                if not math.isfinite(alpha) or alpha <= 0.0:
+                    raise ValueError(f"Checkpoint shell {ish + 1} in {h5_group.name} has an invalid exponent.")
+                key = (atom_id, wtype, alpha)
+                if key not in prim_key_map:
+                    prim_key_map[key] = len(prim_list)
+                    prim_list.append((atom_id, wtype, lx, ly, lz, alpha, xyz))
+        shell_records.append((ish, atom_id, l_i, np_i, nc_i, exps, coefs, lmn_order))
+
+    n_prim = len(prim_list)
+    p_centers = np.array([p[0] for p in prim_list], dtype=int)
+    p_types = np.array([p[1] for p in prim_list], dtype=int)
+    p_lmn = np.array([[p[2], p[3], p[4]] for p in prim_list], dtype=int)
+    p_exps = np.array([p[5] for p in prim_list], dtype=np.float64)
+    p_coords = np.array([p[6] for p in prim_list], dtype=np.float64) if n_prim > 0 else np.zeros((0, 3))
+    prim_to_ao = np.zeros((n_prim, n_ao), dtype=np.float64)
+
+    iao = 0
+    for ish, atom_id, l_i, np_i, nc_i, exps, coefs, lmn_order in shell_records:
+        nc_deg = len(lmn_order)
+        na_deg = (2 * l_i + 1) if (is_spherical and l_i >= 2) else nc_deg
+        c2s = setup_hermit_c2s_matrix(l_i) if (is_spherical and l_i >= 2) else None
+        for ic in range(nc_i):
+            for kc, (lx, ly, lz) in enumerate(lmn_order):
+                wtype = LMN_TO_WFX_TYPE[(lx, ly, lz)]
+                for ip in range(np_i):
+                    c_val = float(coefs[ic, ip])
+                    if abs(c_val) <= 1e-300:
+                        continue
+                    alpha = float(exps[ip])
+                    pidx = prim_key_map[(atom_id, wtype, alpha)]
+                    if c2s is None:
+                        prim_to_ao[pidx, iao + kc] += c_val
+                    else:
+                        for ks in range(na_deg):
+                            prim_to_ao[pidx, iao + ks] += c_val * c2s[kc, ks]
+            iao += na_deg
+
+    if iao != n_ao:
+        raise RuntimeError(f"Generated AO count {iao} != checkpoint n_ao {n_ao}")
+
+    return {
+        "n_prim": n_prim,
+        "n_ao": n_ao,
+        "is_spherical": is_spherical,
+        "centers": p_centers,
+        "types": p_types,
+        "lmn": p_lmn,
+        "exponents": p_exps,
+        "coords": p_coords,
+        "prim_to_ao": prim_to_ao,
+    }
+
+
+# ---------------------------------------------------------------------------
+# Formatting helpers
+# ---------------------------------------------------------------------------
+def fmt_ints_5(vals: np.ndarray) -> str:
+    lines = []
+    for i in range(0, len(vals), 5):
+        chunk = vals[i : i + 5]
+        lines.append(" " + " ".join(f"{int(v):10d}" for v in chunk))
+    return "\n".join(lines)
+
+
+def fmt_floats_5(vals: np.ndarray, *, decimals: int = 15) -> str:
+    lines = []
+    flat = np.asarray(vals, dtype=np.float64).ravel()
+    for i in range(0, len(flat), 5):
+        chunk = flat[i : i + 5]
+        lines.append(" " + " ".join(f"{float(v):22.{decimals}E}" for v in chunk))
+    return "\n".join(lines)
+
+
+def build_canonical_probe_points(nuc_coords: np.ndarray) -> np.ndarray:
+    """
+    Deterministic probe points (Bohr) sampling nuclear cusps/balls, near-core
+    relativistic shells (0.05 & 0.20 Bohr), and interatomic bond midpoints.
+    """
+    pts: List[np.ndarray] = []
+    for a in range(len(nuc_coords)):
+        ra = nuc_coords[a]
+        pts.append(ra.copy())
+        pts.append(ra + np.array([0.0, 0.0, 0.05]))
+        pts.append(ra + np.array([0.0, 0.0, 0.20]))
+        pts.append(ra + np.array([0.10, 0.0, 0.0]))
+    if len(nuc_coords) >= 2:
+        r0, r1 = nuc_coords[0], nuc_coords[1]
+        pts.append(0.25 * r0 + 0.75 * r1)
+        pts.append(0.50 * r0 + 0.50 * r1)
+        pts.append(0.75 * r0 + 0.25 * r1)
+    return np.asarray(pts, dtype=np.float64)
+
+
+def quat_prim_to_explicit_spinors(q_prim: np.ndarray) -> np.ndarray:
+    """
+    Expands Kramers-pair quaternion primitive array q_prim of shape (n_kp, n_prim, 4)
+    into explicit complex 2-spinor array of shape (2*n_kp, n_prim, 2) [alpha, beta]:
+      - Unbarred spinor 2*p   (1-based 2*p-1): alpha = q0 + i q1, beta = -q2 + i q3
+      - Barred   spinor 2*p+1 (1-based 2*p)  : alpha = q2 + i q3, beta =  q0 - i q1
+    """
+    n_kp, n_prim, _ = q_prim.shape
+    sp = np.zeros((2 * n_kp, n_prim, 2), dtype=np.complex128)
+    if n_prim == 0 or n_kp == 0:
+        return sp
+    q0 = q_prim[:, :, 0]
+    q1 = q_prim[:, :, 1]
+    q2 = q_prim[:, :, 2]
+    q3 = q_prim[:, :, 3]
+    sp[0::2, :, 0] = q0 + 1j * q1
+    sp[0::2, :, 1] = -q2 + 1j * q3
+    sp[1::2, :, 0] = q2 + 1j * q3
+    sp[1::2, :, 1] = q0 - 1j * q1
+    return sp
+
+
+def eval_spinor_rdm_densities_at_points(
+    nuc_coords: np.ndarray,
+    prim_l: Dict[str, Any],
+    prim_s: Dict[str, Any],
+    sp_l: np.ndarray,
+    sp_s: np.ndarray,
+    rdm_sp: np.ndarray,
+    points_bohr: np.ndarray,
+) -> Dict[str, np.ndarray]:
+    """
+    Evaluates rho_L(r) = sum_{rs} D_{rs} psi_{r,L}^+(r) psi_{s,L}(r) and
+    rho_S(r) = sum_{rs} D_{rs} psi_{r,S}^+(r) psi_{s,S}(r) for complex spinor 1-RDM D.
+    """
+    pts = np.atleast_2d(np.asarray(points_bohr, dtype=np.float64))
+    m_pts = pts.shape[0]
+    chi_l = eval_raw_primitives_at_points(
+        nuc_coords, prim_l["centers"], prim_l["types"], prim_l["exponents"], pts
+    )
+    # psi_l_pts: (m_pts, n_sp, 2)
+    psi_l_pts = np.einsum("mk,skc->msc", chi_l, sp_l, optimize=True)
+    rho_l = np.real(np.einsum("rs,mrc,msc->m", rdm_sp, np.conj(psi_l_pts), psi_l_pts, optimize=True))
+
+    if prim_s["n_prim"] > 0 and sp_s.shape[1] > 0:
+        chi_s = eval_raw_primitives_at_points(
+            nuc_coords, prim_s["centers"], prim_s["types"], prim_s["exponents"], pts
+        )
+        psi_s_pts = np.einsum("mk,skc->msc", chi_s, sp_s, optimize=True)
+        rho_s = np.real(np.einsum("rs,mrc,msc->m", rdm_sp, np.conj(psi_s_pts), psi_s_pts, optimize=True))
+    else:
+        rho_s = np.zeros(m_pts, dtype=np.float64)
+
+    return {
+        "rho_large": rho_l,
+        "rho_small": rho_s,
+        "psi_dag_psi": rho_l + rho_s,
+        "psi_bar_psi": rho_l - rho_s,
+    }
+
+
+# ---------------------------------------------------------------------------
+# Main Converter: CHECKPOINT.h5 + DIRAC.OUT -> PGA-WFX-2.0 Expanded .wfx
+# ---------------------------------------------------------------------------
+def read_single_krmc_state(out_path: Optional[str]) -> Dict[str, Any]:
+    if not out_path:
+        raise ValueError("The selected KR-MCSCF export requires the matching DIRAC output.")
+    with open(out_path, encoding="utf-8", errors="replace") as stream:
+        text = stream.read()
+    final = list(re.finditer(
+        r"^\s*State number\s*:\s*(\d+)\s+Symmetry\s*:\s*(\d+)"
+        r"\s+Final KR-MCSCF energy\s*:\s*([-+0-9.EeDd]+)", text, re.MULTILINE,
+    ))
+    if len(final) != 1 or int(final[0][1]) != 1:
+        raise ValueError("Selected KR-MCSCF export requires one final state with root 1.")
+    state = final[0]
+    gradient = re.search(r"^\s*Final gradient norm\s*:\s*([-+0-9.EeDd]+)",
+                         text[state.end():state.end() + 1200], re.MULTILINE)
+    thresholds = re.findall(r"^\s*Gradient convergence threshold\s+([-+0-9.EeDd]+)",
+                            text[:state.start()], re.MULTILINE)
+    if gradient is None or not thresholds:
+        raise ValueError("Could not verify convergence of the selected KR-MCSCF state.")
+    residual = float(gradient[1].replace("D", "E"))
+    threshold = float(thresholds[-1].replace("D", "E"))
+    if not 0.0 <= residual <= threshold or not 0.0 < threshold < math.inf:
+        raise ValueError("Selected KR-MCSCF state exceeds its printed gradient tolerance.")
+    return {"state_root": 1, "state_irrep": int(state[2]), "energy_hartree": float(state[3].replace("D", "E")),
+            "gradient_norm": residual, "gradient_tolerance": threshold}
+
+
+KRCI_GASCIP_BASIS_ORDER = (
+    "WFX spinor index order: canonical Kramers pair order; pair k uses cmo_c1 column "
+    "kp_to_iorb[k] (1-based original DIRAC MO column), with unbarred then barred member. "
+    "cmo_c1 is reshaped in Fortran order as (n_ao_c1,n_mo_c1,nzc1), so AO is fastest, "
+    "original DIRAC MO is next, and C1 quaternion component is outermost."
+)
+KRCI_GASCIP_RDM_CONVENTION = (
+    "D[p,q] = <Psi|a_p^+ a_q|Psi>; rho_L/S(r) = Re sum_pq "
+    "D[p,q] psi_p,L/S(r)^+ psi_q,L/S(r)"
+)
+KRCI_GASCIP_ENERGY_CONVENTION = (
+    "total CI energy in hartree: inactive core including nuclear repulsion and LVCORR when enabled, "
+    "plus active-sector GASCIP eigenvalue"
+)
+MP2_UNRELAXED_BASIS_ORDER = (
+    "WFX spinor index order: canonical Kramers pair k uses original DIRAC C1 MO column k (1-based) "
+    "from the native linked mobasis; each pair expands to unbarred then barred member. orbitals_C1 "
+    "is reshaped in Fortran order as (n_ao,n_mo,4), so AO is fastest, original DIRAC MO is next, "
+    "and C1 quaternion component is outermost. The full spinor matrix embeds D_pair as "
+    "D[2p,2q]=D_pair[p,q]/2 and D[2p+1,2q+1]=D_pair[p,q]/2, with cross-Kramers blocks zero."
+)
+MP2_UNRELAXED_RDM_CONVENTION = (
+    "D[p,q] = <Psi|a_p^+ a_q|Psi>; rho_L/S(r) = Re sum_pq "
+    "D[p,q] psi_p,L/S(r)^+ psi_q,L/S(r)"
+)
+MP2_UNRELAXED_ENERGY_CONVENTION = (
+    "Total MP2 energy from /result/wavefunctions/mbpt/energy in hartree "
+    "(SCF total energy plus MP2 correlation energy; includes nuclear repulsion)"
+)
+CCSDG_UNRELAXED_BASIS_ORDER = (
+    "WFX spinor index order: C1 orbital pair p maps through mo_index_C1[p] to the original "
+    "irrep-major DIRAC MO order; each pair expands to unbarred then barred spinor. "
+    "Positronic pairs are excluded after applying the same C1-to-native map."
+)
+CCSDG_UNRELAXED_RDM_CONVENTION = (
+    "D[p,q] = <Psi|a_p^+ a_q|Psi>; rho_L/S(r) = Re sum_pq "
+    "D[p,q] psi_p,L/S(r)^+ psi_q,L/S(r)"
+)
+
+
+def _krci_gascip_scalar(group: h5py.Group, key: str) -> Any:
+    if key not in group:
+        raise ValueError(f"KRCI GASCIP checkpoint lacks required dataset {group.name}/{key}.")
+    value = group[key][()]
+    if isinstance(value, np.ndarray):
+        if value.size != 1:
+            raise ValueError(f"KRCI GASCIP dataset {group.name}/{key} must be scalar.")
+        value = value.reshape(-1)[0]
+    return value
+
+
+def _krci_gascip_int(group: h5py.Group, key: str) -> int:
+    value = _krci_gascip_scalar(group, key)
+    if isinstance(value, (bytes, np.bytes_)):
+        value = value.decode("ascii", errors="replace")
+    try:
+        return int(value)
+    except (TypeError, ValueError, OverflowError) as exc:
+        raise ValueError(f"KRCI GASCIP dataset {group.name}/{key} is not an integer.") from exc
+
+
+def _krci_gascip_vector(group: h5py.Group, key: str, dtype: Any) -> np.ndarray:
+    if key not in group:
+        raise ValueError(f"KRCI GASCIP checkpoint lacks required dataset {group.name}/{key}.")
+    return np.asarray(group[key][...], dtype=dtype).reshape(-1)
+
+
+def read_krci_gascip_state(
+    f: h5py.File, state_root: int, state_symmetry: int
+) -> Dict[str, Any]:
+    """Load and validate one full-space KRCI GASCIP spinor 1-RDM and its C1 MO basis."""
+    path = "result/krci_gascip"
+    if path not in f:
+        raise ValueError("Selected KRCI GASCIP export requires /result/krci_gascip in the checkpoint.")
+    root = f[path]
+    if _krci_gascip_int(root, "active") != 1:
+        raise ValueError("KRCI GASCIP checkpoint group is not marked active.")
+    status = _h5_string(root["status"]) if "status" in root else ""
+    if status != "complete":
+        raise ValueError(f"KRCI GASCIP checkpoint status is {status!r}; expected 'complete'.")
+    if _h5_string(root["program"]) != "GASCIP":
+        raise ValueError("KRCI GASCIP checkpoint program is not GASCIP.")
+
+    density_type = _h5_string(root["density_type"]) if "density_type" in root else ""
+    density_convention = _h5_string(root["density_convention"]) if "density_convention" in root else ""
+    energy_convention = _h5_string(root["energy_convention"]) if "energy_convention" in root else ""
+    basis_order_source = _h5_string(root["basis_order"]) if "basis_order" in root else ""
+    orbital_map_semantics = _h5_string(root["orbital_map_semantics"]) if "orbital_map_semantics" in root else ""
+    c1_mo_index_order = _h5_string(root["c1_mo_index_order"]) if "c1_mo_index_order" in root else ""
+    if not density_type.startswith("CI_UNRELAXED;") or "state-specific GASCIP" not in density_type:
+        raise ValueError(f"Unsupported KRCI GASCIP density type: {density_type!r}.")
+    if density_convention != "D(p,q)=<a_p^+ a_q>; row-major per root; q is fastest":
+        raise ValueError(f"Unsupported KRCI GASCIP density convention: {density_convention!r}.")
+    if energy_convention != KRCI_GASCIP_ENERGY_CONVENTION:
+        raise ValueError(f"Unsupported KRCI GASCIP energy convention: {energy_convention!r}.")
+    if ("inactive by symmetry" not in basis_order_source or "GAS 1..N by symmetry" not in basis_order_source
+            or "secondary by symmetry" not in basis_order_source
+            or "2k-1 unbarred, 2k barred" not in basis_order_source):
+        raise ValueError(f"Unsupported KRCI GASCIP spinor basis order: {basis_order_source!r}.")
+    if ("kp_to_iorb maps canonical Kramers pairs" not in orbital_map_semantics
+            or "molfdir_to_spinor maps active GASCIP spinors" not in orbital_map_semantics
+            or "exact C1COEF-expanded CI input CMO" not in orbital_map_semantics):
+        raise ValueError(f"Unsupported KRCI GASCIP orbital map semantics: {orbital_map_semantics!r}.")
+    if ("C1 AO index fastest" not in c1_mo_index_order
+            or "original DIRAC MO index next" not in c1_mo_index_order
+            or "C1 quaternion component outermost" not in c1_mo_index_order):
+        raise ValueError(f"Unsupported KRCI GASCIP C1 coefficient order: {c1_mo_index_order!r}.")
+
+    n_symmetry = _krci_gascip_int(root, "n_symmetry")
+    n_states = _krci_gascip_int(root, "n_states")
+    if n_symmetry <= 0 or n_states <= 0:
+        raise ValueError("KRCI GASCIP checkpoint has an invalid symmetry or exported-state count.")
+    if state_symmetry < 1 or state_symmetry > n_symmetry or state_root < 1:
+        raise ValueError(
+            f"Requested KRCI state symmetry/root ({state_symmetry}, {state_root}) "
+            f"is outside n_symmetry={n_symmetry} or root numbering."
+        )
+    state_roots = _krci_gascip_vector(root, "state_root", np.int64)
+    state_syms = _krci_gascip_vector(root, "state_symmetry", np.int64)
+    if len(state_roots) != n_states or len(state_syms) != n_states:
+        raise ValueError("KRCI GASCIP state_root/state_symmetry vectors do not match n_states.")
+    if np.count_nonzero((state_roots == state_root) & (state_syms == state_symmetry)) != 1:
+        raise ValueError(
+            f"Requested KRCI state symmetry {state_symmetry}, root {state_root} "
+            "is not present in the checkpoint's exported-state vectors."
+        )
+    root_counts = _krci_gascip_vector(root, "root_count_by_symmetry", np.int64)
+    requested_counts = _krci_gascip_vector(root, "requested_roots_by_symmetry", np.int64)
+    if len(root_counts) != n_symmetry or len(requested_counts) != n_symmetry:
+        raise ValueError("KRCI GASCIP root-count vectors do not match n_symmetry.")
+    if root_counts[state_symmetry - 1] < state_root or requested_counts[state_symmetry - 1] < state_root:
+        raise ValueError("Requested KRCI root exceeds the saved/requested root count for its symmetry.")
+
+    sym_root = root.get(f"symmetry_results/{state_symmetry}")
+    if not isinstance(sym_root, h5py.Group):
+        raise ValueError(f"KRCI GASCIP checkpoint lacks symmetry_results/{state_symmetry}.")
+    if _krci_gascip_int(sym_root, "symmetry_index") != state_symmetry:
+        raise ValueError("KRCI GASCIP symmetry group index does not match the requested symmetry.")
+    n_roots = _krci_gascip_int(sym_root, "n_roots")
+    root_ids = _krci_gascip_vector(sym_root, "state_root", np.int64)
+    energies = _krci_gascip_vector(sym_root, "state_energy", np.float64)
+    converged = _krci_gascip_vector(sym_root, "state_converged", np.int64)
+    n_spinors = _krci_gascip_int(root, "n_spinors")
+    expected_array_size = n_roots * n_spinors * n_spinors
+    dm1_re_flat = _krci_gascip_vector(sym_root, "dm1_re", np.float64)
+    dm1_im_flat = _krci_gascip_vector(sym_root, "dm1_im", np.float64)
+    if (n_roots <= 0 or len(root_ids) != n_roots or len(energies) != n_roots
+            or len(converged) != n_roots or len(dm1_re_flat) != expected_array_size
+            or len(dm1_im_flat) != expected_array_size):
+        raise ValueError("KRCI GASCIP symmetry-root arrays have inconsistent dimensions.")
+    if (n_roots != root_counts[state_symmetry - 1]
+            or not np.all((converged == 0) | (converged == 1))
+            or not np.all(np.isfinite(energies))):
+        raise ValueError("KRCI GASCIP root counts, convergence flags, or energies are inconsistent.")
+    matches = np.flatnonzero(root_ids == state_root)
+    if len(matches) != 1:
+        raise ValueError(f"KRCI GASCIP root {state_root} does not occur exactly once in symmetry {state_symmetry}.")
+    idx = int(matches[0])
+    dm1_re = dm1_re_flat.reshape((n_roots, n_spinors, n_spinors), order="C")
+    dm1_im = dm1_im_flat.reshape((n_roots, n_spinors, n_spinors), order="C")
+    rdm = dm1_re[idx] + 1j * dm1_im[idx]
+    if not np.all(np.isfinite(rdm.real)) or not np.all(np.isfinite(rdm.imag)):
+        raise ValueError("Selected KRCI GASCIP 1-RDM contains a non-finite value.")
+    hermiticity_error = float(np.max(np.abs(rdm - rdm.conj().T)))
+    if hermiticity_error > 1.0e-9:
+        raise ValueError(f"Selected KRCI GASCIP 1-RDM is not Hermitian (max error {hermiticity_error:.3e}).")
+
+    n_active_spinors = _krci_gascip_int(root, "n_active_spinors")
+    n_inactive_kp = _krci_gascip_int(root, "n_inactive_kramers_pairs")
+    n_ao_c1 = _krci_gascip_int(root, "n_ao_c1")
+    n_mo_c1 = _krci_gascip_int(root, "n_mo_c1")
+    nzc1 = _krci_gascip_int(root, "nzc1")
+    kp_to_iorb = _krci_gascip_vector(root, "kp_to_iorb", np.int64)
+    kp_ifsym = _krci_gascip_vector(root, "kp_ifsym", np.int64)
+    kp_class = _krci_gascip_vector(root, "kp_class", np.int64)
+    kp_igas = _krci_gascip_vector(root, "kp_igas", np.int64)
+    molfdir_to_spinor = _krci_gascip_vector(root, "molfdir_to_spinor", np.int64)
+    n_kp = len(kp_to_iorb)
+    if n_spinors != 2 * n_kp or any(len(v) != n_kp for v in (kp_ifsym, kp_class, kp_igas)):
+        raise ValueError("KRCI GASCIP Kramers-pair and full-spinor dimensions are inconsistent.")
+    if (nzc1 not in (1, 2, 4) or n_ao_c1 <= 0 or n_mo_c1 <= 0
+            or np.any(kp_to_iorb < 1) or np.any(kp_to_iorb > n_mo_c1)
+            or len(np.unique(kp_to_iorb)) != n_kp):
+        raise ValueError("KRCI GASCIP C1 coefficient dimensions or kp_to_iorb map are invalid.")
+    if int(np.count_nonzero(kp_class > 0)) * 2 != n_active_spinors:
+        raise ValueError("KRCI GASCIP n_active_spinors does not match the positive GAS class map.")
+    if int(np.count_nonzero(kp_class == -1)) != n_inactive_kp:
+        raise ValueError("KRCI GASCIP inactive Kramers-pair count does not match kp_class.")
+    if np.any((kp_class > 0) & (kp_igas != kp_class)) or np.any((kp_class <= 0) & (kp_igas != 0)):
+        raise ValueError("KRCI GASCIP kp_igas and kp_class maps disagree.")
+    if np.any(kp_class < -1) or np.any(kp_ifsym < 1) or np.any(kp_ifsym > n_symmetry):
+        raise ValueError("KRCI GASCIP class or symmetry map contains an unsupported value.")
+    active_spinor_ids = molfdir_to_spinor
+    expected_active_ids = np.concatenate([
+        np.array([2 * k + 1, 2 * k + 2], dtype=np.int64)
+        for k in np.flatnonzero(kp_class > 0)
+    ]) if np.any(kp_class > 0) else np.zeros(0, dtype=np.int64)
+    if (len(active_spinor_ids) != n_active_spinors or np.any(active_spinor_ids < 1)
+            or np.any(active_spinor_ids > n_spinors)
+            or not np.array_equal(np.sort(active_spinor_ids), np.sort(expected_active_ids))):
+        raise ValueError("KRCI GASCIP molfdir_to_spinor map does not cover the active canonical spinors.")
+    cmo_c1 = _krci_gascip_vector(root, "cmo_c1", np.float64)
+    if len(cmo_c1) != n_ao_c1 * n_mo_c1 * nzc1:
+        raise ValueError("KRCI GASCIP cmo_c1 size does not match its AO/MO/quaternion dimensions.")
+    expected_electrons = None
+    active_electrons = None
+    if "electron_count" in root:
+        expected_electrons = _krci_gascip_int(root, "electron_count")
+    if "n_active_electrons" in root:
+        active_electrons = _krci_gascip_int(root, "n_active_electrons")
+        count_from_active_space = 2 * n_inactive_kp + active_electrons
+        if expected_electrons is not None and expected_electrons != count_from_active_space:
+            raise ValueError("KRCI GASCIP electron_count disagrees with inactive pairs plus active electrons.")
+        if expected_electrons is None:
+            expected_electrons = count_from_active_space
+    if expected_electrons is None or expected_electrons <= 0:
+        raise ValueError("KRCI GASCIP checkpoint lacks an independent electron-count check.")
+    trace = float(np.real(np.trace(rdm)))
+    if abs(trace - expected_electrons) > 1.0e-8:
+        raise ValueError(
+            f"Selected KRCI GASCIP 1-RDM trace {trace:.12f} does not match "
+            f"the checkpoint electron count {expected_electrons}."
+        )
+
+    return {
+        "state_root": int(state_root),
+        "state_symmetry": int(state_symmetry),
+        "state_energy_hartree": float(energies[idx]),
+        "state_converged": bool(converged[idx]),
+        "electron_count": int(expected_electrons),
+        "n_spinors": int(n_spinors),
+        "n_active_spinors": int(n_active_spinors),
+        "n_active_electrons": active_electrons,
+        "n_inactive_kramers_pairs": int(n_inactive_kp),
+        "n_ao_c1": int(n_ao_c1),
+        "n_mo_c1": int(n_mo_c1),
+        "nzc1": int(nzc1),
+        "cmo_c1": cmo_c1,
+        "kp_to_iorb": kp_to_iorb,
+        "kp_ifsym": kp_ifsym,
+        "kp_class": kp_class,
+        "kp_igas": kp_igas,
+        "molfdir_to_spinor": molfdir_to_spinor,
+        "rdm": rdm,
+        "hermiticity_error": hermiticity_error,
+        "basis_order_source": basis_order_source,
+        "c1_mo_index_order": c1_mo_index_order,
+        "density_type": density_type,
+        "density_convention_source": density_convention,
+        "energy_convention": energy_convention,
+        "status": status,
+        "source_state_root": state_roots,
+        "source_state_symmetry": state_syms,
+        "state_roots_in_symmetry": root_ids,
+        "state_energies_in_symmetry": energies,
+        "state_converged_in_symmetry": converged,
+        "root_counts_by_symmetry": root_counts,
+        "requested_roots_by_symmetry": requested_counts,
+    }
+
+
+def mp2_c1_column_to_native_map(
+    native_eigenvalues: Optional[np.ndarray],
+    c1_eigenvalues: np.ndarray,
+    native_occupations: Optional[np.ndarray],
+    c1_occupations: np.ndarray,
+    native_map_c1_to_native: Optional[np.ndarray] = None,
+    *,
+    single_irrep_order: bool = False,
+) -> Tuple[np.ndarray, str, Optional[float], Optional[float]]:
+    """Return C1-column -> native-MO indices, validating metadata or exact order.
+
+    DIRAC's pga_sync_c1_checkpoint_impl loads coefficients with reacmo_new and
+    applies merge_fermion_class only when n_fsym == 2.  The single-irrep path
+    therefore keeps each native MO column in place through C1COEF.  This lets
+    legacy one-irrep checkpoints use an identity map even when exact energy /
+    occupation keys are degenerate or native metadata was not retained.
+    """
+    c1_eigenvalues = np.asarray(c1_eigenvalues, dtype=np.float64).reshape(-1)
+    c1_occupations = np.asarray(c1_occupations, dtype=np.float64).reshape(-1)
+    n_mo = c1_eigenvalues.size
+    if (n_mo <= 0 or c1_occupations.shape != (n_mo,)
+            or not np.all(np.isfinite(c1_eigenvalues)) or not np.all(np.isfinite(c1_occupations))):
+        raise ValueError("MP2 C1 orbital energies/occupations must be finite vectors of equal length.")
+
+    native_eigenvalues_array = None
+    native_occupations_array = None
+    if native_eigenvalues is not None:
+        native_eigenvalues_array = np.asarray(native_eigenvalues, dtype=np.float64).reshape(-1)
+        if (native_eigenvalues_array.shape != (n_mo,)
+                or not np.all(np.isfinite(native_eigenvalues_array))):
+            raise ValueError("MP2 native orbital energies must be a finite vector matching the C1 MO count.")
+    if native_occupations is not None:
+        native_occupations_array = np.asarray(native_occupations, dtype=np.float64).reshape(-1)
+        if (native_occupations_array.shape != (n_mo,)
+                or not np.all(np.isfinite(native_occupations_array))):
+            raise ValueError("MP2 native occupations must be a finite vector matching the C1 MO count.")
+
+    if native_map_c1_to_native is not None:
+        if native_eigenvalues_array is None or native_occupations_array is None:
+            raise ValueError("Native mo_index_C1 requires native energies and occupations for validation.")
+        raw_map = np.asarray(native_map_c1_to_native)
+        if raw_map.shape != (n_mo,) or raw_map.dtype.kind not in "iu":
+            raise ValueError("Native mo_index_C1 must be an integer vector, one entry per C1 MO column.")
+        map_values = raw_map.astype(np.int64, copy=False)
+        if (np.any(map_values < 1) or np.any(map_values > n_mo)
+                or np.unique(map_values).size != n_mo):
+            raise ValueError("Native mo_index_C1 must be a 1-based permutation of the native MO columns.")
+        c1_to_native = map_values - 1
+        map_source = "native mo_index_C1 (1-based C1 column -> native irrep-major MO index)"
+    elif single_irrep_order:
+        c1_to_native = np.arange(n_mo, dtype=np.int64)
+        map_source = "DIRAC single-irrep MO order (identity C1-to-native mapping)"
+        if (native_eigenvalues_array is not None
+                and not np.array_equal(c1_eigenvalues, native_eigenvalues_array)):
+            raise ValueError("DIRAC single-irrep C1 order does not match native orbital energies.")
+        if (native_occupations_array is not None
+                and not np.array_equal(c1_occupations, native_occupations_array)):
+            raise ValueError("DIRAC single-irrep C1 order does not match native occupations.")
+    else:
+        if native_eigenvalues_array is None or native_occupations_array is None:
+            raise ValueError("MP2 multi-irrep mapping requires native energies and occupations.")
+        # Match both fields exactly. If either vector leaves the mapping ambiguous,
+        # require the exporter to provide mo_index_C1 instead of guessing.
+        matches = (
+            (c1_eigenvalues[:, None] == native_eigenvalues_array[None, :])
+            & (c1_occupations[:, None] == native_occupations_array[None, :])
+        )
+        if (not np.all(np.sum(matches, axis=1) == 1)
+                or not np.all(np.sum(matches, axis=0) == 1)):
+            raise ValueError(
+                "MP2 C1 order has no unique exact energy-and-occupation bijection; "
+                "a validated native mo_index_C1 map is required."
+            )
+        c1_to_native = np.argmax(matches, axis=1).astype(np.int64)
+        map_source = "unique exact eigenvalue-and-occupation bijection"
+
+    energy_residual = None
+    occupation_residual = None
+    if native_eigenvalues_array is not None:
+        mapped_energies = native_eigenvalues_array[c1_to_native]
+        if not np.array_equal(c1_eigenvalues, mapped_energies):
+            raise ValueError("MP2 mo_index_C1 does not match the linked native and C1 orbital energies.")
+        energy_residual = float(np.max(np.abs(c1_eigenvalues - mapped_energies)))
+    if native_occupations_array is not None:
+        mapped_occupations = native_occupations_array[c1_to_native]
+        if not np.array_equal(c1_occupations, mapped_occupations):
+            raise ValueError("MP2 mo_index_C1 does not match the linked native and C1 occupations.")
+        occupation_residual = float(np.max(np.abs(c1_occupations - mapped_occupations)))
+    return c1_to_native, map_source, energy_residual, occupation_residual
+
+def verify_mp2_energy_components(
+    total_energy: float,
+    correlation_energy: float,
+    checkpoint_scf_energy: float,
+    paired_output_energies: Optional[Dict[str, Any]] = None,
+) -> Dict[str, Any]:
+    """Validate MP2 total/correlation and the separately reported RELCCSD energy components."""
+    tolerance = 1.0e-8
+    checkpoint_residual = total_energy - checkpoint_scf_energy - correlation_energy
+    result: Dict[str, Any] = {
+        "energy_component_residual_hartree": checkpoint_residual,
+        "energy_component_source": "linked SCF checkpoint energy plus MP2 correlation energy",
+        "paired_output_scf_energy_hartree": None,
+        "paired_output_correlation_energy_hartree": None,
+        "paired_output_total_energy_hartree": None,
+        "paired_output_component_residual_hartree": None,
+    }
+    paired = paired_output_energies or {}
+    required = ("mp2_scf_component", "mp2_correlation_component", "mp2_total_component")
+    if all(key in paired for key in required):
+        output_scf = float(paired["mp2_scf_component"])
+        output_correlation = float(paired["mp2_correlation_component"])
+        output_total = float(paired["mp2_total_component"])
+        if not all(math.isfinite(value) for value in (output_scf, output_correlation, output_total)):
+            raise ValueError("Paired DIRAC MP2 energy components must be finite.")
+        output_residual = output_total - output_scf - output_correlation
+        if abs(output_total - total_energy) > tolerance:
+            raise ValueError("Paired DIRAC total MP2 energy does not match the saved MP2 total.")
+        if abs(output_correlation - correlation_energy) > tolerance:
+            raise ValueError("Paired DIRAC MP2 correlation energy does not match the saved correlation energy.")
+        if abs(output_residual) > tolerance:
+            raise ValueError(
+                f"Paired DIRAC MP2 energy block does not close at printed precision "
+                f"(residual {output_residual:.3e} hartree)."
+            )
+        result.update({
+            "energy_component_source": (
+                "paired DIRAC MP2 results block; linked SCF checkpoint energy is preserved separately"
+            ),
+            "paired_output_scf_energy_hartree": output_scf,
+            "paired_output_correlation_energy_hartree": output_correlation,
+            "paired_output_total_energy_hartree": output_total,
+            "paired_output_component_residual_hartree": output_residual,
+        })
+        return result
+    if abs(checkpoint_residual) > tolerance:
+        raise ValueError(
+            "MP2 total energy does not equal the linked SCF total plus correlation energy, "
+            "and the matching DIRAC MP2-results component block is unavailable."
+        )
+    return result
+
+
+def read_mp2_unrelaxed_density(
+    f: h5py.File, expected_large_ao_count: int, bfield: Sequence[float],
+    paired_output_energies: Optional[Dict[str, Any]] = None,
+) -> Dict[str, Any]:
+    """Load a total unrelaxed scalar MP2 density and its linked C1 MO basis."""
+    path = "result/wavefunctions/mbpt/mp2_density"
+    if path not in f:
+        raise ValueError("Selected MP2 export requires /result/wavefunctions/mbpt/mp2_density.")
+    density_group = f[path]
+
+    def scalar(group: h5py.Group, key: str) -> Any:
+        if key not in group:
+            raise ValueError(f"MP2 density checkpoint lacks required dataset {group.name}/{key}.")
+        value = group[key][()]
+        if isinstance(value, np.ndarray):
+            if value.size != 1:
+                raise ValueError(f"MP2 density dataset {group.name}/{key} must be scalar.")
+            value = value.reshape(-1)[0]
+        return value
+
+    def integer(group: h5py.Group, key: str) -> int:
+        value = scalar(group, key)
+        try:
+            return int(value)
+        except (TypeError, ValueError, OverflowError) as exc:
+            raise ValueError(f"MP2 density dataset {group.name}/{key} is not an integer.") from exc
+
+    def vector(group: h5py.Group, key: str, dtype: Any) -> np.ndarray:
+        if key not in group:
+            raise ValueError(f"MP2 density checkpoint lacks required dataset {group.name}/{key}.")
+        return np.asarray(group[key][...], dtype=dtype).reshape(-1)
+
+    mbpt_path = "result/wavefunctions/mbpt"
+    if mbpt_path not in f or _h5_string(f[f"{mbpt_path}/method"]) != "MP2":
+        raise ValueError("Selected MP2 checkpoint does not identify its method as MP2.")
+    energy_values = vector(f[mbpt_path], "energy", np.float64)
+    correlation_values = vector(f[mbpt_path], "e_corr", np.float64)
+    if (len(energy_values) != 1 or len(correlation_values) != 1
+            or not np.isfinite(energy_values[0]) or not np.isfinite(correlation_values[0])):
+        raise ValueError("MP2 checkpoint must contain one finite total and correlation energy.")
+    total_energy = float(energy_values[0])
+    correlation_energy = float(correlation_values[0])
+    if "result/wavefunctions/scf/energy" not in f:
+        raise ValueError("MP2 checkpoint lacks the SCF total energy needed to verify its energy convention.")
+    scf_energy = float(np.asarray(f["result/wavefunctions/scf/energy"][...], dtype=np.float64).reshape(-1)[0])
+    if not math.isfinite(scf_energy):
+        raise ValueError("MP2 linked SCF checkpoint energy is not finite.")
+    energy_components = verify_mp2_energy_components(
+        total_energy, correlation_energy, scf_energy, paired_output_energies
+    )
+    energy_component_residual = energy_components["energy_component_residual_hartree"]
+
+    density_kind = _h5_string(density_group["density_kind"]) if "density_kind" in density_group else ""
+    convergence = _h5_string(density_group["convergence_status"]) if "convergence_status" in density_group else ""
+    matrix_layout = _h5_string(density_group["matrix_layout"]) if "matrix_layout" in density_group else ""
+    density_scope = _h5_string(density_group["density_scope"]) if "density_scope" in density_group else ""
+    basis_path_source = _h5_string(density_group["basis_group"]) if "basis_group" in density_group else ""
+    selector_source = (
+        _h5_string(density_group["correlated_selector_source"])
+        if "correlated_selector_source" in density_group else ""
+    )
+    if density_kind != "MP2 unrelaxed total spinor 1-RDM":
+        raise ValueError(f"Unsupported MP2 density kind: {density_kind!r}.")
+    if integer(density_group, "zvector_requested") != 0 or "unrelaxed perturbative" not in convergence:
+        raise ValueError("Selected MP2 density is not explicitly identified as an unrelaxed density.")
+    if matrix_layout != "Fortran DMO(i,j,k); scalar k=IPQTOQ(1,0); full size":
+        raise ValueError(f"Unsupported MP2 density matrix layout: {matrix_layout!r}.")
+    if not density_scope.startswith("Full NMO layout;"):
+        raise ValueError(f"Unsupported MP2 density scope: {density_scope!r}.")
+    if integer(density_group, "reference_density_added") != 1:
+        raise ValueError("MP2 density does not record ADD_TWO_FOCK reference density as added.")
+    if integer(density_group, "basis_dimensions_verified") != 1:
+        raise ValueError("MP2 density was not verified against its linked MO basis dimensions.")
+    if integer(density_group, "trace_reference_available") != 1:
+        raise ValueError("MP2 checkpoint lacks a native electron-count reference for its density trace.")
+    mp2_energy_status = integer(density_group, "mp2_energy_status")
+    if mp2_energy_status not in (3, 4):
+        raise ValueError(f"MP2 energy calculation is not marked complete (native status {mp2_energy_status}).")
+
+    n_mo = integer(density_group, "n_mo")
+    n_fsym = integer(density_group, "n_fsym")
+    nz_density = integer(density_group, "nz")
+    if n_mo <= 0 or n_fsym <= 0 or nz_density != 1:
+        raise ValueError(
+            "MP2 unrelaxed export requires one real scalar DMO channel (nz=1) "
+            "in the native MO basis."
+        )
+    if not basis_path_source.startswith("/result/wavefunctions/") or not basis_path_source.endswith("/mobasis"):
+        raise ValueError(f"Unsupported MP2 linked basis path: {basis_path_source!r}.")
+    basis_path = basis_path_source.lstrip("/")
+    if basis_path not in f or not isinstance(f[basis_path], h5py.Group):
+        raise ValueError(f"MP2 linked MO basis {basis_path_source!r} is absent from the checkpoint.")
+    mo_group = f[basis_path]
+    basis_id = integer(density_group, "basis_mobasis_id")
+    if "mobasis_id" not in mo_group:
+        raise ValueError("MP2 linked MO basis does not carry mobasis_id for identity verification.")
+    if integer(mo_group, "mobasis_id") != basis_id or basis_id <= 0:
+        raise ValueError("MP2 linked basis mobasis_id does not match its checkpoint reference.")
+
+    n_basis_by_symmetry = vector(mo_group, "n_basis", np.int64)
+    n_mo_by_symmetry = vector(mo_group, "n_mo", np.int64)
+    basis_n_fsym = integer(mo_group, "n_fsym")
+    basis_nz = integer(mo_group, "nz")
+    if (basis_n_fsym != n_fsym or basis_nz != nz_density or len(n_mo_by_symmetry) < n_fsym
+            or len(n_basis_by_symmetry) < n_fsym
+            or int(np.sum(n_mo_by_symmetry[:n_fsym])) != n_mo):
+        raise ValueError("MP2 density dimensions do not match the exact linked mobasis dimensions.")
+    n_ao_c1 = int(np.sum(n_basis_by_symmetry[:n_fsym]))
+    if n_ao_c1 != expected_large_ao_count:
+        raise ValueError("MP2 linked C1 mobasis AO dimension does not match the selected large-component basis.")
+    if "orbitals_C1" not in mo_group or "eigenvalues_C1" not in mo_group:
+        raise ValueError("MP2 linked mobasis lacks the C1 orbital coefficients or C1 energies.")
+    if "occupations_C1" not in mo_group:
+        raise ValueError("MP2 linked C1 mobasis lacks reference occupations for the scalar Kramers embedding.")
+    raw_c1 = vector(mo_group, "orbitals_C1", np.float64)
+    c1_components = 4
+    if len(raw_c1) != n_ao_c1 * n_mo * c1_components:
+        raise ValueError(
+            "MP2 linked C1 orbital storage does not match the original MO-column layout "
+            "(n_ao_c1,n_mo,4)."
+        )
+    native_eigenvalues = (vector(mo_group, "eigenvalues", np.float64)
+                          if "eigenvalues" in mo_group else None)
+    native_occupations = (vector(mo_group, "occupations", np.float64)
+                          if "occupations" in mo_group else None)
+    c1_eigenvalues = vector(mo_group, "eigenvalues_C1", np.float64)
+    c1_occupations = vector(mo_group, "occupations_C1", np.float64)
+    if (len(c1_eigenvalues) != n_mo or len(c1_occupations) != n_mo
+            or (native_eigenvalues is not None and len(native_eigenvalues) != n_mo)
+            or (native_occupations is not None and len(native_occupations) != n_mo)):
+        raise ValueError("MP2 linked native/C1 MO metadata do not match the original MO column count.")
+    native_map = None
+    if "mo_index_C1" in mo_group:
+        native_map = np.asarray(mo_group["mo_index_C1"][...]).reshape(-1)
+    c1_to_native, c1_map_source, c1_map_energy_error, c1_map_occupation_error = (
+        mp2_c1_column_to_native_map(
+            native_eigenvalues, c1_eigenvalues, native_occupations, c1_occupations, native_map,
+            single_irrep_order=(n_fsym == 1),
+        )
+    )
+
+    reference_electrons = float(scalar(density_group, "reference_electrons"))
+    reported_trace = float(scalar(density_group, "density_trace"))
+    reported_trace_error = float(scalar(density_group, "trace_error"))
+    if (not math.isfinite(reference_electrons) or reference_electrons <= 0.0
+            or abs(reference_electrons - round(reference_electrons)) > 1.0e-10
+            or abs(reported_trace - reference_electrons) > 1.0e-8
+            or abs(reported_trace_error) > 1.0e-8
+            or abs(reported_trace_error - (reported_trace - reference_electrons)) > 1.0e-8):
+        raise ValueError("MP2 native density trace metadata do not match the independent electron count.")
+
+    # The scalar closed-shell density maps equally to both time-reversed spinors.
+    # Reject inputs where that spin-free embedding is not justified by the source.
+    if max(abs(float(value)) for value in bfield) > 1.0e-14:
+        raise ValueError("MP2 scalar-density embedding requires zero external magnetic field.")
+    if (reference_electrons % 2 != 0.0 or np.any(c1_occupations < -1.0e-10)
+            or np.any(c1_occupations > 1.0 + 1.0e-10)
+            or np.any(np.minimum(np.abs(c1_occupations), np.abs(c1_occupations - 1.0)) > 1.0e-10)
+            or abs(2.0 * float(np.sum(c1_occupations)) - reference_electrons) > 1.0e-8):
+        raise ValueError("MP2 scalar-density embedding requires a closed-shell Kramers-restricted reference.")
+
+    density_flat = vector(density_group, "density_mo", np.float64)
+    if len(density_flat) != n_mo * n_mo * nz_density or not np.all(np.isfinite(density_flat)):
+        raise ValueError("MP2 native density storage has inconsistent dimensions or non-finite values.")
+    density_channels = density_flat.reshape((n_mo, n_mo, nz_density), order="F")
+    d_pair_native = density_channels[:, :, 0].copy()
+
+    # The native scalar DMO is stored in irrep-major MO order. Verify the
+    # symmetry blocks before permuting its two indices into C1 coefficient order.
+    offsets = np.concatenate(([0], np.cumsum(n_mo_by_symmetry[:n_fsym], dtype=np.int64)))
+    scale_native = max(1.0, float(np.max(np.abs(d_pair_native))))
+    inter_irrep_max = 0.0
+    for left in range(n_fsym):
+        for right in range(left + 1, n_fsym):
+            block = d_pair_native[offsets[left]:offsets[left + 1],
+                                  offsets[right]:offsets[right + 1]]
+            if block.size:
+                inter_irrep_max = max(inter_irrep_max, float(np.max(np.abs(block))))
+    if inter_irrep_max > 1.0e-10 * scale_native:
+        raise ValueError(
+            f"MP2 scalar MO density couples different native irreps "
+            f"(max residual {inter_irrep_max:.3e})."
+        )
+    d_pair = d_pair_native[np.ix_(c1_to_native, c1_to_native)]
+    matrix_hermiticity_error = float(np.max(np.abs(d_pair - d_pair.T)))
+    if matrix_hermiticity_error > 1.0e-9:
+        raise ValueError(
+            f"MP2 scalar MO density is not real symmetric (max error {matrix_hermiticity_error:.3e})."
+        )
+    pair_eigenvalues = np.linalg.eigvalsh(d_pair)
+    if np.min(pair_eigenvalues) < -1.0e-8 or np.max(pair_eigenvalues) > 2.0 + 1.0e-8:
+        raise ValueError("MP2 scalar MO density has natural occupations outside [0,2].")
+    density_trace = float(np.trace(d_pair))
+    trace_error = density_trace - reference_electrons
+    if abs(density_trace - reported_trace) > 1.0e-8 or abs(trace_error) > 1.0e-8:
+        raise ValueError(
+            f"MP2 native density trace {density_trace:.12f} does not match the reference electron count "
+            f"{reference_electrons:.12f}."
+        )
+
+    n_spinors = 2 * n_mo
+    spinor_rdm = np.zeros((n_spinors, n_spinors), dtype=np.complex128)
+    spinor_rdm[0::2, 0::2] = 0.5 * d_pair
+    spinor_rdm[1::2, 1::2] = 0.5 * d_pair
+    if abs(float(np.real(np.trace(spinor_rdm))) - reference_electrons) > 1.0e-8:
+        raise ValueError("MP2 Kramers-pair embedding changed the native electron trace.")
+
+    selectors = []
+    if "active_selectors" in density_group:
+        for value in density_group["active_selectors"][:].reshape(-1):
+            selectors.append(value.decode("utf-8", errors="replace").strip()
+                             if isinstance(value, (bytes, np.bytes_)) else str(value).strip())
+    frozen = vector(density_group, "frozen_orbitals", np.int64) if "frozen_orbitals" in density_group else np.zeros(0, dtype=np.int64)
+    return {
+        "method": "MP2",
+        "total_energy_hartree": total_energy,
+        "scf_energy_hartree": scf_energy,
+        "correlation_energy_hartree": correlation_energy,
+        "energy_component_residual_hartree": energy_component_residual,
+        "energy_component_source": energy_components["energy_component_source"],
+        "paired_output_scf_energy_hartree": energy_components["paired_output_scf_energy_hartree"],
+        "paired_output_correlation_energy_hartree": energy_components["paired_output_correlation_energy_hartree"],
+        "paired_output_total_energy_hartree": energy_components["paired_output_total_energy_hartree"],
+        "paired_output_component_residual_hartree": energy_components["paired_output_component_residual_hartree"],
+        "reference_density_added": True,
+        "reference_electrons": int(round(reference_electrons)),
+        "density_trace": density_trace,
+        "trace_error": trace_error,
+        "reported_density_trace": reported_trace,
+        "reported_trace_error": reported_trace_error,
+        "basis_group": basis_path_source,
+        "basis_mobasis_id": basis_id,
+        "basis_dimensions_verified": True,
+        "basis_n_ao_c1": n_ao_c1,
+        "n_mo": n_mo,
+        "n_fsym": n_fsym,
+        "c1_column_to_native_mo": (c1_to_native + 1).tolist(),
+        "c1_mo_map_direction": "1-based C1 orbital column -> original native irrep-major MO index",
+        "c1_mo_map_source": c1_map_source,
+        "c1_mo_map_energy_max_error_hartree": c1_map_energy_error,
+        "c1_mo_map_occupation_max_error": c1_map_occupation_error,
+        "inter_irrep_density_max_abs": inter_irrep_max,
+        "n_spinors": n_spinors,
+        "nzc1": c1_components,
+        "c1_orbitals": raw_c1,
+        "c1_eigenvalues": c1_eigenvalues,
+        "c1_occupations": c1_occupations,
+        "density_pair": d_pair,
+        "spinor_rdm": spinor_rdm,
+        "matrix_hermiticity_error": matrix_hermiticity_error,
+        "pair_density_eigenvalues": pair_eigenvalues,
+        "matrix_layout": matrix_layout,
+        "density_kind": density_kind,
+        "density_scope": density_scope,
+        "convergence_status": convergence,
+        "selector_source": selector_source,
+        "active_selectors": selectors,
+        "active_selectors_resolved": vector(density_group, "active_selectors_resolved", np.int64).tolist(),
+        "mp2no_active_selector": integer(density_group, "mp2no_active_selector"),
+        "frozen_orbitals": frozen.tolist(),
+        "relcc_freeze_input_mask": integer(density_group, "relcc_freeze_input_mask"),
+        "mp2_energy_status": mp2_energy_status,
+    }
+
+
+def read_ccsdg_spinor_density(
+    f: h5py.File,
+    mo_grp: h5py.Group,
+    n_mo_total: int,
+    n_fsym: int,
+    n_mo_per_irrep: np.ndarray,
+    n_positronic_orbitals: int,
+    electron_mask: np.ndarray,
+) -> Dict[str, Any]:
+    """Read the explicit CCSDG Lambda 1-RDM and map it into stored C1 MO order."""
+    path = "result/wavefunctions/ccsdg"
+    if path not in f:
+        raise ValueError("Selected CCSDG export requires /result/wavefunctions/ccsdg in the checkpoint.")
+    group = f[path]
+
+    def read_int(label: str) -> int:
+        if label not in group:
+            raise ValueError(f"CCSDG checkpoint is missing {label}.")
+        return int(np.asarray(group[label][:]).reshape(-1)[0])
+
+    def read_real(label: str) -> float:
+        if label not in group:
+            raise ValueError(f"CCSDG checkpoint is missing {label}.")
+        return float(np.asarray(group[label][:], dtype=np.float64).reshape(-1)[0])
+
+    if read_int("active") != 1:
+        raise ValueError("Checkpoint CCSDG density handoff is not active for this run.")
+    if _h5_string(group["density_kind"]) != "CCSDG_LAMBDA_UNRELAXED":
+        raise ValueError("CCSDG checkpoint density kind is not CCSDG_LAMBDA_UNRELAXED.")
+    if _h5_string(group["density_basis"]) not in (
+        "DIRAC Kramers-spinor MO basis (quaternion-expanded)",
+        "DIRAC Kramers-spinor MO basis  (quaternion-expanded)",
+    ):
+        raise ValueError("CCSDG checkpoint basis is not the supported Kramers-spinor MO basis.")
+    if _h5_string(group["orbital_order"]) != (
+        "DIRAC MO order: irrep-major Kramers pairs; unbarred then barred spinors per pair"
+    ):
+        raise ValueError("CCSDG checkpoint orbital order is unknown.")
+
+    n_mo = read_int("n_mo")
+    n_spinors = read_int("n_spinors")
+    nz = read_int("nz")
+    n_fsym_density = read_int("n_fsym")
+    n_po_density = read_int("n_positronic")
+    n_electrons = read_int("n_electrons_reference")
+    n_open_shells = read_int("n_open_shells")
+    if n_mo != n_mo_total or n_spinors != 2 * n_mo or nz not in (1, 2, 4):
+        raise ValueError("CCSDG density dimensions do not match the quaternion MO basis.")
+    if n_fsym_density != n_fsym or n_po_density != n_positronic_orbitals:
+        raise ValueError("CCSDG density symmetry or positronic dimensions do not match the MO basis.")
+    if n_open_shells != 0:
+        raise ValueError("CCSDG WFX export currently supports closed-shell references only.")
+    if "n_mo_per_irrep" not in group:
+        raise ValueError("CCSDG checkpoint is missing its per-irrep orbital dimensions.")
+    n_mo_saved = np.asarray(group["n_mo_per_irrep"][:], dtype=int)
+    if not np.array_equal(n_mo_saved, np.asarray(n_mo_per_irrep[:n_fsym], dtype=int)):
+        raise ValueError("CCSDG density and orbital basis use different irrep dimensions.")
+
+    amp_converged = read_int("amplitude_converged")
+    lambda_converged = read_int("lambda_converged")
+    amp_rms = read_real("amplitude_rms")
+    amp_tol = read_real("amplitude_tolerance")
+    lambda_rms = read_real("lambda_rms")
+    lambda_tol = read_real("lambda_tolerance")
+    amp_iterations = read_int("amplitude_iterations")
+    lambda_iterations = read_int("lambda_iterations")
+    if amp_converged != 1 or lambda_converged != 1:
+        raise ValueError("CCSD amplitudes or Lambda equations did not converge.")
+    if amp_iterations < 0 or lambda_iterations < 0:
+        raise ValueError("CCSD amplitude or Lambda iteration metadata is invalid.")
+    residuals = np.asarray([amp_rms, amp_tol, lambda_rms, lambda_tol], dtype=np.float64)
+    if (not np.all(np.isfinite(residuals)) or amp_tol <= 0.0 or lambda_tol <= 0.0
+            or amp_rms < 0.0 or lambda_rms < 0.0 or amp_rms > amp_tol or lambda_rms > lambda_tol):
+        raise ValueError("CCSD amplitude or Lambda residual exceeds its recorded tolerance.")
+
+    if "mo_index_C1" not in mo_grp:
+        raise ValueError("C1 orbitals lack the explicit mo_index_C1 map needed for CCSDG density placement.")
+    mo_map = np.asarray(mo_grp["mo_index_C1"][:], dtype=np.int64)
+    if (mo_map.shape != (n_mo_total,) or np.any(mo_map < 1) or np.any(mo_map > n_mo_total)
+            or np.unique(mo_map).size != n_mo_total):
+        raise ValueError("C1 mo_index_C1 is not a 1-based permutation of the DIRAC MO basis.")
+
+    for name in ("rdm_re", "rdm_im"):
+        if name not in group:
+            raise ValueError(f"CCSDG checkpoint is missing the {name} spinor 1-RDM.")
+    rdm_re = np.asarray(group["rdm_re"][:], dtype=np.float64)
+    rdm_im = np.asarray(group["rdm_im"][:], dtype=np.float64)
+    expected_size = n_spinors * n_spinors
+    if rdm_re.size != expected_size or rdm_im.size != expected_size:
+        raise ValueError("CCSDG spinor 1-RDM array dimensions are inconsistent.")
+    rdm = (rdm_re + 1j * rdm_im).reshape((n_spinors, n_spinors), order="C")
+    if not np.all(np.isfinite(rdm)):
+        raise ValueError("CCSDG spinor 1-RDM contains a non-finite value.")
+    hermiticity_error = float(np.max(np.abs(rdm - rdm.conj().T)))
+    saved_hermiticity_error = read_real("hermiticity_residual")
+    if (not math.isfinite(saved_hermiticity_error) or saved_hermiticity_error < 0.0
+            or saved_hermiticity_error > 1.0e-12 or hermiticity_error > 1.0e-12):
+        raise ValueError("CCSDG spinor 1-RDM fails its recorded Hermiticity check.")
+
+    trace_value = float(np.trace(rdm).real)
+    trace_saved = read_real("electron_count")
+    trace_error_saved = read_real("electron_count_error")
+    if abs(trace_value - trace_saved) > 1.0e-9:
+        raise ValueError("CCSDG spinor 1-RDM trace disagrees with its recorded electron count.")
+    if abs(trace_error_saved - (trace_value - n_electrons)) > 1.0e-9:
+        raise ValueError("CCSDG electron-count error disagrees with the checkpoint provenance.")
+    if abs(trace_value - n_electrons) > 1.0e-6:
+        raise ValueError("CCSDG spinor 1-RDM trace differs from the reference electron count.")
+
+    if (electron_mask.shape != (n_mo_total,)
+            or np.count_nonzero(~electron_mask) != n_positronic_orbitals):
+        raise ValueError("C1 positronic orbital selection disagrees with the CCSDG handoff.")
+    source_pairs = mo_map[electron_mask] - 1
+    spinor_indices = np.column_stack((2 * source_pairs, 2 * source_pairs + 1)).reshape(-1)
+    electron_rdm = rdm[np.ix_(spinor_indices, spinor_indices)]
+    positronic_pairs = mo_map[~electron_mask] - 1
+    positronic_indices = np.column_stack((2 * positronic_pairs, 2 * positronic_pairs + 1)).reshape(-1)
+    if len(positronic_indices):
+        electron_positronic = rdm[np.ix_(spinor_indices, positronic_indices)]
+        positronic_block = rdm[np.ix_(positronic_indices, positronic_indices)]
+        if (np.max(np.abs(electron_positronic)) > 1.0e-12
+                or np.max(np.abs(positronic_block)) > 1.0e-12):
+            raise ValueError("CCSDG 1-RDM contains unsupported positronic density or electron-positron coupling.")
+    if abs(float(np.trace(electron_rdm).real) - n_electrons) > 1.0e-6:
+        raise ValueError("CCSDG electron-space 1-RDM trace is inconsistent after C1 orbital mapping.")
+    natural_spinor_occupations = np.linalg.eigvalsh(electron_rdm)
+    if (not np.all(np.isfinite(natural_spinor_occupations))
+            or natural_spinor_occupations[0] < -1.0e-8
+            or natural_spinor_occupations[-1] > 1.0 + 1.0e-8):
+        raise ValueError("CCSDG spinor 1-RDM has unsupported signed or out-of-range natural occupations.")
+
+    return {
+        "rdm": electron_rdm,
+        "n_electrons_reference": n_electrons,
+        "n_open_shells": n_open_shells,
+        "electron_count": trace_value,
+        "amplitude_rms": amp_rms,
+        "amplitude_tolerance": amp_tol,
+        "lambda_rms": lambda_rms,
+        "lambda_tolerance": lambda_tol,
+        "amplitude_iterations": amp_iterations,
+        "lambda_iterations": lambda_iterations,
+        "hermiticity_error": hermiticity_error,
+        "natural_spinor_occupation_min": float(natural_spinor_occupations[0]),
+        "natural_spinor_occupation_max": float(natural_spinor_occupations[-1]),
+        "n_mo": n_mo,
+        "n_fsym": n_fsym_density,
+        "n_positronic": n_po_density,
+        "c1_column_to_native_mo": mo_map.tolist(),
+        "nz": nz,
+    }
+
+
+def convert_dirac_to_expanded_wfx(
+    h5_path: str,
+    wfx_path: str,
+    out_path: Optional[str] = None,
+    meta_path: Optional[str] = None,
+    section: str = "scf",
+    summary_json_path: Optional[str] = None,
+    state_root: Optional[int] = None,
+    state_symmetry: Optional[int] = None,
+) -> Dict[str, Any]:
+    is_krci_gascip = section == "krci-gascip"
+    is_mp2_unrelaxed = section == "mp2-unrelaxed"
+    is_ccsdg = section == "ccsdg"
+    if is_krci_gascip and (state_root is None or state_symmetry is None):
+        raise ValueError("--section krci-gascip requires both --state-root and --state-symmetry.")
+    if not is_krci_gascip and (state_root is not None or state_symmetry is not None):
+        raise ValueError("--state-root and --state-symmetry are supported only with --section krci-gascip.")
+    meta = parse_pga_meta(meta_path)
+    out_info = parse_dirac_output(out_path)
+    krmc_natural = read_single_krmc_state(out_path) if section == "krmc-natural" else None
+    krci_gascip: Optional[Dict[str, Any]] = None
+    mp2_unrelaxed: Optional[Dict[str, Any]] = None
+    ccsdg_data: Optional[Dict[str, Any]] = None
+
+    with h5py.File(h5_path, "r") as f:
+        inp_lines: List[str] = []
+        if "input/dirac_inp" in f:
+            inp_lines = [
+                x.decode("utf-8", errors="replace") if isinstance(x, (bytes, np.bytes_)) else str(x)
+                for x in f["input/dirac_inp"][:]
+            ]
+        ham_fb, mod_fb, ef_fb, bf_fb = parse_inp_lines_for_ham_and_fields(inp_lines)
+        c_fb = parse_inp_cvalue(inp_lines)
+
+        ham_str = meta.get("HAMILTONIAN", ham_fb)
+        model_str = meta.get("MODEL", mod_fb)
+        c_au = float(meta.get("C_AU", out_info.get("c_au", c_fb if c_fb is not None else 137.035999177)))
+        xtang = float(meta.get("XTANG", out_info.get("xtang", 0.529177210903)))
+        efield = list(meta.get("EFIELD", ef_fb))
+        bfield = list(meta.get("BFIELD", bf_fb))
+        em_fb = parse_inp_lines_for_em_meta(inp_lines, c_au)
+        vec_pot = list(meta.get("VECPOT", em_fb["vec_pot"]))
+        gauge_origin = list(meta.get("GAGORG", em_fb["gauge_origin"]))
+        has_gauge_origin = bool(int(meta.get("GAGORG_SET", 1 if em_fb["has_gauge_origin"] else 0)))
+        london_flag = bool(int(meta.get("LONDON", 1 if em_fb["london"] else 0)))
+        xlr_freqs = list(meta.get("XLR_FREQS", em_fb["xlr_freqs"]))
+        xlr_imfreq = bool(int(meta.get("XLR_IMFREQ", 1 if em_fb["xlr_imfreq"] else 0)))
+        xlr_dmpfrlr = float(meta.get("XLR_DMPFRLR", em_fb["xlr_dmpfrlr"]))
+
+        maxopr = int(f["result/symmetry/maxopr"][0]) if "result/symmetry/maxopr" in f else 0
+        has_c1_basis_l = "input/aobasis/3/n_ao" in f
+        has_c1_basis_s = "input/aobasis/4/n_ao" in f
+        grp_l_path = "input/aobasis/3" if (maxopr > 0 and has_c1_basis_l) else "input/aobasis/1"
+        grp_s_path = "input/aobasis/4" if (maxopr > 0 and has_c1_basis_s) else "input/aobasis/2"
+
+        if "input/molecule/nuc_gaussian_exp" in f:
+            h5_gnuexp = np.asarray(f["input/molecule/nuc_gaussian_exp"][:], dtype=np.float64)
+        else:
+            h5_gnuexp = None
+
+        # Determine exact nuclear coordinates in Bohr & nuclear charges/names
+        if "ATOMS" in meta:
+            atoms_meta = meta["ATOMS"]
+            n_nuc = len(atoms_meta)
+            nuc_charges = np.array([a["charge"] for a in atoms_meta], dtype=np.float64)
+            nuc_coords = np.array([a["xyz_bohr"] for a in atoms_meta], dtype=np.float64)
+            nuc_names = [a["name"] for a in atoms_meta]
+            geometry_source = "pga_metadata"
+        else:
+            n_nuc = int(f["input/molecule/n_atoms"][0])
+            nuc_charges = np.asarray(f["input/molecule/nuc_charge"][:], dtype=np.float64)
+            raw_syms = [
+                (s.decode("utf-8", errors="replace") if isinstance(s, (bytes, np.bytes_)) else str(s)).strip()
+                for s in f["input/molecule/symbols"][:]
+            ]
+            nuc_names = []
+            for idx_a, (s_raw, z_val) in enumerate(zip(raw_syms, nuc_charges), start=1):
+                elem = re.sub(r"[^A-Za-z]", "", s_raw) or ATOMIC_SYMBOLS.get(int(round(z_val)), "X")
+                nuc_names.append(f"{elem}{idx_a}")
+            nuc_coords = np.asarray(f["input/molecule/geometry"][:], dtype=np.float64).reshape(n_nuc, 3) / xtang
+            geometry_source = "checkpoint_input_geometry"
+
+        nuc_gnuexp = None
+        if h5_gnuexp is not None and len(h5_gnuexp) == n_nuc:
+            if geometry_source == "checkpoint_input_geometry":
+                nuc_gnuexp = h5_gnuexp.copy()
+            elif "input/molecule/geometry" in f:
+                h5_coords = np.asarray(f["input/molecule/geometry"][:], dtype=np.float64).reshape(-1, 3) / xtang
+                if len(h5_coords) == n_nuc:
+                    nuc_gnuexp = np.zeros(n_nuc, dtype=np.float64)
+                    for idx_a in range(n_nuc):
+                        d_a = np.linalg.norm(h5_coords - nuc_coords[idx_a], axis=1)
+                        nuc_gnuexp[idx_a] = h5_gnuexp[int(np.argmin(d_a))]
+
+        # Geometry optimization leaves input/molecule/geometry at the initial geometry while
+        # updating the AO basis and orbitals. Use the final printed atom order to align the basis.
+        sh_centers = np.asarray(f[f"{grp_l_path}/center"][:], dtype=np.float64).reshape(-1, 3)
+        aligned_coords = align_geometry_to_basis(nuc_coords, sh_centers)
+        if aligned_coords is None:
+            final_coords = np.asarray(out_info.get("final_coords_bohr", []), dtype=np.float64)
+            final_names = [re.sub(r"[^A-Za-z]", "", name).casefold() for name in out_info.get("final_atom_names", [])]
+            input_names = [re.sub(r"[^A-Za-z]", "", name).casefold() for name in nuc_names]
+            if final_coords.shape == nuc_coords.shape and final_names == input_names:
+                aligned_coords = align_geometry_to_basis(final_coords, sh_centers)
+                geometry_source = "final_output_geometry"
+        if aligned_coords is None:
+            raise ValueError("Cannot match checkpoint AO centres to the WFX geometry; provide the matching DIRAC output.")
+        nuc_coords = aligned_coords
+
+        if is_krci_gascip:
+            assert state_root is not None and state_symmetry is not None
+            krci_gascip = read_krci_gascip_state(f, state_root, state_symmetry)
+            mo_grp = None
+        elif is_mp2_unrelaxed:
+            if "X2C" not in ham_str:
+                raise ValueError("The selected MP2 unrelaxed density route currently requires an X2C checkpoint.")
+            mp2_unrelaxed = read_mp2_unrelaxed_density(
+                f, int(f[f"{grp_l_path}/n_ao"][0]), bfield,
+                paired_output_energies=out_info.get("energies") if out_path else None,
+            )
+            if out_path:
+                output_mp2_energy = out_info.get("energies", {}).get("mp2")
+                if output_mp2_energy is None or abs(output_mp2_energy - mp2_unrelaxed["total_energy_hartree"]) > 1.0e-8:
+                    raise ValueError("Paired DIRAC output does not verify the saved total MP2 energy.")
+                mp2_unrelaxed["output_total_energy_hartree"] = float(output_mp2_energy)
+            wf_root = "result/wavefunctions/mbpt"
+            mo_grp = f[mp2_unrelaxed["basis_group"].lstrip("/")]
+        else:
+            # Select wave function group. KRCI GASCIP has its own exact C1 CMO source and
+            # never enters this branch, so its coefficients and density cannot fall back to SCF.
+            wf_root = f"result/wavefunctions/{'scf' if krmc_natural is not None or is_ccsdg else section}"
+            if wf_root not in f:
+                wf_root = "result/wavefunctions/scf"
+            if f"{wf_root}/x2c_mobasis/mobasis/nz" in f and ham_str.endswith("X2C"):
+                mo_grp = f[f"{wf_root}/x2c_mobasis/mobasis"]
+            else:
+                mo_grp = f[f"{wf_root}/mobasis"]
+            # After KR-SA-GASSCF the final orbitals (and their C1 data) are in /result/krmcscf_sagasscf; the
+            # SCF group keeps the SCF wave function. (Older checkpoints had them written over the SCF group.)
+            if "result/krmcscf_sagasscf/active" in f and "result/krmcscf_sagasscf/mobasis/nz" in f:
+                if "result/krmcscf_sagasscf/x2c_mobasis/mobasis/nz" in f and ham_str.endswith("X2C"):
+                    mo_grp = f["result/krmcscf_sagasscf/x2c_mobasis/mobasis"]
+                else:
+                    mo_grp = f["result/krmcscf_sagasscf/mobasis"]
+
+        if krmc_natural is not None:
+            source = _h5_string(mo_grp["occupations_C1_source"]) if "occupations_C1_source" in mo_grp else ""
+            expected_source = "KR-MCSCF natural orbital occupations (from the active density on file MCDENS)"
+            if ("result/krmcscf_sagasscf/active" in f or "KRMCSCF" not in model_str
+                    or source != expected_source or "orbitals_C1" not in mo_grp
+                    or "occupations_C1" not in mo_grp or "occupations" not in mo_grp
+                    or max(abs(x) for x in bfield) > 1.0e-14):
+                raise ValueError("A legacy Kramers-restricted KR-MCSCF checkpoint with MCDENS natural spinors is required.")
+            reference_occs = np.asarray(mo_grp["occupations"][:], dtype=np.float64)
+            if not np.all((reference_occs == 0.0) | (reference_occs == 1.0)) or not np.any(reference_occs == 1.0):
+                raise ValueError("Selected KR-MCSCF export currently requires a closed-shell SCF reference.")
+            reference_nelec = 2 * int(np.count_nonzero(reference_occs))
+            krmc_natural["occupation_source"] = source
+            krmc_natural["basis_order"] = "WFX explicit spinors: positive and negative member of each Kramers pair"
+
+        if krci_gascip is not None:
+            tot_energy = krci_gascip["state_energy_hartree"]
+            model_str = "KRCI GASCIP"
+        elif mp2_unrelaxed is not None:
+            tot_energy = mp2_unrelaxed["total_energy_hartree"]
+            model_str = "MP2"
+        else:
+            tot_energy = float(f[f"{wf_root}/energy"][0])
+            if "krmcscf" in out_info["energies"] and "KRMCSCF" in model_str:
+                tot_energy = out_info["energies"]["krmcscf"]
+            if krmc_natural is not None:
+                tot_energy = krmc_natural["energy_hartree"]
+
+        # Unfold Large-component basis
+        prim_l = unfold_c1_basis_group(f[grp_l_path], nuc_coords)
+        nao_l = prim_l["n_ao"]
+
+        # Check whether wave function is 4-component (with physical Small component) vs 2c/Levy-Leblond
+        if krci_gascip is not None:
+            n_mo_arr = np.zeros(0, dtype=int)
+            n_po_arr = np.zeros(0, dtype=int)
+            n_fsym = 0
+            nmo_total = krci_gascip["n_mo_c1"]
+            raw_orb = krci_gascip["cmo_c1"]
+            eig_all = None
+            occ_kp_all = None
+            shid_all = krci_gascip["kp_class"]
+        else:
+            assert mo_grp is not None
+            n_basis_arr = np.asarray(mo_grp["n_basis"][:], dtype=int)
+            n_mo_arr = np.asarray(mo_grp["n_mo"][:], dtype=int)
+            n_po_arr = np.asarray(mo_grp["n_po"][:], dtype=int) if "n_po" in mo_grp else np.zeros_like(n_mo_arr)
+            n_fsym = int(mo_grp["n_fsym"][0])
+            nz = int(mo_grp["nz"][0])
+
+            use_c1_stored = ("orbitals_C1" in mo_grp)
+            if maxopr > 0 and not use_c1_stored:
+                raise RuntimeError(
+                    f"Symmetry run (maxopr={maxopr}) in {h5_path} lacks orbitals_C1; "
+                    "re-run with build_ecbrown/dirac.x (which syncs C1 automatically) or .ACMOUT."
+                )
+
+            nmo_total = int(np.sum(n_mo_arr[:n_fsym]))
+            if use_c1_stored:
+                raw_orb = np.asarray(mo_grp["orbitals_C1"][:], dtype=np.float64)
+                eig_all = np.asarray(mo_grp["eigenvalues_C1"][:], dtype=np.float64)
+                if "occupations_C1" in mo_grp:
+                    occ_kp_all = np.asarray(mo_grp["occupations_C1"][:], dtype=np.float64)
+                else:
+                    occ_kp_all = np.asarray(mo_grp["occupations"][:], dtype=np.float64)
+                if "shell_id_C1" in mo_grp:
+                    shid_all = np.asarray(mo_grp["shell_id_C1"][:], dtype=int)
+                elif "shell_id" in mo_grp:
+                    shid_all = np.asarray(mo_grp["shell_id"][:], dtype=int)
+                else:
+                    shid_all = np.zeros(nmo_total, dtype=int)
+                    shid_all[: int(np.sum(n_po_arr[:n_fsym]))] = -2
+            else:
+                raw_orb = np.asarray(mo_grp["orbitals"][:], dtype=np.float64)
+                eig_all = np.asarray(mo_grp["eigenvalues"][:], dtype=np.float64)
+                occ_kp_all = (
+                    np.asarray(mo_grp["occupations"][:], dtype=np.float64)
+                    if "occupations" in mo_grp
+                    else np.zeros(nmo_total, dtype=np.float64)
+                )
+                if "shell_id" in mo_grp:
+                    shid_all = np.asarray(mo_grp["shell_id"][:], dtype=int)
+                else:
+                    shid_all = np.zeros(nmo_total, dtype=int)
+                    shid_all[: int(np.sum(n_po_arr[:n_fsym]))] = -2
+
+        if is_ccsdg:
+            if mo_grp is None:
+                raise ValueError("Selected CCSDG export has no linked SCF reference-orbital basis.")
+            if "result/krmcscf_sagasscf/active" in f and int(f["result/krmcscf_sagasscf/active"][0]) == 1:
+                raise ValueError("CCSDG and KR-SA-GASSCF checkpoint densities cannot share one selected WFX state.")
+            n_po_total = int(np.sum(n_po_arr[:n_fsym]))
+            if np.any(shid_all == -2):
+                ccsdg_electron_mask = shid_all != -2
+            else:
+                ccsdg_electron_mask = np.ones(nmo_total, dtype=bool)
+                ccsdg_electron_mask[:n_po_total] = False
+            if occ_kp_all.shape != (nmo_total,):
+                raise ValueError("CCSDG reference occupations do not match its linked SCF C1 basis.")
+            reference_occupations = occ_kp_all[ccsdg_electron_mask]
+            if (not np.all(np.isfinite(reference_occupations))
+                    or not np.all((reference_occupations == 0.0) | (reference_occupations == 1.0))):
+                raise ValueError("Selected CCSDG export currently requires a closed-shell SCF reference.")
+            ccsdg_reference_electrons = 2.0 * float(np.sum(reference_occupations))
+            ccsdg_data = read_ccsdg_spinor_density(
+                f, mo_grp, nmo_total, n_fsym, n_mo_arr, n_po_total, ccsdg_electron_mask,
+            )
+            if abs(ccsdg_reference_electrons - ccsdg_data["n_electrons_reference"]) > 1.0e-8:
+                raise ValueError("CCSDG density electron count disagrees with the linked SCF reference occupations.")
+            if "ccsd" not in out_info["energies"]:
+                raise ValueError("Selected CCSDG export requires the matching DIRAC output with a total CCSD energy.")
+            tot_energy = float(out_info["energies"]["ccsd"])
+            if not math.isfinite(tot_energy):
+                raise ValueError("Matching DIRAC output has a non-finite total CCSD energy.")
+            model_str = "CCSDG"
+
+        # Infer ordinary MO C1 dimensions, or use the explicit native KRCI GASCIP shape.
+        nao_s_h5 = int(f[f"{grp_s_path}/n_ao"][0]) if f"{grp_s_path}/n_ao" in f else 0
+        if krci_gascip is not None:
+            nao_c1 = krci_gascip["n_ao_c1"]
+            nz_c1 = krci_gascip["nzc1"]
+            if nao_c1 == nao_l:
+                has_cmo_small = False
+            elif nao_s_h5 > 0 and nao_c1 == nao_l + nao_s_h5:
+                has_cmo_small = True
+            else:
+                raise ValueError(
+                    f"KRCI GASCIP C1 AO count {nao_c1} does not match large/small basis sizes "
+                    f"{nao_l}+{nao_s_h5}."
+                )
+            if nz_c1 * nao_c1 * nmo_total != len(raw_orb):
+                raise ValueError("KRCI GASCIP C1 CMO dimensions do not match cmo_c1 storage.")
+        else:
+            if len(raw_orb) in (nao_l * nmo_total, 2 * nao_l * nmo_total, 4 * nao_l * nmo_total):
+                nao_c1 = nao_l
+                has_cmo_small = False
+            else:
+                nao_c1 = nao_l + nao_s_h5
+                has_cmo_small = (nao_s_h5 > 0)
+
+            nz_c1 = len(raw_orb) // (nao_c1 * nmo_total)
+            if nz_c1 * nao_c1 * nmo_total != len(raw_orb):
+                raise RuntimeError(
+                    f"Unexpected orbital array size {len(raw_orb)} for nao_c1={nao_c1}, nmo={nmo_total}"
+                )
+
+        is_levy_leblond = (ham_str == "LEVY-LEBLOND" or meta.get("NOSMLV", 0) == 1)
+        has_physical_small = has_cmo_small and (not is_levy_leblond) and ("X2C" not in ham_str)
+        if has_physical_small:
+            prim_s = unfold_c1_basis_group(f[grp_s_path], nuc_coords)
+            nao_s = prim_s["n_ao"]
+        else:
+            prim_s = {
+                "n_prim": 0,
+                "n_ao": 0,
+                "centers": np.zeros(0, dtype=int),
+                "types": np.zeros(0, dtype=int),
+                "lmn": np.zeros((0, 3), dtype=int),
+                "exponents": np.zeros(0, dtype=np.float64),
+                "coords": np.zeros((0, 3), dtype=np.float64),
+                "prim_to_ao": np.zeros((0, 0), dtype=np.float64),
+            }
+            nao_s = 0
+
+        # Optional X2C 4-component picture-change spinor data (/result/x2c_pct/* + /input/aobasis/5)
+        x2c_pct_data: Optional[Dict[str, Any]] = None
+        if (
+            krmc_natural is None
+            and not is_krci_gascip
+            and "X2C" in ham_str
+            and "result/x2c_pct/active" in f
+            and "result/x2c_pct/orbitals_4c_pc_C1" in f
+            and "input/aobasis/5/n_ao" in f
+        ):
+            prim_s_pc = unfold_c1_basis_group(f["input/aobasis/5"], nuc_coords)
+            nao_4c_pc = int(f["result/x2c_pct/nao_4c_c1"][0])
+            nzc1_pc = int(f["result/x2c_pct/nzc1"][0])
+            raw_pc = np.asarray(f["result/x2c_pct/orbitals_4c_pc_C1"][:], dtype=np.float64)
+            c_pc_all = np.zeros((nao_4c_pc, nmo_total, 4), dtype=np.float64)
+            c_pc_all[:, :, :nzc1_pc] = raw_pc.reshape((nao_4c_pc, nmo_total, nzc1_pc), order="F")
+            x2c_pct_data = {
+                "prim_s_pc": prim_s_pc,
+                "nao_4c_pc": nao_4c_pc,
+                "c_pc_all": c_pc_all,
+            }
+
+        # Optional KR-SA-GASSCF lossless checkpoint group (/result/krmcscf_sagasscf/*)
+        sagas_data: Optional[Dict[str, Any]] = None
+        if not is_krci_gascip and not is_mp2_unrelaxed and not is_ccsdg and "result/krmcscf_sagasscf/active" in f:
+            sg = f["result/krmcscf_sagasscf"]
+            n_gas_sg = int(sg["n_gas"][0])
+            n_sp_sg = int(sg["n_spinors"][0])
+            n_rt_sg = int(sg["n_roots"][0])
+            n_ktdm_sg = int(sg["n_ktdm"][0])
+            n_si_sg = int(sg["n_si"][0])
+            has_zvec_sg = bool(int(sg["has_zvec"][0]) == 1)
+            sa_energy_sg = float(sg["sa_energy"][0])
+            tot_energy = sa_energy_sg
+            if "KRMCSCF" in model_str:
+                model_str = model_str.replace("KRMCSCF", "KR-SA-GASSCF")
+            bfield_sg = list(np.asarray(sg["bfield"][:], dtype=np.float64))
+            if max(abs(x) for x in bfield_sg) > max(abs(x) for x in bfield):
+                bfield = bfield_sg
+
+            krdm_u_re = np.asarray(sg["krdm_unrel_re"][:], dtype=np.float64).reshape((n_rt_sg, n_sp_sg, n_sp_sg))
+            krdm_u_im = np.asarray(sg["krdm_unrel_im"][:], dtype=np.float64).reshape((n_rt_sg, n_sp_sg, n_sp_sg))
+            krdm_r_re = np.asarray(sg["krdm_rel_re"][:], dtype=np.float64).reshape((n_rt_sg, n_sp_sg, n_sp_sg))
+            krdm_r_im = np.asarray(sg["krdm_rel_im"][:], dtype=np.float64).reshape((n_rt_sg, n_sp_sg, n_sp_sg))
+
+            if n_ktdm_sg > 0:
+                ktdm_pairs_sg = np.asarray(sg["ktdm_pairs"][:], dtype=int).reshape((n_ktdm_sg, 2))
+                ktdm_re_sg = np.asarray(sg["ktdm_re"][:], dtype=np.float64).reshape((n_ktdm_sg, n_sp_sg, n_sp_sg))
+                ktdm_im_sg = np.asarray(sg["ktdm_im"][:], dtype=np.float64).reshape((n_ktdm_sg, n_sp_sg, n_sp_sg))
+            else:
+                ktdm_pairs_sg = np.zeros((0, 2), dtype=int)
+                ktdm_re_sg = np.zeros((0, n_sp_sg, n_sp_sg), dtype=np.float64)
+                ktdm_im_sg = np.zeros((0, n_sp_sg, n_sp_sg), dtype=np.float64)
+
+            if n_si_sg > 0:
+                si_idx_sg = np.asarray(sg["si_idx"][:], dtype=int).reshape((n_si_sg, 3))
+                si_vals_sg = np.asarray(sg["si_vals"][:], dtype=np.float64).reshape((n_si_sg, 4))
+            else:
+                si_idx_sg = np.zeros((0, 3), dtype=int)
+                si_vals_sg = np.zeros((0, 4), dtype=np.float64)
+
+            k2rdm_sg = None
+            k2rdm_map_sg = None
+            if "has_kdm2" in sg and int(sg["has_kdm2"][0]) == 1:
+                n_act_k2 = int(sg["kdm2_n_act"][0])
+                if n_act_k2 > 0 and n_rt_sg > 0:
+                    k2rdm_map_sg = np.asarray(sg["kdm2_act_map"][:], dtype=int)
+                    shp_k2 = (n_rt_sg, n_act_k2, n_act_k2, n_act_k2, n_act_k2)
+                    k2_re_sg = np.asarray(sg["kdm2_act_re"][:], dtype=np.float64).reshape(shp_k2)
+                    k2_im_sg = np.asarray(sg["kdm2_act_im"][:], dtype=np.float64).reshape(shp_k2)
+                    k2rdm_sg = k2_re_sg + 1j * k2_im_sg
+
+            sagas_data = {
+                "ku_mode": bool(int(sg["ku_mode"][0]) == 1),
+                "n_gas": n_gas_sg,
+                "n_inactive_kp": int(sg["n_inactive_kp"][0]),
+                "n_active_kp": int(sg["n_active_kp"][0]),
+                "n_active_elec": int(sg["n_active_elec"][0]),
+                "n_spinors": n_sp_sg,
+                "n_roots": n_rt_sg,
+                "n_ktdm": n_ktdm_sg,
+                "has_zvec": has_zvec_sg,
+                "sa_energy": sa_energy_sg,
+                "gnorm": float(sg["gnorm"][0]),
+                # convergence of the orbital optimization (absent on checkpoints of older versions)
+                "converged": (bool(int(sg["converged"][0]) == 1) if "converged" in sg else None),
+                "convergence": (_h5_string(sg["convergence"]) if "convergence" in sg else ""),
+                "kp_igas": np.asarray(sg["kp_igas"][:], dtype=int),
+                "gas_table": np.asarray(sg["gas_table"][:], dtype=int).reshape((n_gas_sg, 4)),
+                "root_irrep": np.asarray(sg["root_irrep"][:], dtype=int),
+                "weights": np.asarray(sg["weights"][:], dtype=np.float64),
+                "energies": np.asarray(sg["energies"][:], dtype=np.float64),
+                "krdm_unrel": krdm_u_re + 1j * krdm_u_im,
+                "krdm_rel": krdm_r_re + 1j * krdm_r_im,
+                "ktdm_pairs": ktdm_pairs_sg,
+                "ktdm": ktdm_re_sg + 1j * ktdm_im_sg,
+                "si_idx": si_idx_sg,
+                "si_vals": si_vals_sg,
+                "k2rdm": k2rdm_sg,
+                "k2rdm_map": k2rdm_map_sg,
+            }
+
+    # After KR-SA-GASSCF the DHF/HF/DFT pass of the property module describes the SCF wave function (the
+    # driver leaves /result/wavefunctions/scf untouched; DIRAC prints a NOTE there): its dipole,
+    # excitations, polarizabilities, shieldings and PV energy are not properties of the state-averaged
+    # density of this file. Keep only a dipole from a KRMC property pass, whose density is the
+    # state-averaged one (MCDENS), and leave the other output-parsed blocks out.
+    dropped_out_props: List[str] = []
+    if sagas_data is not None or krmc_natural is not None or krci_gascip is not None or mp2_unrelaxed is not None:
+        dip_krmc = out_info.get("dipole_au_by_wf", {}).get("KRMC")
+        if out_info.get("dipole_au") is not None and dip_krmc is None:
+            dropped_out_props.append("dipole_au")
+        for key_p in ("excitations", "polarizabilities", "nmr_shieldings"):
+            if out_info.get(key_p):
+                dropped_out_props.append(key_p)
+        if out_info.get("epv_au") is not None:
+            dropped_out_props.append("epv_au")
+        out_info = dict(out_info, dipole_au=(None if krci_gascip is not None or mp2_unrelaxed is not None else dip_krmc), excitations=[], polarizabilities=[],
+                        nmr_shieldings=[], epv_au=None)
+
+    if krci_gascip is not None:
+        # cmo_c1 stores C1COEF of the live GASCIP input CMO, with AO fastest and
+        # the original DIRAC MO column next. Map only through the native 1-based
+        # kp_to_iorb map; this branch never reads SCF orbitals or eigenvalues.
+        cmo_c1 = raw_orb.reshape((nao_c1, nmo_total, nz_c1), order="F")
+        iorb = krci_gascip["kp_to_iorb"] - 1
+        c_reshaped = cmo_c1[:, iorb, :]
+        c_elec = np.zeros((nao_c1, len(iorb), 4), dtype=np.float64)
+        c_elec[:, :, :nz_c1] = c_reshaped
+        eig_elec = None
+        shid_elec = krci_gascip["kp_class"].copy()
+        n_kp = int(c_elec.shape[1])
+        dbar_sp = krci_gascip["rdm"]
+        spinor_diag = np.real(np.diag(dbar_sp))
+        occ_elec = spinor_diag[0::2] + spinor_diag[1::2]
+    elif mp2_unrelaxed is not None:
+        c_ao_all = np.zeros((nao_c1, nmo_total, 4), dtype=np.float64)
+        c_reshaped = raw_orb.reshape((nao_c1, nmo_total, nz_c1), order="F")
+        c_ao_all[:, :, :nz_c1] = c_reshaped
+        if not np.array_equal(raw_orb, mp2_unrelaxed["c1_orbitals"]):
+            raise ValueError("Selected MP2 C1 coefficients differ from the exact native linked mobasis.")
+        n_po_tot = int(np.sum(n_po_arr[:n_fsym]))
+        if np.any(shid_all == -2):
+            elec_mask = shid_all != -2
+        else:
+            elec_mask = np.ones(nmo_total, dtype=bool)
+            elec_mask[:n_po_tot] = False
+        if not np.all(elec_mask):
+            raise ValueError("MP2 linked basis unexpectedly includes positronic columns in this X2C route.")
+        c_elec = c_ao_all
+        eig_elec = eig_all
+        shid_elec = shid_all
+        n_kp = int(c_elec.shape[1])
+        dbar_sp = mp2_unrelaxed["spinor_rdm"]
+        occ_elec = np.real(np.diag(dbar_sp)[0::2] + np.diag(dbar_sp)[1::2])
+    elif ccsdg_data is not None:
+        c_ao_all = np.zeros((nao_c1, nmo_total, 4), dtype=np.float64)
+        c_reshaped = raw_orb.reshape((nao_c1, nmo_total, nz_c1), order="F")
+        c_ao_all[:, :, :nz_c1] = c_reshaped
+        n_po_tot = int(np.sum(n_po_arr[:n_fsym]))
+        if np.any(shid_all == -2):
+            elec_mask = shid_all != -2
+        else:
+            elec_mask = np.ones(nmo_total, dtype=bool)
+            elec_mask[:n_po_tot] = False
+        if not np.array_equal(elec_mask, ccsdg_electron_mask):
+            raise ValueError("CCSDG electron-space C1 selection changed after density mapping.")
+        c_elec = c_ao_all[:, elec_mask, :]
+        eig_elec = eig_all[elec_mask]
+        shid_elec = shid_all[elec_mask]
+        n_kp = int(c_elec.shape[1])
+        dbar_sp = ccsdg_data["rdm"]
+        occ_elec = np.real(np.diag(dbar_sp)[0::2] + np.diag(dbar_sp)[1::2])
+    else:
+        # Reshape C1 orbitals: Fortran order (nao_c1, nmo_total, nz_c1) -> pad to 4 quaternion units
+        c_ao_all = np.zeros((nao_c1, nmo_total, 4), dtype=np.float64)
+        c_reshaped = raw_orb.reshape((nao_c1, nmo_total, nz_c1), order="F")
+        c_ao_all[:, :, :nz_c1] = c_reshaped
+
+        # Filter out negative-energy positronic solutions (shid == -2 or first sum(n_po) states)
+        n_po_tot = int(np.sum(n_po_arr[:n_fsym]))
+        if np.any(shid_all == -2):
+            elec_mask = (shid_all != -2)
+        else:
+            elec_mask = np.ones(nmo_total, dtype=bool)
+            elec_mask[:n_po_tot] = False
+
+        c_elec = c_ao_all[:, elec_mask, :]
+        eig_elec = eig_all[elec_mask]
+        occ_elec = 2.0 * occ_kp_all[elec_mask]  # Total electron occupation per Kramers pair (0..2)
+        shid_elec = shid_all[elec_mask]
+        n_kp = int(c_elec.shape[1])
+
+    # Analytical overlap matrices in unnormalized Cartesian primitive & C1 AO bases
+    s_prim_l = compute_raw_primitive_overlap(prim_l["coords"], prim_l["lmn"], prim_l["exponents"])
+    p_l = prim_l["prim_to_ao"]
+    s_ao_l = p_l.T @ s_prim_l @ p_l
+
+    if has_physical_small:
+        s_prim_s = compute_raw_primitive_overlap(prim_s["coords"], prim_s["lmn"], prim_s["exponents"])
+        p_s = prim_s["prim_to_ao"]
+        s_ao_s = p_s.T @ s_prim_s @ p_s
+    else:
+        s_prim_s = np.zeros((0, 0), dtype=np.float64)
+        p_s = np.zeros((0, 0), dtype=np.float64)
+        s_ao_s = np.zeros((0, 0), dtype=np.float64)
+
+    # Unfold Kramers spinors directly onto unnormalized Cartesian primitives:
+    #   Q_L: (n_kp, n_prim_L, 4), Q_S: (n_kp, n_prim_S, 4)
+    q_prim_l = np.einsum("ka,apq->pkq", p_l, c_elec[:nao_l, :, :])
+    if has_physical_small:
+        q_prim_s = np.einsum("ka,apq->pkq", p_s, c_elec[nao_l : nao_l + nao_s, :, :])
+    else:
+        q_prim_s = np.zeros((n_kp, 0, 4), dtype=np.float64)
+
+    # Analytical verification of Kramers spinor metric orthonormality & density integrals!
+    # Notice for real primitive overlap S_prim:
+    #   Re(<psi_p | psi_q>) = sum_{q=0..3} Q_{p,:,q}^T S_prim Q_{q,:,q}
+    gram_l = np.einsum("piq,ij,rjq->pr", q_prim_l, s_prim_l, q_prim_l, optimize=True)
+    if has_physical_small:
+        gram_s = np.einsum("piq,ij,rjq->pr", q_prim_s, s_prim_s, q_prim_s, optimize=True)
+    else:
+        gram_s = np.zeros_like(gram_l)
+    gram_tot = gram_l + gram_s
+    max_ortho_err = float(np.max(np.abs(gram_tot - np.eye(n_kp)))) if n_kp > 0 else 0.0
+
+    norm_l_per_kp = np.diag(gram_l)
+    norm_s_per_kp = np.diag(gram_s)
+    int_rho_l = float(np.dot(occ_elec, norm_l_per_kp))
+    int_rho_s = float(np.dot(occ_elec, norm_s_per_kp))
+    int_psi_dag_psi = int_rho_l + int_rho_s
+    int_psi_bar_psi = int_rho_l - int_rho_s
+
+    # Construct real orthonormal Large-component / X2C scalar natural orbitals for Standard WFX core
+    sp_l_explicit = quat_prim_to_explicit_spinors(q_prim_l)
+    sp_s_explicit = quat_prim_to_explicit_spinors(q_prim_s)
+    sp_ao_l = quat_prim_to_explicit_spinors(np.transpose(c_elec[:nao_l, :, :], (1, 0, 2)))
+
+    if sagas_data is not None:
+        w_sg = sagas_data["weights"]
+        dbar_sp = np.einsum("r,rpq->pq", w_sg, sagas_data["krdm_unrel"])
+        occ_elec = np.real(np.diag(dbar_sp)[0::2] + np.diag(dbar_sp)[1::2])
+        # Build exact ensemble scalar AO density d_ao_l from full complex spinor 1-RDM
+        d_ao_l = np.real(np.einsum("pq,pac,qbc->ab", dbar_sp, np.conj(sp_ao_l), sp_ao_l, optimize=True))
+        # Recompute integrated L/S densities using full off-diagonal spinor 1-RDM!
+        # rho = sum_pq D_pq psi_p^+ psi_q (D_pq = <a+_p a_q>), so int rho_L = sum_pq D_pq <psi_p|psi_q>_L,
+        # no transpose (with the transpose, 4c complex cases were off by ~1e-8; the pairing was checked
+        # with the dipole moment of asymmetric H2O in Cs, 4C-DC: equal to the driver's to 1e-9)
+        s_sp_l = np.einsum("ric,ij,sjc->rs", np.conj(sp_l_explicit), s_prim_l, sp_l_explicit, optimize=True)
+        int_rho_l = float(np.real(np.sum(dbar_sp * s_sp_l)))
+        if has_physical_small:
+            s_sp_s = np.einsum("ric,ij,sjc->rs", np.conj(sp_s_explicit), s_prim_s, sp_s_explicit, optimize=True)
+            int_rho_s = float(np.real(np.sum(dbar_sp * s_sp_s)))
+        else:
+            int_rho_s = 0.0
+        int_psi_dag_psi = int_rho_l + int_rho_s
+        int_psi_bar_psi = int_rho_l - int_rho_s
+    elif krci_gascip is not None or mp2_unrelaxed is not None or ccsdg_data is not None:
+        # Preserve the selected full complex Hermitian CI 1-RDM without averaging,
+        # diagonalizing it, or changing its sign/index convention.
+        d_ao_l = np.real(np.einsum("pq,pac,qbc->ab", dbar_sp, np.conj(sp_ao_l), sp_ao_l, optimize=True))
+        s_sp_l = np.einsum("ric,ij,sjc->rs", np.conj(sp_l_explicit), s_prim_l, sp_l_explicit, optimize=True)
+        int_rho_l = float(np.real(np.sum(dbar_sp * s_sp_l)))
+        if has_physical_small:
+            s_sp_s = np.einsum("ric,ij,sjc->rs", np.conj(sp_s_explicit), s_prim_s, sp_s_explicit, optimize=True)
+            int_rho_s = float(np.real(np.sum(dbar_sp * s_sp_s)))
+        else:
+            int_rho_s = 0.0
+        int_psi_dag_psi = int_rho_l + int_rho_s
+        int_psi_bar_psi = int_rho_l - int_rho_s
+    else:
+        dbar_sp = np.diag(np.repeat(0.5 * occ_elec, 2)).astype(np.complex128)
+        d_ao_l = np.einsum("p,apq,bpq->ab", occ_elec, c_elec[:nao_l, :, :], c_elec[:nao_l, :, :], optimize=True)
+
+    if krci_gascip is None:
+        f_ao_l = np.einsum("p,apq,bpq->ab", eig_elec, c_elec[:nao_l, :, :], c_elec[:nao_l, :, :], optimize=True)
+
+    s_sym = 0.5 * (s_ao_l + s_ao_l.T)
+    s_evals, s_evecs = np.linalg.eigh(s_sym)
+    keep = s_evals > 1.0e-10
+    x_orth = s_evecs[:, keep] / np.sqrt(s_evals[keep])[None, :]
+    n_mo_scalar = int(x_orth.shape[1])
+
+    d_orth = x_orth.T @ s_sym @ d_ao_l @ s_sym @ x_orth
+    d_orth = 0.5 * (d_orth + d_orth.T)
+    no_evals, no_vecs = np.linalg.eigh(d_orth)
+    order = np.argsort(no_evals)[::-1]
+    no_occ = (
+        no_evals[order]
+        if ccsdg_data is not None
+        else np.maximum(0.0, no_evals[order])
+    )
+    c_no_ao = x_orth @ no_vecs[:, order]
+    if krci_gascip is None:
+        f_cov = s_sym @ f_ao_l @ s_sym
+        no_ene = np.einsum("am,ab,bm->m", c_no_ao, f_cov, c_no_ao, optimize=True)
+    else:
+        # The native KRCI checkpoint does not define one-electron orbital energies.
+        # Leave the optional WFX MO-energy values absent instead of borrowing SCF data.
+        no_ene = None
+    c_no_prim = p_l @ c_no_ao
+
+    # Verify scalar NO orthonormality <phi_m | phi_n> = delta_mn
+    no_gram = c_no_prim.T @ s_prim_l @ c_no_prim
+    max_no_ortho_err = float(np.max(np.abs(no_gram - np.eye(n_mo_scalar)))) if n_mo_scalar > 0 else 0.0
+
+    # A small positive occupation can carry finite density at a nuclear
+    # probe when its natural orbital has large primitive coefficients.
+    scalar_occupation_floor = 0.0 if ccsdg_data is not None else 1.0e-12
+    occ_no_mask = no_occ > scalar_occupation_floor
+    n_occ_no = int(np.sum(occ_no_mask))
+    if n_occ_no == 0 and n_mo_scalar > 0:
+        if ccsdg_data is not None:
+            raise ValueError("Selected CCSDG density has no positive scalar natural occupations to write.")
+        n_occ_no = 1
+        occ_no_mask[0] = True
+    occ_no_indices = np.where(occ_no_mask)[0]
+    scalar_projection_trace = float(np.sum(no_occ[occ_no_indices]))
+    scalar_projection_trace_error = abs(scalar_projection_trace - int_rho_l)
+    scalar_ao_trace = float(np.trace(s_sym @ d_ao_l))
+    scalar_ao_trace_error = abs(scalar_ao_trace - int_rho_l)
+    d_ao_skew_error = float(np.max(np.abs(d_ao_l - d_ao_l.T))) if d_ao_l.size else 0.0
+    if (krci_gascip is not None or mp2_unrelaxed is not None or ccsdg_data is not None) and (
+        scalar_projection_trace_error > 1.0e-8
+        or scalar_ao_trace_error > 1.0e-8
+        or d_ao_skew_error > 1.0e-8
+    ):
+        raise ValueError(
+            "Selected full-RDM scalar WFX projection failed its AO/NO trace or symmetry check "
+            f"(AO={scalar_ao_trace_error:.3e}, NO={scalar_projection_trace_error:.3e}, "
+            f"skew={d_ao_skew_error:.3e})."
+        )
+    scalar_projection_max_density_error: Optional[float] = None
+    if krci_gascip is not None or mp2_unrelaxed is not None or ccsdg_data is not None:
+        projection_points = build_canonical_probe_points(nuc_coords)
+        chi_l_probe = eval_raw_primitives_at_points(
+            nuc_coords, prim_l["centers"], prim_l["types"], prim_l["exponents"], projection_points
+        )
+        phi_no_probe = chi_l_probe @ c_no_prim[:, occ_no_indices]
+        rho_core_no_probe = np.einsum(
+            "m,pm,pm->p", no_occ[occ_no_indices], phi_no_probe, phi_no_probe, optimize=True
+        )
+        chi_ao_probe = chi_l_probe @ p_l
+        rho_ao_probe = np.einsum(
+            "pa,ab,pb->p", chi_ao_probe, d_ao_l, chi_ao_probe, optimize=True
+        )
+        rho_spinor_probe = eval_spinor_rdm_densities_at_points(
+            nuc_coords, prim_l, prim_s, sp_l_explicit, sp_s_explicit, dbar_sp, projection_points
+        )["rho_large"]
+        scalar_projection_max_density_error = float(max(
+            np.max(np.abs(rho_core_no_probe - rho_ao_probe)),
+            np.max(np.abs(rho_core_no_probe - rho_spinor_probe)),
+        ))
+        if scalar_projection_max_density_error > 1.0e-8:
+            raise ValueError(
+                "Standard scalar WFX projection does not reproduce the selected full-RDM large density "
+                f"at canonical probe points (max error {scalar_projection_max_density_error:.3e})."
+            )
+
+    tot_z = float(np.sum(nuc_charges))
+    n_elec_float = float(np.sum(occ_elec))
+    if krmc_natural is not None:
+        # Accept numerical noise at the precision of the spinor metric and preserve
+        # the saved occupations. Check the final expansion before writing any WFX.
+        if (not np.all(np.isfinite(occ_elec)) or not math.isfinite(int_psi_dag_psi)
+                or not math.isfinite(max_ortho_err) or max_ortho_err > 1.0e-8
+                or np.any(occ_elec < -1.0e-8) or np.any(occ_elec > 2.0 + 1.0e-8)
+                or abs(n_elec_float - reference_nelec) > 1.0e-8
+                or abs(int_psi_dag_psi - n_elec_float) > 1.0e-8):
+            raise ValueError("Selected KR-MCSCF natural spinors failed the metric, occupation, or trace check.")
+        krmc_natural["electron_count"] = reference_nelec
+    if krci_gascip is not None:
+        rdm_eigenvalues = np.linalg.eigvalsh(dbar_sp)
+        if (not np.all(np.isfinite(occ_elec)) or not math.isfinite(int_psi_dag_psi)
+                or not math.isfinite(max_ortho_err) or max_ortho_err > 1.0e-8
+                or not math.isfinite(max_no_ortho_err) or max_no_ortho_err > 1.0e-8
+                or np.any(occ_elec < -1.0e-8) or np.any(occ_elec > 2.0 + 1.0e-8)
+                or np.min(rdm_eigenvalues) < -1.0e-8 or np.max(rdm_eigenvalues) > 1.0 + 1.0e-8
+                or abs(n_elec_float - krci_gascip["electron_count"]) > 1.0e-8
+                or abs(int_psi_dag_psi - krci_gascip["electron_count"]) > 1.0e-8):
+            raise ValueError("Selected KRCI GASCIP density failed the metric, occupation, or trace check.")
+    if mp2_unrelaxed is not None:
+        rdm_eigenvalues = np.linalg.eigvalsh(dbar_sp)
+        if (not np.all(np.isfinite(occ_elec)) or not math.isfinite(int_psi_dag_psi)
+                or not math.isfinite(max_ortho_err) or max_ortho_err > 1.0e-8
+                or not math.isfinite(max_no_ortho_err) or max_no_ortho_err > 1.0e-8
+                or np.any(occ_elec < -1.0e-8) or np.any(occ_elec > 2.0 + 1.0e-8)
+                or np.min(rdm_eigenvalues) < -1.0e-8 or np.max(rdm_eigenvalues) > 1.0 + 1.0e-8
+                or abs(n_elec_float - mp2_unrelaxed["reference_electrons"]) > 1.0e-8
+                or abs(int_psi_dag_psi - mp2_unrelaxed["reference_electrons"]) > 1.0e-8):
+            raise ValueError("Selected MP2 unrelaxed density failed the metric, occupation, or trace check.")
+    if ccsdg_data is not None:
+        if (not np.all(np.isfinite(occ_elec)) or not math.isfinite(int_psi_dag_psi)
+                or not math.isfinite(max_ortho_err) or max_ortho_err > 1.0e-8
+                or not math.isfinite(max_no_ortho_err) or max_no_ortho_err > 1.0e-8
+                or np.any(occ_elec < -1.0e-8) or np.any(occ_elec > 2.0 + 1.0e-8)
+                or np.any(no_occ < -1.0e-12) or np.any(no_occ > 2.0 + 1.0e-8)
+                or abs(n_elec_float - ccsdg_data["n_electrons_reference"]) > 1.0e-8
+                or abs(int_psi_dag_psi - ccsdg_data["n_electrons_reference"]) > 1.0e-8):
+            raise ValueError("Selected CCSDG density failed the metric, occupation, or electron-trace check.")
+    n_elec_int = int(round(n_elec_float))
+    net_charge = tot_z - n_elec_float
+    if krci_gascip is not None:
+        nopen = int(n_elec_int % 2)
+    elif krmc_natural is not None or mp2_unrelaxed is not None or ccsdg_data is not None:
+        nopen = 0
+    else:
+        nopen = int(meta.get("NOPEN", int(np.sum((occ_elec > 0.01) & (occ_elec < 1.99)))))
+    mult_2s1 = max(1, nopen + 1)
+    n_alpha = (n_elec_int + (mult_2s1 - 1)) // 2
+    n_beta = n_elec_int - n_alpha
+    npert = 3 if (max(abs(x) for x in efield) > 1e-14 or max(abs(x) for x in bfield) > 1e-14) else 0
+
+    krci_provenance: Optional[Dict[str, Any]] = None
+    if krci_gascip is not None:
+        krci_provenance = {
+            "wfx_state": 1,
+            "state_root": krci_gascip["state_root"],
+            "state_symmetry": krci_gascip["state_symmetry"],
+            "energy_hartree": tot_energy,
+            "energy_convention": krci_gascip["energy_convention"],
+            "electron_count": krci_gascip["electron_count"],
+            "occupation_source": krci_gascip["density_type"],
+            "basis_order": KRCI_GASCIP_BASIS_ORDER,
+            "rdm_convention": KRCI_GASCIP_RDM_CONVENTION,
+            "rdm_block_type": "KRCI_GASCIP_UNRELAXED",
+            "state_converged": krci_gascip["state_converged"],
+            "orbital_energy_status": "not present in the native KRCI GASCIP checkpoint; omitted",
+            "n_spinors": krci_gascip["n_spinors"],
+            "n_active_electrons": krci_gascip["n_active_electrons"],
+            "kp_to_iorb": krci_gascip["kp_to_iorb"].tolist(),
+            "kp_ifsym": krci_gascip["kp_ifsym"].tolist(),
+            "kp_class": krci_gascip["kp_class"].tolist(),
+            "kp_igas": krci_gascip["kp_igas"].tolist(),
+            "molfdir_to_spinor": krci_gascip["molfdir_to_spinor"].tolist(),
+            "density_type": krci_gascip["density_type"],
+            "density_convention_source": krci_gascip["density_convention_source"],
+            "native_basis_order": krci_gascip["basis_order_source"],
+            "native_c1_mo_index_order": krci_gascip["c1_mo_index_order"],
+            "source_state_root": krci_gascip["source_state_root"].tolist(),
+            "source_state_symmetry": krci_gascip["source_state_symmetry"].tolist(),
+            "state_roots_in_symmetry": krci_gascip["state_roots_in_symmetry"].tolist(),
+            "state_energies_in_symmetry_hartree": krci_gascip["state_energies_in_symmetry"].tolist(),
+            "state_converged_in_symmetry": krci_gascip["state_converged_in_symmetry"].tolist(),
+        }
+
+    mp2_provenance: Optional[Dict[str, Any]] = None
+    if mp2_unrelaxed is not None:
+        mp2_provenance = {
+            "wfx_state": 1,
+            "kind": "MP2_UNRELAXED",
+            "rdm_block_type": "MP2_UNRELAXED",
+            "method": "MP2",
+            "energy_hartree": tot_energy,
+            "energy_convention": MP2_UNRELAXED_ENERGY_CONVENTION,
+            "scf_energy_hartree": mp2_unrelaxed["scf_energy_hartree"],
+            "correlation_energy_hartree": mp2_unrelaxed["correlation_energy_hartree"],
+            "energy_component_residual_hartree": mp2_unrelaxed["energy_component_residual_hartree"],
+            "energy_component_source": mp2_unrelaxed["energy_component_source"],
+            "checkpoint_scf_energy_hartree": mp2_unrelaxed["scf_energy_hartree"],
+            "paired_output_scf_energy_hartree": mp2_unrelaxed["paired_output_scf_energy_hartree"],
+            "paired_output_correlation_energy_hartree": mp2_unrelaxed["paired_output_correlation_energy_hartree"],
+            "paired_output_component_residual_hartree": mp2_unrelaxed["paired_output_component_residual_hartree"],
+            "paired_output_energy_hartree": mp2_unrelaxed.get("output_total_energy_hartree"),
+            "reference_density_added": 1,
+            "reference_electrons": mp2_unrelaxed["reference_electrons"],
+            "electron_count": mp2_unrelaxed["reference_electrons"],
+            "density_trace": mp2_unrelaxed["density_trace"],
+            "trace_error": mp2_unrelaxed["trace_error"],
+            "reported_density_trace": mp2_unrelaxed["reported_density_trace"],
+            "reported_trace_error": mp2_unrelaxed["reported_trace_error"],
+            "basis_group": mp2_unrelaxed["basis_group"],
+            "basis_mobasis_id": mp2_unrelaxed["basis_mobasis_id"],
+            "basis_dimensions_verified": 1,
+            "basis_order": MP2_UNRELAXED_BASIS_ORDER,
+            "rdm_convention": MP2_UNRELAXED_RDM_CONVENTION,
+            "n_mo": mp2_unrelaxed["n_mo"],
+            "n_spinors": mp2_unrelaxed["n_spinors"],
+            "n_fsym": mp2_unrelaxed["n_fsym"],
+            "n_ao_c1": mp2_unrelaxed["basis_n_ao_c1"],
+            "n_c1_components": mp2_unrelaxed["nzc1"],
+            "c1_column_to_native_mo": mp2_unrelaxed["c1_column_to_native_mo"],
+            "c1_mo_map_direction": mp2_unrelaxed["c1_mo_map_direction"],
+            "c1_mo_map_source": mp2_unrelaxed["c1_mo_map_source"],
+            "c1_mo_map_energy_max_error_hartree": mp2_unrelaxed["c1_mo_map_energy_max_error_hartree"],
+            "c1_mo_map_occupation_max_error": mp2_unrelaxed["c1_mo_map_occupation_max_error"],
+            "inter_irrep_density_max_abs": mp2_unrelaxed["inter_irrep_density_max_abs"],
+            "density_kind": mp2_unrelaxed["density_kind"],
+            "density_scope": mp2_unrelaxed["density_scope"],
+            "matrix_layout": mp2_unrelaxed["matrix_layout"],
+            "matrix_hermiticity_error": mp2_unrelaxed["matrix_hermiticity_error"],
+            "occupation_source": "native closed-shell SCF occupations in the exact linked mobasis",
+            "scalar_mo_energy_source": (
+                "expectation value of the linked SCF MO Fock diagonal in the MP2 scalar natural-orbital basis; "
+                "not MP2 natural-orbital eigenvalues"
+            ),
+            "selector_source": mp2_unrelaxed["selector_source"],
+            "active_selectors": mp2_unrelaxed["active_selectors"],
+            "active_selectors_resolved": mp2_unrelaxed["active_selectors_resolved"],
+            "mp2no_active_selector": mp2_unrelaxed["mp2no_active_selector"],
+            "frozen_orbitals": mp2_unrelaxed["frozen_orbitals"],
+            "relcc_freeze_input_mask": mp2_unrelaxed["relcc_freeze_input_mask"],
+            "mp2_energy_status": mp2_unrelaxed["mp2_energy_status"],
+            "convergence_status": mp2_unrelaxed["convergence_status"],
+        }
+
+    ccsdg_provenance: Optional[Dict[str, Any]] = None
+    if ccsdg_data is not None:
+        ccsdg_provenance = {
+            "wfx_state": 1,
+            "kind": "CCSDG_LAMBDA_UNRELAXED",
+            "rdm_block_type": "CCSDG_LAMBDA_UNRELAXED",
+            "method": "CCSDG",
+            "energy_hartree": tot_energy,
+            "energy_convention": "Total CCSD energy from the matching DIRAC output, in hartree.",
+            "n_electrons_reference": ccsdg_data["n_electrons_reference"],
+            "n_open_shells": ccsdg_data["n_open_shells"],
+            "electron_count": ccsdg_data["electron_count"],
+            "basis_order": CCSDG_UNRELAXED_BASIS_ORDER,
+            "rdm_convention": CCSDG_UNRELAXED_RDM_CONVENTION,
+            "amplitude_rms": ccsdg_data["amplitude_rms"],
+            "amplitude_tolerance": ccsdg_data["amplitude_tolerance"],
+            "amplitude_iterations": ccsdg_data["amplitude_iterations"],
+            "lambda_rms": ccsdg_data["lambda_rms"],
+            "lambda_tolerance": ccsdg_data["lambda_tolerance"],
+            "lambda_iterations": ccsdg_data["lambda_iterations"],
+            "density_basis": "DIRAC Kramers-spinor MO basis mapped to C1 electron-pair order",
+            "density_nz": ccsdg_data["nz"],
+            "n_spinors": int(dbar_sp.shape[0]),
+            "n_mo": ccsdg_data["n_mo"],
+            "n_fsym": ccsdg_data["n_fsym"],
+            "n_positronic": ccsdg_data["n_positronic"],
+            "c1_column_to_native_mo": ccsdg_data["c1_column_to_native_mo"],
+            "rdm_hermiticity_error": ccsdg_data["hermiticity_error"],
+            "natural_spinor_occupation_min": ccsdg_data["natural_spinor_occupation_min"],
+            "natural_spinor_occupation_max": ccsdg_data["natural_spinor_occupation_max"],
+        }
+
+    # Assemble WFX document
+    out_lines: List[str] = []
+    w = out_lines.append
+
+    def write_krdm(root: int, kind: str, matrix: np.ndarray) -> None:
+        w("<KRDM Block>")
+        w(f" {root}  {kind}  {matrix.shape[0]}")
+        w("<Real Part>")
+        w(fmt_floats_5(np.real(matrix).ravel(order="C")))
+        w("</Real Part>")
+        w("<Imag Part>")
+        w(fmt_floats_5(np.imag(matrix).ravel(order="C")))
+        w("</Imag Part>")
+        w("</KRDM Block>")
+
+    sa_not_conv = sagas_data is not None and sagas_data.get("converged") is False
+    krci_not_conv = krci_gascip is not None and not krci_gascip["state_converged"]
+    w("<Title>")
+    w(f" DIRAC {model_str} ({ham_str}) PGA-WFX-2.0 Expanded Wavefunction" + (" NOT CONVERGED" if sa_not_conv or krci_not_conv else ""))
+    w("</Title>")
+    w("<Keywords>")
+    w(" GTO")
+    w("</Keywords>")
+    w("<Number of Nuclei>")
+    w(f" {n_nuc}")
+    w("</Number of Nuclei>")
+    w("<Number of Primitives>")
+    w(f" {prim_l['n_prim']}")
+    w("</Number of Primitives>")
+    w("<Number of Occupied Molecular Orbitals>")
+    w(f" {n_occ_no}")
+    w("</Number of Occupied Molecular Orbitals>")
+    w("<Number of Perturbations>")
+    w(f" {npert}")
+    w("</Number of Perturbations>")
+    w("<Net Charge>")
+    w(f" {net_charge:22.15E}")
+    w("</Net Charge>")
+    w("<Number of Electrons>")
+    w(f" {n_elec_int}")
+    w("</Number of Electrons>")
+    w("<Number of Alpha Electrons>")
+    w(f" {n_alpha}")
+    w("</Number of Alpha Electrons>")
+    w("<Number of Beta Electrons>")
+    w(f" {n_beta}")
+    w("</Number of Beta Electrons>")
+    w("<Electronic Spin Multiplicity>")
+    w(f" {mult_2s1}")
+    w("</Electronic Spin Multiplicity>")
+    w("<Model>")
+    w(f" {model_str}")
+    w("</Model>")
+
+    w("<Nuclear Names>")
+    for nm in nuc_names:
+        w(f" {nm}")
+    w("</Nuclear Names>")
+    w("<Atomic Numbers>")
+    for name, charge in zip(nuc_names, nuc_charges, strict=True):
+        symbol = re.sub(r"[^A-Za-z]", "", name).casefold()
+        # Checkpoint charges may already have the ECP core removed. The
+        # DIRAC element label retains the chemical identity.
+        atomic_number = ATOMIC_NUMBERS.get(symbol, int(round(charge))) if charge else 0
+        w(f" {atomic_number}")
+    w("</Atomic Numbers>")
+    w("<Nuclear Charges>")
+    for z in nuc_charges:
+        w(f" {float(z):22.15E}")
+    w("</Nuclear Charges>")
+    w("<Nuclear Cartesian Coordinates>")
+    for xyz in nuc_coords:
+        w(f" {xyz[0]:22.15E} {xyz[1]:22.15E} {xyz[2]:22.15E}")
+    w("</Nuclear Cartesian Coordinates>")
+
+    w("<Primitive Centers>")
+    w(fmt_ints_5(prim_l["centers"]))
+    w("</Primitive Centers>")
+    w("<Primitive Types>")
+    w(fmt_ints_5(prim_l["types"]))
+    w("</Primitive Types>")
+    w("<Primitive Exponents>")
+    w(fmt_floats_5(prim_l["exponents"], decimals=16))
+    w("</Primitive Exponents>")
+
+    w("<Molecular Orbital Occupation Numbers>")
+    w(fmt_floats_5(no_occ[occ_no_indices]))
+    w("</Molecular Orbital Occupation Numbers>")
+    if no_ene is not None:
+        w("<Molecular Orbital Energies>")
+        w(fmt_floats_5(no_ene[occ_no_indices]))
+        w("</Molecular Orbital Energies>")
+    w("<Molecular Orbital Spin Types>")
+    for _ in range(n_occ_no):
+        w(" Alpha and Beta")
+    w("</Molecular Orbital Spin Types>")
+    w("<Molecular Orbital Primitive Coefficients>")
+    for idx_out, m_idx in enumerate(occ_no_indices, start=1):
+        w("<MO Number>")
+        w(f" {idx_out}")
+        w("</MO Number>")
+        w(fmt_floats_5(c_no_prim[:, m_idx]))
+    w("</Molecular Orbital Primitive Coefficients>")
+
+    w("<Energy = T + Vne + Vee + Vnn>")
+    w(f" {tot_energy:22.15E}")
+    w("</Energy = T + Vne + Vee + Vnn>")
+    w("<Virial Ratio (-V/T)>")
+    w(f" {2.0:22.15E}")
+    w("</Virial Ratio (-V/T)>")
+
+    # -----------------------------------------------------------------------
+    # Standardized PGA-WFX-2.0 Extended Tags
+    # -----------------------------------------------------------------------
+    w("<PGA Extended WFX Version>")
+    w(" PGA-WFX-2.0  DIRAC")
+    w("</PGA Extended WFX Version>")
+
+    w("<Extended MO Count>")
+    w(f" {n_mo_scalar}")
+    w("</Extended MO Count>")
+
+    w("<Extended MO Primitive Coefficients>")
+    for m_idx in range(n_mo_scalar):
+        w("<MO Number>")
+        w(f" {m_idx + 1}")
+        w("</MO Number>")
+        w(fmt_floats_5(c_no_prim[:, m_idx]))
+    w("</Extended MO Primitive Coefficients>")
+
+    w("<External Electromagnetic Fields>")
+    w(f" {efield[0]:22.15E} {efield[1]:22.15E} {efield[2]:22.15E}")
+    w(f" {bfield[0]:22.15E} {bfield[1]:22.15E} {bfield[2]:22.15E}")
+    w(f" {vec_pot[0]:22.15E} {vec_pot[1]:22.15E} {vec_pot[2]:22.15E}"
+      f" {gauge_origin[0]:22.15E} {gauge_origin[1]:22.15E} {gauge_origin[2]:22.15E}")
+    w("</External Electromagnetic Fields>")
+    if has_gauge_origin:
+        w("<Field Gauge Origin>")
+        w(f" {gauge_origin[0]:22.15E} {gauge_origin[1]:22.15E} {gauge_origin[2]:22.15E}")
+        w("</Field Gauge Origin>")
+    if max(abs(v) for v in vec_pot) > 1.0e-15:
+        w("<External Vector Potential>")
+        w(f" {vec_pot[0]:22.15E} {vec_pot[1]:22.15E} {vec_pot[2]:22.15E}")
+        w("</External Vector Potential>")
+    if london_flag:
+        w("<London GIAO Flag>")
+        w(" 1")
+        w("</London GIAO Flag>")
+    if xlr_freqs:
+        w("<Frequency Dependent Electromagnetic Fields>")
+        w(f" {len(xlr_freqs)}")
+        damp_use = xlr_dmpfrlr if xlr_imfreq else 0.0
+        for w_au in xlr_freqs:
+            mode_kw = "STATIC" if abs(w_au) <= 1.0e-14 else "CW"
+            w("<EM Mode>")
+            w(f" {mode_kw} {w_au:22.15E} {damp_use:22.15E} {0.0:22.15E} {0.0:22.15E} {0.0:22.15E}")
+            w(f" {efield[0]:22.15E} {efield[1]:22.15E} {efield[2]:22.15E} {0.0:22.15E} {0.0:22.15E} {0.0:22.15E}")
+            w(f" {bfield[0]:22.15E} {bfield[1]:22.15E} {bfield[2]:22.15E} {0.0:22.15E} {0.0:22.15E} {0.0:22.15E}")
+            w(f" {vec_pot[0]:22.15E} {vec_pot[1]:22.15E} {vec_pot[2]:22.15E} {0.0:22.15E} {0.0:22.15E} {0.0:22.15E}")
+            w("</EM Mode>")
+        w("</Frequency Dependent Electromagnetic Fields>")
+
+    exc_list = out_info["excitations"]
+    if sagas_data is not None:
+        n_states = sagas_data["n_roots"]
+        w("<State Ensemble Metadata>")
+        w(f" {n_states}")
+        for r_idx in range(n_states):
+            irrep_id = int(sagas_data["root_irrep"][r_idx])
+            wt_r = float(sagas_data["weights"][r_idx])
+            en_r = float(sagas_data["energies"][r_idx])
+            mult_r = (n_elec_int % 2) + 1
+            w(
+                f" {r_idx + 1}  {mult_r}  {irrep_id}  {wt_r:22.15E}  "
+                f"{en_r:22.15E}  KR_SA_GASSCF_R{r_idx + 1}"
+            )
+        w("</State Ensemble Metadata>")
+
+        # Scalar MO projection of each state's spinor 1-RDM (Large/2c scalar NO basis)
+        sc_proj = s_sym @ c_no_ao  # (nao_l, n_mo_scalar)
+        w("<State Specific 1-RDMs>")
+        for r_idx in range(n_states):
+            d_u_ao = np.real(np.einsum("pq,pac,qbc->ab", sagas_data["krdm_unrel"][r_idx], np.conj(sp_ao_l), sp_ao_l, optimize=True))
+            rdm_u_sc = sc_proj.T @ d_u_ao @ sc_proj
+            w("<RDM Block>")
+            w(f" {r_idx + 1}  CI_UNRELAXED")
+            w(fmt_floats_5(rdm_u_sc.ravel(order="C")))
+            w("</RDM Block>")
+            if sagas_data["has_zvec"]:
+                d_r_ao = np.real(np.einsum("pq,pac,qbc->ab", sagas_data["krdm_rel"][r_idx], np.conj(sp_ao_l), sp_ao_l, optimize=True))
+                rdm_r_sc = sc_proj.T @ d_r_ao @ sc_proj
+                w("<RDM Block>")
+                w(f" {r_idx + 1}  ZVEC_RELAXED")
+                w(fmt_floats_5(rdm_r_sc.ravel(order="C")))
+                w("</RDM Block>")
+        w("</State Specific 1-RDMs>")
+    elif krci_gascip is not None:
+        n_states = 1
+        w("<State Ensemble Metadata>")
+        w(" 1")
+        w(
+            f" 1  {mult_2s1}  {krci_gascip['state_symmetry']}  {1.0:22.15E}  "
+            f"{tot_energy:22.15E}  KRCI_GASCIP_SYM{krci_gascip['state_symmetry']}_R{krci_gascip['state_root']}"
+        )
+        w("</State Ensemble Metadata>")
+
+        sc_proj = s_sym @ c_no_ao
+        rdm_gascip_sc = sc_proj.T @ d_ao_l @ sc_proj
+        w("<State Specific 1-RDMs>")
+        w("<RDM Block>")
+        w(" 1  CI_UNRELAXED")
+        w(fmt_floats_5(rdm_gascip_sc.ravel(order="C")))
+        w("</RDM Block>")
+        w("</State Specific 1-RDMs>")
+    elif mp2_unrelaxed is not None:
+        n_states = 1
+        w("<State Ensemble Metadata>")
+        w(" 1")
+        w(f" 1  {mult_2s1}  1  {1.0:22.15E}  {tot_energy:22.15E}  MP2_UNRELAXED")
+        w("</State Ensemble Metadata>")
+
+        sc_proj = s_sym @ c_no_ao
+        rdm_mp2_sc = sc_proj.T @ d_ao_l @ sc_proj
+        w("<State Specific 1-RDMs>")
+        w("<RDM Block>")
+        w(" 1  CI_UNRELAXED")
+        w(fmt_floats_5(rdm_mp2_sc.ravel(order="C")))
+        w("</RDM Block>")
+        w("</State Specific 1-RDMs>")
+    elif ccsdg_data is not None:
+        n_states = 1
+        w("<State Ensemble Metadata>")
+        w(" 1")
+        w(f" 1  {mult_2s1}  1  {1.0:22.15E}  {tot_energy:22.15E}  CCSDG_LAMBDA_UNRELAXED")
+        w("</State Ensemble Metadata>")
+
+        sc_proj = s_sym @ c_no_ao
+        rdm_ccsdg_sc = sc_proj.T @ d_ao_l @ sc_proj
+        w("<State Specific 1-RDMs>")
+        w("<RDM Block>")
+        w(" 1  CCSDG_LAMBDA_UNRELAXED")
+        w(fmt_floats_5(rdm_ccsdg_sc.ravel(order="C")))
+        w("</RDM Block>")
+        w("</State Specific 1-RDMs>")
+    else:
+        n_states = 1 + len(exc_list)
+        w("<State Ensemble Metadata>")
+        w(f" {n_states}")
+        state_irrep = krmc_natural["state_irrep"] if krmc_natural is not None else 1
+        w(f" 1  {mult_2s1}  {state_irrep}  {1.0:22.15E}  {tot_energy:22.15E}  {model_str}_GS")
+        for ex in exc_list:
+            st_id = ex["level"] + 1
+            e_exc_tot = tot_energy + ex["omega_au"]
+            w(
+                f" {st_id}  0  1  {0.0:22.15E}  {e_exc_tot:22.15E}  "
+                f"PAMPRPRSP_{ex['sym']}_{ex['sym_idx']}"
+            )
+        w("</State Ensemble Metadata>")
+
+        rdm_gs = np.diag(no_occ)
+        w("<State Specific 1-RDMs>")
+        w("<RDM Block>")
+        w(" 1  CI_UNRELAXED")
+        w(fmt_floats_5(rdm_gs.ravel(order="C")))
+        w("</RDM Block>")
+        w("</State Specific 1-RDMs>")
+
+    # State Interaction Matrix Elements (KR-SA-GASSCF T-even/T-odd + PAMPRPRSP)
+    si_rows: List[str] = []
+    opid_map = {
+        1: "DIPLEN",
+        2: "DIPLEN_UNRELAXED",
+        3: "ANGMOM",
+        4: "SPIN_S",
+        5: "DIRAC_ALPHA",
+    }
+    state_dipoles_summary: List[Dict[str, Any]] = []
+    if sagas_data is not None and len(sagas_data["si_idx"]) > 0:
+        dip_by_state: Dict[int, Dict[str, Any]] = {}
+        for (bra_i, ket_i, op_id), vals4 in zip(sagas_data["si_idx"], sagas_data["si_vals"]):
+            op_lbl = opid_map.get(int(op_id), f"OP_{int(op_id)}")
+            si_rows.append(
+                f" {int(bra_i)}  {int(ket_i)}  {op_lbl}  "
+                f"{vals4[0]:22.15E}  {vals4[1]:22.15E}  {vals4[2]:22.15E}  {vals4[3]:22.15E}"
+            )
+            if int(bra_i) == int(ket_i):
+                st_d = dip_by_state.setdefault(int(bra_i), {"state_idx": int(bra_i)})
+                st_d[op_lbl] = [float(vals4[0]), float(vals4[1]), float(vals4[2])]
+        for s_id in sorted(dip_by_state.keys()):
+            state_dipoles_summary.append(dip_by_state[s_id])
+    else:
+        if out_info["dipole_au"] is not None:
+            d_tot = out_info["dipole_au"]["tot"]
+            d_norm = math.sqrt(sum(v * v for v in d_tot))
+            si_rows.append(
+                f" 1  1  DIPLEN  {d_tot[0]:22.15E}  {d_tot[1]:22.15E}  {d_tot[2]:22.15E}  {d_norm:22.15E}"
+            )
+    for ex in exc_list:
+        tx, ty, tz = ex["tdm_x"], ex["tdm_y"], ex["tdm_z"]
+        tnorm = math.sqrt(tx * tx + ty * ty + tz * tz)
+        if tnorm > 0.0:
+            st_id = ex["level"] + 1
+            si_rows.append(
+                f" 1  {st_id}  DIPLEN  {tx:22.15E}  {ty:22.15E}  {tz:22.15E}  {tnorm:22.15E}"
+            )
+    if si_rows:
+        w("<State Interaction Matrix Elements>")
+        for rline in si_rows:
+            w(rline)
+        w("</State Interaction Matrix Elements>")
+
+    # -----------------------------------------------------------------------
+    # Section 2.12: <Relativistic 4c and X2C Spinor Blocks>
+    # -----------------------------------------------------------------------
+    w("<Relativistic 4c and X2C Spinor Blocks>")
+    w("<Relativistic Hamiltonian>")
+    w(f" {ham_str}  {c_au:22.15E}")
+    w("</Relativistic Hamiltonian>")
+    if nuc_gnuexp is not None:
+        is_gauss_nuc = bool(np.any(nuc_gnuexp > 0.0))
+        w("<Nuclear Charge Distribution>")
+        w(" GAUSSIAN" if is_gauss_nuc else " POINT")
+        w("</Nuclear Charge Distribution>")
+        w("<Nuclear Gaussian Exponents>")
+        for chunk_i in range(0, len(nuc_gnuexp), 5):
+            chunk = nuc_gnuexp[chunk_i : chunk_i + 5]
+            w(" " + " ".join(f"{val:23.15E}" for val in chunk))
+        w("</Nuclear Gaussian Exponents>")
+
+    kramers_mode = "KU" if (
+        (sagas_data is not None and sagas_data["ku_mode"])
+        or max(abs(x) for x in bfield) > 1.0e-14
+    ) else "KR"
+    w("<Kramers Symmetry Mode>")
+    w(f" {kramers_mode}")
+    w("</Kramers Symmetry Mode>")
+
+    if sagas_data is not None:
+        # Convergence of the KR-SA-GASSCF orbital optimization (same tag as the native DIRAC.wfx)
+        if sagas_data.get("converged") is not None:
+            w("<KR-SA-GASSCF Convergence>")
+            w(" CONVERGED" if sagas_data["converged"] else " NOT CONVERGED")
+            w(f" {sagas_data['convergence']}")
+            w("</KR-SA-GASSCF Convergence>")
+        w("<GAS Subspace Specification>")
+        w(
+            f" {sagas_data['n_gas']}  {sagas_data['n_inactive_kp']}  "
+            f"{sagas_data['n_active_elec']}"
+        )
+        for row_g in sagas_data["gas_table"]:
+            w(f" {int(row_g[0])}  {int(row_g[1])}  {int(row_g[2])}  {int(row_g[3])}")
+        w("</GAS Subspace Specification>")
+
+    w("<Small Component Primitive Count>")
+    w(f" {prim_s['n_prim']}")
+    w("</Small Component Primitive Count>")
+    if prim_s["n_prim"] > 0:
+        w("<Small Component Primitive Centers>")
+        w(fmt_ints_5(prim_s["centers"]))
+        w("</Small Component Primitive Centers>")
+        w("<Small Component Primitive Types>")
+        w(fmt_ints_5(prim_s["types"]))
+        w("</Small Component Primitive Types>")
+        w("<Small Component Primitive Exponents>")
+        w(fmt_floats_5(prim_s["exponents"], decimals=16))
+        w("</Small Component Primitive Exponents>")
+
+    n_spinors = 2 * n_kp
+    w("<Kramers Spinor Count>")
+    w(f" {n_spinors}")
+    w("</Kramers Spinor Count>")
+
+    w("<Kramers Pair Spinor Count>")
+    w(f" {n_kp}")
+    w("</Kramers Pair Spinor Count>")
+
+    w("<Kramers Spinor Quaternion Coefficients>")
+    for p in range(n_kp):
+        w("<Kramers Pair>")
+        kp_energy = f"{eig_elec[p]:22.15E}" if eig_elec is not None else "UNAVAILABLE"
+        w(f" {p + 1}  {kp_energy}  {occ_elec[p]:22.15E}  {int(shid_elec[p])}")
+        w("<Large Quaternion Q0 Q1 Q2 Q3>")
+        ql = q_prim_l[p]
+        for k in range(prim_l["n_prim"]):
+            w(f" {ql[k, 0]:22.15E} {ql[k, 1]:22.15E} {ql[k, 2]:22.15E} {ql[k, 3]:22.15E}")
+        w("</Large Quaternion Q0 Q1 Q2 Q3>")
+        if prim_s["n_prim"] > 0:
+            w("<Small Quaternion Q0 Q1 Q2 Q3>")
+            qs = q_prim_s[p]
+            for k in range(prim_s["n_prim"]):
+                w(f" {qs[k, 0]:22.15E} {qs[k, 1]:22.15E} {qs[k, 2]:22.15E} {qs[k, 3]:22.15E}")
+            w("</Small Quaternion Q0 Q1 Q2 Q3>")
+        w("</Kramers Pair>")
+    w("</Kramers Spinor Quaternion Coefficients>")
+
+    # Explicit 2*n_kp Kramers spinors (<Quaternion Kramers Spinor Basis>)
+    kp_igas_arr = (
+        sagas_data["kp_igas"]
+        if (sagas_data is not None and len(sagas_data["kp_igas"]) == n_kp)
+        else (krci_gascip["kp_igas"] if krci_gascip is not None else np.maximum(0, shid_elec))
+    )
+    w("<Quaternion Kramers Spinor Basis>")
+    for s_idx in range(n_spinors):
+        kp_0 = s_idx // 2
+        kbar_sign = 1 if (s_idx % 2 == 0) else -1
+        occ_sp = float(np.real(dbar_sp[s_idx, s_idx]))
+        w("<Spinor Number>")
+        w(f" {s_idx + 1}")
+        w("</Spinor Number>")
+        spinor_energy = f"{eig_elec[kp_0]:22.15E}" if eig_elec is not None else "UNAVAILABLE"
+        w(f" {kp_0 + 1}  {kbar_sign:+d}  {spinor_energy}  {occ_sp:22.15E}  {int(kp_igas_arr[kp_0])}")
+        w("<Large Spinor AlphaRe AlphaIm BetaRe BetaIm>")
+        sl = sp_l_explicit[s_idx]
+        for k in range(prim_l["n_prim"]):
+            w(
+                f" {sl[k, 0].real:22.15E} {sl[k, 0].imag:22.15E} "
+                f"{sl[k, 1].real:22.15E} {sl[k, 1].imag:22.15E}"
+            )
+        w("</Large Spinor AlphaRe AlphaIm BetaRe BetaIm>")
+        if prim_s["n_prim"] > 0:
+            w("<Small Spinor AlphaRe AlphaIm BetaRe BetaIm>")
+            ss = sp_s_explicit[s_idx]
+            for k in range(prim_s["n_prim"]):
+                w(
+                    f" {ss[k, 0].real:22.15E} {ss[k, 0].imag:22.15E} "
+                    f"{ss[k, 1].real:22.15E} {ss[k, 1].imag:22.15E}"
+                )
+            w("</Small Spinor AlphaRe AlphaIm BetaRe BetaIm>")
+    w("</Quaternion Kramers Spinor Basis>")
+
+    # <Kramers State Specific Spinor 1-RDMs> & <Kramers Transition Spinor 1-RDMs>
+    if sagas_data is not None:
+        w("<Kramers State Specific Spinor 1-RDMs>")
+        for r_idx in range(sagas_data["n_roots"]):
+            write_krdm(r_idx + 1, "CI_UNRELAXED", sagas_data["krdm_unrel"][r_idx])
+            if sagas_data["has_zvec"]:
+                write_krdm(r_idx + 1, "ZVEC_RELAXED", sagas_data["krdm_rel"][r_idx])
+        w("</Kramers State Specific Spinor 1-RDMs>")
+
+        if sagas_data["n_ktdm"] > 0:
+            w("<Kramers Transition Spinor 1-RDMs>")
+            for p_idx in range(sagas_data["n_ktdm"]):
+                bra_s, ket_s = sagas_data["ktdm_pairs"][p_idx]
+                kt = sagas_data["ktdm"][p_idx]
+                w("<KTDM Block>")
+                w(f" {int(bra_s)}  {int(ket_s)}  {n_spinors}")
+                w("<Real Part>")
+                w(fmt_floats_5(np.real(kt).ravel(order="C")))
+                w("</Real Part>")
+                w("<Imag Part>")
+                w(fmt_floats_5(np.imag(kt).ravel(order="C")))
+                w("</Imag Part>")
+                w("</KTDM Block>")
+            w("</Kramers Transition Spinor 1-RDMs>")
+    elif krmc_natural is not None:
+        w("<KRMC Natural Spinor Density Provenance>")
+        w(json.dumps(krmc_natural, allow_nan=False))
+        w("</KRMC Natural Spinor Density Provenance>")
+        w("<Kramers State Specific Spinor 1-RDMs>")
+        write_krdm(1, "KRMC_NATURAL_UNRELAXED", dbar_sp)
+        w("</Kramers State Specific Spinor 1-RDMs>")
+    elif krci_gascip is not None:
+        w("<KRCI GASCIP Density Provenance>")
+        w(json.dumps(krci_provenance, allow_nan=False))
+        w("</KRCI GASCIP Density Provenance>")
+        w("<Kramers State Specific Spinor 1-RDMs>")
+        write_krdm(1, "KRCI_GASCIP_UNRELAXED", dbar_sp)
+        w("</Kramers State Specific Spinor 1-RDMs>")
+    elif mp2_unrelaxed is not None:
+        w("<MP2 Unrelaxed Density Provenance>")
+        w(json.dumps(mp2_provenance, allow_nan=False))
+        w("</MP2 Unrelaxed Density Provenance>")
+        w("<Kramers State Specific Spinor 1-RDMs>")
+        write_krdm(1, "MP2_UNRELAXED", dbar_sp)
+        w("</Kramers State Specific Spinor 1-RDMs>")
+    elif ccsdg_data is not None:
+        w("<CCSDG Density Provenance>")
+        w(json.dumps(ccsdg_provenance, allow_nan=False))
+        w("</CCSDG Density Provenance>")
+        w("<CCSDG Density Basis Order>")
+        w(CCSDG_UNRELAXED_BASIS_ORDER)
+        w("</CCSDG Density Basis Order>")
+        w("<Kramers State Specific Spinor 1-RDMs>")
+        write_krdm(1, "CCSDG_LAMBDA_UNRELAXED", dbar_sp)
+        w("</Kramers State Specific Spinor 1-RDMs>")
+    elif n_spinors > 0:
+        w("<Kramers State Specific Spinor 1-RDMs>")
+        write_krdm(1, "CI_UNRELAXED", dbar_sp)
+        w("</Kramers State Specific Spinor 1-RDMs>")
+    # <Kramers State Specific Active 2-RDMs> (only when DIRAC ran with DIRAC_PGA_EXPORT_2RDM=1)
+    if sagas_data is not None and sagas_data.get("k2rdm") is not None:
+        k2 = sagas_data["k2rdm"]
+        n_act_k2 = k2.shape[1]
+        w("<Kramers State Specific Active 2-RDMs>")
+        w(f" {sagas_data['n_roots']}  {n_act_k2}  {n_spinors}")
+        w("<Active Spinor Map>")
+        w(" ".join(str(int(v)) for v in sagas_data["k2rdm_map"]))
+        w("</Active Spinor Map>")
+        for r_idx in range(sagas_data["n_roots"]):
+            w("<K2RDM Block>")
+            w(f" {r_idx + 1}  CI_UNRELAXED_GAMMA_APRQ  {n_act_k2}")
+            w("<Real Part>")
+            w(fmt_floats_5(np.real(k2[r_idx]).ravel(order="C")))
+            w("</Real Part>")
+            w("<Imag Part>")
+            w(fmt_floats_5(np.imag(k2[r_idx]).ravel(order="C")))
+            w("</Imag Part>")
+            w("</K2RDM Block>")
+        w("</Kramers State Specific Active 2-RDMs>")
+
+    # <X2C Picture Change Density>: probe-point comparison of bare 2c vs PC-corrected 4c X2C / 4c-DC
+    probe_pts = build_canonical_probe_points(nuc_coords)
+    x2c_pc_summary: Optional[Dict[str, Any]] = None
+    if x2c_pct_data is not None:
+        prim_s_pc = x2c_pct_data["prim_s_pc"]
+        c_pc_elec = x2c_pct_data["c_pc_all"][:, elec_mask, :]
+        p_s_pc = prim_s_pc["prim_to_ao"]
+        s_prim_s_pc = compute_raw_primitive_overlap(
+            prim_s_pc["coords"], prim_s_pc["lmn"], prim_s_pc["exponents"]
+        )
+        q_pc_l = np.einsum("ka,apq->pkq", p_l, c_pc_elec[:nao_l, :, :])
+        q_pc_s = np.einsum("ka,apq->pkq", p_s_pc, c_pc_elec[nao_l:, :, :])
+        sp_pc_l = quat_prim_to_explicit_spinors(q_pc_l)
+        sp_pc_s = quat_prim_to_explicit_spinors(q_pc_s)
+
+        gram_pc = (
+            np.einsum("piq,ij,rjq->pr", q_pc_l, s_prim_l, q_pc_l, optimize=True)
+            + np.einsum("piq,ij,rjq->pr", q_pc_s, s_prim_s_pc, q_pc_s, optimize=True)
+        )
+        max_pc_ortho_err = float(np.max(np.abs(gram_pc - np.eye(n_kp)))) if n_kp > 0 else 0.0
+
+        s_sp_pc_l = np.einsum("ric,ij,sjc->rs", np.conj(sp_pc_l), s_prim_l, sp_pc_l, optimize=True)
+        s_sp_pc_s = np.einsum("ric,ij,sjc->rs", np.conj(sp_pc_s), s_prim_s_pc, sp_pc_s, optimize=True)
+        int_pc_l = float(np.real(np.sum(dbar_sp * s_sp_pc_l.T)))
+        int_pc_s = float(np.real(np.sum(dbar_sp * s_sp_pc_s.T)))
+
+        bare_probe = eval_spinor_rdm_densities_at_points(
+            nuc_coords, prim_l, prim_s, sp_l_explicit, sp_s_explicit, dbar_sp, probe_pts
+        )
+        pc_probe = eval_spinor_rdm_densities_at_points(
+            nuc_coords, prim_l, prim_s_pc, sp_pc_l, sp_pc_s, dbar_sp, probe_pts
+        )
+        w("<X2C Picture Change Density>")
+        w(
+            f" MODE  2C_X2C_PICTURE_CHANGE  {len(probe_pts)}  "
+            f"{int_psi_dag_psi:22.15E}  {int_pc_l + int_pc_s:22.15E}  "
+            f"{int_pc_l:22.15E}  {int_pc_s:22.15E}  {max_pc_ortho_err:22.15E}"
+        )
+        for idx_pt in range(len(probe_pts)):
+            px, py, pz = probe_pts[idx_pt]
+            w(
+                f" {px:22.15E} {py:22.15E} {pz:22.15E} "
+                f"{bare_probe['psi_dag_psi'][idx_pt]:22.15E} "
+                f"{pc_probe['psi_dag_psi'][idx_pt]:22.15E} "
+                f"{pc_probe['psi_bar_psi'][idx_pt]:22.15E} "
+                f"{pc_probe['rho_large'][idx_pt]:22.15E} "
+                f"{pc_probe['rho_small'][idx_pt]:22.15E}"
+            )
+        w("</X2C Picture Change Density>")
+        x2c_pc_summary = {
+            "mode": "2C_X2C_PICTURE_CHANGE",
+            "integrated_bare_2c": int_psi_dag_psi,
+            "integrated_pc_psidag_psi": int_pc_l + int_pc_s,
+            "integrated_pc_psibar_psi": int_pc_l - int_pc_s,
+            "integrated_pc_large": int_pc_l,
+            "integrated_pc_small": int_pc_s,
+            "max_pc_spinor_ortho_err": max_pc_ortho_err,
+            "probe_points_bohr": probe_pts.tolist(),
+            "rho_2c_bare": bare_probe["psi_dag_psi"].tolist(),
+            "rho_4c_pc_psidag_psi": pc_probe["psi_dag_psi"].tolist(),
+            "rho_4c_pc_psibar_psi": pc_probe["psi_bar_psi"].tolist(),
+            "rho_4c_pc_large": pc_probe["rho_large"].tolist(),
+            "rho_4c_pc_small": pc_probe["rho_small"].tolist(),
+        }
+    elif has_physical_small:
+        dc_probe = eval_spinor_rdm_densities_at_points(
+            nuc_coords, prim_l, prim_s, sp_l_explicit, sp_s_explicit, dbar_sp, probe_pts
+        )
+        w("<X2C Picture Change Density>")
+        w(
+            f" MODE  4C_DIRAC_COULOMB_REFERENCE  {len(probe_pts)}  "
+            f"{int_rho_l:22.15E}  {int_psi_dag_psi:22.15E}  "
+            f"{int_rho_l:22.15E}  {int_rho_s:22.15E}  {max_ortho_err:22.15E}"
+        )
+        for idx_pt in range(len(probe_pts)):
+            px, py, pz = probe_pts[idx_pt]
+            w(
+                f" {px:22.15E} {py:22.15E} {pz:22.15E} "
+                f"{dc_probe['rho_large'][idx_pt]:22.15E} "
+                f"{dc_probe['psi_dag_psi'][idx_pt]:22.15E} "
+                f"{dc_probe['psi_bar_psi'][idx_pt]:22.15E} "
+                f"{dc_probe['rho_large'][idx_pt]:22.15E} "
+                f"{dc_probe['rho_small'][idx_pt]:22.15E}"
+            )
+        w("</X2C Picture Change Density>")
+        x2c_pc_summary = {
+            "mode": "4C_DIRAC_COULOMB_REFERENCE",
+            "integrated_large_only": int_rho_l,
+            "integrated_4c_psidag_psi": int_psi_dag_psi,
+            "integrated_4c_psibar_psi": int_psi_bar_psi,
+            "integrated_4c_large": int_rho_l,
+            "integrated_4c_small": int_rho_s,
+            "probe_points_bohr": probe_pts.tolist(),
+            "rho_large_only": dc_probe["rho_large"].tolist(),
+            "rho_4c_psidag_psi": dc_probe["psi_dag_psi"].tolist(),
+            "rho_4c_psibar_psi": dc_probe["psi_bar_psi"].tolist(),
+            "rho_4c_large": dc_probe["rho_large"].tolist(),
+            "rho_4c_small": dc_probe["rho_small"].tolist(),
+        }
+
+    w("<Relativistic Density Invariants Summary>")
+    w(f" Integrated_PsiDag_Psi  {int_psi_dag_psi:22.15E}")
+    w(f" Integrated_PsiBar_Psi  {int_psi_bar_psi:22.15E}")
+    w(f" Integrated_Large_RhoL  {int_rho_l:22.15E}")
+    w(f" Integrated_Small_RhoS  {int_rho_s:22.15E}")
+    w(f" Max_Spinor_Orthonormality_Error  {max_ortho_err:22.15E}")
+    w(f" Max_Scalar_NO_Orthonormality_Error  {max_no_ortho_err:22.15E}")
+    w("</Relativistic Density Invariants Summary>")
+
+    w("<Relativistic Response Properties>")
+    if london_flag or has_gauge_origin:
+        w("<Magnetic Gauge Metadata>")
+        w(f" LONDON_GIAO {1 if london_flag else 0}")
+        w(f" GAGORG {1 if has_gauge_origin else 0} {gauge_origin[0]:22.15E} {gauge_origin[1]:22.15E} {gauge_origin[2]:22.15E}")
+        w("</Magnetic Gauge Metadata>")
+    if xlr_freqs:
+        w("<Linear Response Frequencies>")
+        damp_use = xlr_dmpfrlr if xlr_imfreq else 0.0
+        w(f" {len(xlr_freqs)} {1 if xlr_imfreq else 0} {damp_use:22.15E}")
+        for idx_f, w_au in enumerate(xlr_freqs, start=1):
+            w(f" {idx_f} {w_au:22.15E}")
+        w("</Linear Response Frequencies>")
+    if out_info["dipole_au"] is not None:
+        dp = out_info["dipole_au"]
+        w("<Dipole Moment AU>")
+        w(
+            f" {dp['elec'][0]:22.15E} {dp['elec'][1]:22.15E} {dp['elec'][2]:22.15E}"
+            f" {dp['nuc'][0]:22.15E} {dp['nuc'][1]:22.15E} {dp['nuc'][2]:22.15E}"
+            f" {dp['tot'][0]:22.15E} {dp['tot'][1]:22.15E} {dp['tot'][2]:22.15E}"
+        )
+        w("</Dipole Moment AU>")
+
+    if exc_list:
+        w("<Relativistic Excitations>")
+        w(f" {len(exc_list)}")
+        for ex in exc_list:
+            w(
+                f" {ex['level']:4d}  {ex['sym']:6s}  {ex['omega_au']:22.15E}  "
+                f"{ex['omega_ev']:22.15E}  {ex['f_length']:22.15E}  {ex['f_velocity']:22.15E}  "
+                f"{ex['tdm_x']:22.15E}  {ex['tdm_y']:22.15E}  {ex['tdm_z']:22.15E}"
+            )
+        w("</Relativistic Excitations>")
+
+    if out_info["polarizabilities"]:
+        w("<Dynamic Polarizability Tensors>")
+        w(f" {len(out_info['polarizabilities'])}")
+        for pol in out_info["polarizabilities"]:
+            w(
+                f" {pol['omega_au']:22.15E}  {pol['xx']:22.15E}  {pol['xy']:22.15E}  "
+                f"{pol['xz']:22.15E}  {pol['yy']:22.15E}  {pol['yz']:22.15E}  "
+                f"{pol['zz']:22.15E}  {pol['iso']:22.15E}  {pol['aniso']:22.15E}"
+            )
+        w("</Dynamic Polarizability Tensors>")
+
+    if out_info["nmr_shieldings"]:
+        out_info["nmr_shieldings"] = out_info["nmr_shieldings"][:n_nuc]
+        w("<NMR Shielding Tensors PPM>")
+        w(f" {len(out_info['nmr_shieldings'])}")
+        for sh in out_info["nmr_shieldings"]:
+            t = sh["tensor"]
+            w(
+                f" {sh['atom_index']:4d}  {sh['label']:8s}  {sh['sigma_iso']:22.15E}  "
+                f"{sh['sigma_dia']:22.15E}  {sh['sigma_para']:22.15E}  "
+                f"{t[0][0]:22.15E}  {t[0][1]:22.15E}  {t[0][2]:22.15E}  "
+                f"{t[1][0]:22.15E}  {t[1][1]:22.15E}  {t[1][2]:22.15E}  "
+                f"{t[2][0]:22.15E}  {t[2][1]:22.15E}  {t[2][2]:22.15E}"
+            )
+        w("</NMR Shielding Tensors PPM>")
+
+    if out_info["epv_au"] is not None:
+        w("<Parity Violating Energy AU>")
+        w(f" {out_info['epv_au']:22.15E}")
+        w("</Parity Violating Energy AU>")
+
+    w("</Relativistic Response Properties>")
+    w("</Relativistic 4c and X2C Spinor Blocks>")
+    w("<End of WFX File>")
+
+    os.makedirs(os.path.dirname(os.path.abspath(wfx_path)), exist_ok=True)
+    with open(wfx_path, "w", encoding="utf-8") as fw:
+        fw.write("\n".join(out_lines) + "\n")
+
+    nuc_field_shift = -float(np.dot(nuc_charges, nuc_coords @ np.asarray(efield)))
+    summary = {
+        "wfx_path": os.path.abspath(wfx_path),
+        "hamiltonian": ham_str,
+        "model": model_str,
+        "c_au": c_au,
+        "geometry_source": geometry_source,
+        **({"krmc_natural_density": krmc_natural} if krmc_natural is not None else {}),
+        **({"krci_gascip_density": krci_provenance} if krci_provenance is not None else {}),
+        **({"mp2_unrelaxed_density": mp2_provenance} if mp2_provenance is not None else {}),
+        **({"ccsdg_density": ccsdg_provenance} if ccsdg_provenance is not None else {}),
+        "n_nuclei": n_nuc,
+        "n_electrons": n_elec_int,
+        "n_prim_large": int(prim_l["n_prim"]),
+        "n_prim_small": int(prim_s["n_prim"]),
+        "n_kramers_pairs": n_kp,
+        "n_scalar_mos": n_mo_scalar,
+        "energy_dirac_au": tot_energy,
+        "energy_total_with_nuc_field_au": tot_energy + nuc_field_shift,
+        "vnn_au": out_info["energies"].get("vnn"),
+        "efield_au": efield,
+        "bfield_au": bfield,
+        "integrated_psi_dag_psi": int_psi_dag_psi,
+        "integrated_psi_bar_psi": int_psi_bar_psi,
+        "integrated_rho_large": int_rho_l,
+        "integrated_rho_small": int_rho_s,
+        "electron_count_error": abs(int_psi_dag_psi - n_elec_float),
+        "max_spinor_orthonormality_error": max_ortho_err,
+        "max_scalar_no_orthonormality_error": max_no_ortho_err,
+        "occupied_kramers_energies_au": (
+            None if eig_elec is None else [
+                float(eig_elec[p]) for p in range(n_kp) if occ_elec[p] > 1e-8
+            ]
+        ),
+        "first_virtual_kramers_energies_au": (
+            None if eig_elec is None else [
+                float(eig_elec[p]) for p in range(n_kp) if occ_elec[p] <= 1e-8
+            ][:6]
+        ),
+        "standard_scalar_projection_trace": scalar_projection_trace,
+        "standard_scalar_projection_trace_error": scalar_projection_trace_error,
+        "standard_scalar_projection_max_density_error": scalar_projection_max_density_error,
+        "krci_gascip_rdm_hermiticity_error": (
+            krci_gascip["hermiticity_error"] if krci_gascip is not None else None
+        ),
+        "mp2_unrelaxed_rdm_hermiticity_error": (
+            mp2_unrelaxed["matrix_hermiticity_error"] if mp2_unrelaxed is not None else None
+        ),
+        "ccsdg_rdm_hermiticity_error": (
+            ccsdg_data["hermiticity_error"] if ccsdg_data is not None else None
+        ),
+        "dipole_au": out_info["dipole_au"],
+        "dropped_output_properties": dropped_out_props,
+        "excitations": exc_list,
+        "polarizabilities": out_info["polarizabilities"],
+        "nmr_shieldings": out_info["nmr_shieldings"],
+        "epv_au": out_info["epv_au"],
+        "kramers_mode": kramers_mode,
+        "x2c_picture_change": x2c_pc_summary,
+        "kr_sagasscf": (
+            {
+                "n_gas": sagas_data["n_gas"],
+                "n_inactive_kp": sagas_data["n_inactive_kp"],
+                "n_active_kp": sagas_data["n_active_kp"],
+                "n_active_elec": sagas_data["n_active_elec"],
+                "n_spinors": sagas_data["n_spinors"],
+                "n_roots": sagas_data["n_roots"],
+                "sa_energy_au": sagas_data["sa_energy"],
+                "gnorm": sagas_data["gnorm"],
+                "converged": sagas_data.get("converged"),
+                "convergence": sagas_data.get("convergence", ""),
+                "gas_table": sagas_data["gas_table"].tolist(),
+                "weights": sagas_data["weights"].tolist(),
+                "state_energies_au": sagas_data["energies"].tolist(),
+                "state_energies_with_nuc_field_au": (
+                    sagas_data["energies"] + nuc_field_shift
+                ).tolist(),
+                "state_dipoles": state_dipoles_summary,
+            }
+            if sagas_data is not None
+            else None
+        ),
+    }
+    if summary_json_path:
+        os.makedirs(os.path.dirname(os.path.abspath(summary_json_path)), exist_ok=True)
+        with open(summary_json_path, "w", encoding="utf-8") as fj:
+            json.dump(summary, fj, indent=2)
+    return summary
+
+
+# ---------------------------------------------------------------------------
+# Reader & Real-Space Evaluator for Verification against DIRAC VISUAL
+# ---------------------------------------------------------------------------
+def parse_expanded_wfx_relativistic(wfx_path: str) -> Dict[str, Any]:
+    """Parses a PGA-WFX-2.0 file back from disk for independent real-space verification."""
+    with open(wfx_path, "r", encoding="utf-8") as f:
+        text = f.read()
+
+    def extract_tag(tag: str, src: str = text) -> Optional[str]:
+        m = re.search(rf"<{re.escape(tag)}>\s*(.*?)\s*</{re.escape(tag)}>", src, re.DOTALL)
+        return m.group(1) if m else None
+
+    n_nuc = int(extract_tag("Number of Nuclei"))
+    n_elec = int(extract_tag("Number of Electrons"))
+    coords = np.fromstring(extract_tag("Nuclear Cartesian Coordinates"), sep=" ").reshape(n_nuc, 3)
+
+    p_cent_l = np.fromstring(extract_tag("Primitive Centers"), sep=" ", dtype=int)
+    p_type_l = np.fromstring(extract_tag("Primitive Types"), sep=" ", dtype=int)
+    p_exp_l = np.fromstring(extract_tag("Primitive Exponents"), sep=" ", dtype=np.float64)
+
+    ham_parts = extract_tag("Relativistic Hamiltonian").split()
+    ham_str = ham_parts[0]
+    c_au = float(ham_parts[1])
+
+    n_prim_s = int(extract_tag("Small Component Primitive Count"))
+    if n_prim_s > 0:
+        p_cent_s = np.fromstring(extract_tag("Small Component Primitive Centers"), sep=" ", dtype=int)
+        p_type_s = np.fromstring(extract_tag("Small Component Primitive Types"), sep=" ", dtype=int)
+        p_exp_s = np.fromstring(extract_tag("Small Component Primitive Exponents"), sep=" ", dtype=np.float64)
+    else:
+        p_cent_s = np.zeros(0, dtype=int)
+        p_type_s = np.zeros(0, dtype=int)
+        p_exp_s = np.zeros(0, dtype=np.float64)
+
+    n_kp = int(extract_tag("Kramers Pair Spinor Count"))
+    kp_block = extract_tag("Kramers Spinor Quaternion Coefficients")
+    kp_matches = re.findall(r"<Kramers Pair>\s*(.*?)\s*</Kramers Pair>", kp_block, re.DOTALL)
+    if len(kp_matches) != n_kp:
+        raise ValueError(f"Expected {n_kp} Kramers pairs, found {len(kp_matches)}")
+
+    kp_energies = np.zeros(n_kp, dtype=np.float64)
+    kp_occs = np.zeros(n_kp, dtype=np.float64)
+    q_l = np.zeros((n_kp, len(p_exp_l), 4), dtype=np.float64)
+    q_s = np.zeros((n_kp, n_prim_s, 4), dtype=np.float64)
+    for p, blk in enumerate(kp_matches):
+        first_line = blk.splitlines()[0].split()
+        kp_energies[p] = np.nan if first_line[1] == "UNAVAILABLE" else float(first_line[1])
+        kp_occs[p] = float(first_line[2])
+        ql_txt = extract_tag("Large Quaternion Q0 Q1 Q2 Q3", blk)
+        q_l[p] = np.fromstring(ql_txt, sep=" ", dtype=np.float64).reshape(len(p_exp_l), 4)
+        if n_prim_s > 0:
+            qs_txt = extract_tag("Small Quaternion Q0 Q1 Q2 Q3", blk)
+            q_s[p] = np.fromstring(qs_txt, sep=" ", dtype=np.float64).reshape(n_prim_s, 4)
+
+    # Also parse standard core NOs
+    no_occs = np.fromstring(extract_tag("Molecular Orbital Occupation Numbers"), sep=" ", dtype=np.float64)
+    mo_blk = extract_tag("Molecular Orbital Primitive Coefficients")
+    mo_parts = re.split(r"<MO Number>\s*\d+\s*</MO Number>", mo_blk)
+    mo_Parts_clean = [s.strip() for s in mo_parts if s.strip()]
+    c_no = np.column_stack([np.fromstring(s, sep=" ", dtype=np.float64) for s in mo_Parts_clean])
+
+    # Parse new Phase-2 KR-SA-GASSCF & explicit spinor blocks when present
+    kramers_mode = (extract_tag("Kramers Symmetry Mode") or "KR").strip()
+    n_spinors_txt = extract_tag("Kramers Spinor Count")
+    n_spinors = int(n_spinors_txt) if n_spinors_txt else (2 * n_kp)
+
+    conv_txt = extract_tag("KR-SA-GASSCF Convergence")
+    sagas_convergence = None
+    if conv_txt:
+        clines = [ln.strip() for ln in conv_txt.strip().splitlines() if ln.strip()]
+        sagas_convergence = {"converged": clines[0] == "CONVERGED", "text": " ".join(clines[1:])}
+
+    gas_spec = None
+    gas_txt = extract_tag("GAS Subspace Specification")
+    if gas_txt:
+        glines = [ln.split() for ln in gas_txt.strip().splitlines() if ln.strip()]
+        n_gas = int(glines[0][0])
+        gas_spec = {
+            "n_gas": n_gas,
+            "n_inactive_kp": int(glines[0][1]),
+            "n_active_elec": int(glines[0][2]),
+            "subspaces": [[int(x) for x in row] for row in glines[1 : 1 + n_gas]],
+        }
+
+    sp_basis_l = None
+    sp_basis_s = None
+    sp_blk = extract_tag("Quaternion Kramers Spinor Basis")
+    if sp_blk:
+        sp_parts = re.split(r"<Spinor Number>\s*\d+\s*</Spinor Number>", sp_blk)
+        sp_clean = [s.strip() for s in sp_parts if s.strip()]
+        sp_basis_l = np.zeros((len(sp_clean), len(p_exp_l), 2), dtype=np.complex128)
+        sp_basis_s = np.zeros((len(sp_clean), n_prim_s, 2), dtype=np.complex128)
+        for s_i, s_txt in enumerate(sp_clean):
+            sl_txt = extract_tag("Large Spinor AlphaRe AlphaIm BetaRe BetaIm", s_txt)
+            sl_arr = np.fromstring(sl_txt, sep=" ", dtype=np.float64).reshape(len(p_exp_l), 4)
+            sp_basis_l[s_i, :, 0] = sl_arr[:, 0] + 1j * sl_arr[:, 1]
+            sp_basis_l[s_i, :, 1] = sl_arr[:, 2] + 1j * sl_arr[:, 3]
+            if n_prim_s > 0:
+                ss_txt = extract_tag("Small Spinor AlphaRe AlphaIm BetaRe BetaIm", s_txt)
+                ss_arr = np.fromstring(ss_txt, sep=" ", dtype=np.float64).reshape(n_prim_s, 4)
+                sp_basis_s[s_i, :, 0] = ss_arr[:, 0] + 1j * ss_arr[:, 1]
+                sp_basis_s[s_i, :, 1] = ss_arr[:, 2] + 1j * ss_arr[:, 3]
+
+    state_weights: List[float] = []
+    ens_txt = extract_tag("State Ensemble Metadata")
+    if ens_txt:
+        elines = [ln.split() for ln in ens_txt.strip().splitlines() if ln.strip()]
+        if len(elines) >= 2:
+            n_st_e = int(elines[0][0])
+            for row_e in elines[1 : 1 + n_st_e]:
+                state_weights.append(float(row_e[3]))
+
+    krdm_blocks: List[Dict[str, Any]] = []
+    krdm_sec = extract_tag("Kramers State Specific Spinor 1-RDMs")
+    if krdm_sec:
+        for blk in re.findall(r"<KRDM Block>\s*(.*?)\s*</KRDM Block>", krdm_sec, re.DOTALL):
+            hdr = blk.splitlines()[0].split()
+            st_i, kind_s, n_sp_b = int(hdr[0]), hdr[1], int(hdr[2])
+            re_m = np.fromstring(extract_tag("Real Part", blk), sep=" ").reshape(n_sp_b, n_sp_b)
+            im_m = np.fromstring(extract_tag("Imag Part", blk), sep=" ").reshape(n_sp_b, n_sp_b)
+            krdm_blocks.append({"state": st_i, "kind": kind_s, "rdm": re_m + 1j * im_m})
+
+    krmc_txt = extract_tag("KRMC Natural Spinor Density Provenance")
+    krmc_natural_density = json.loads(krmc_txt) if krmc_txt else None
+    if krmc_natural_density is not None and not isinstance(krmc_natural_density, dict):
+        raise ValueError("KR-MCSCF natural spinor density provenance must be an object.")
+
+    krci_txt = extract_tag("KRCI GASCIP Density Provenance")
+    krci_gascip_density = json.loads(krci_txt) if krci_txt else None
+    if krci_gascip_density is not None:
+        if not isinstance(krci_gascip_density, dict):
+            raise ValueError("KRCI GASCIP density provenance must be an object.")
+        required_krci_keys = {
+            "wfx_state", "state_root", "state_symmetry", "energy_hartree", "energy_convention",
+            "electron_count", "basis_order", "rdm_convention", "rdm_block_type",
+        }
+        if required_krci_keys.difference(krci_gascip_density):
+            raise ValueError("KRCI GASCIP density provenance is missing required state metadata.")
+        if (krci_gascip_density["wfx_state"] != 1
+                or krci_gascip_density["rdm_block_type"] != "KRCI_GASCIP_UNRELAXED"
+                or krci_gascip_density["basis_order"] != KRCI_GASCIP_BASIS_ORDER
+                or krci_gascip_density["rdm_convention"] != KRCI_GASCIP_RDM_CONVENTION
+                or krci_gascip_density["energy_convention"] != KRCI_GASCIP_ENERGY_CONVENTION):
+            raise ValueError("KRCI GASCIP density provenance does not match the converter contract.")
+        if (len(krdm_blocks) != 1 or krdm_blocks[0]["state"] != 1
+                or krdm_blocks[0]["kind"] != "KRCI_GASCIP_UNRELAXED"
+                or krdm_blocks[0]["rdm"].shape != (n_spinors, n_spinors)):
+            raise ValueError("KRCI GASCIP WFX must contain only one full-space selected-root KRDM block.")
+
+    mp2_txt = extract_tag("MP2 Unrelaxed Density Provenance")
+    mp2_unrelaxed_density = json.loads(mp2_txt) if mp2_txt else None
+    if mp2_unrelaxed_density is not None:
+        if not isinstance(mp2_unrelaxed_density, dict):
+            raise ValueError("MP2 unrelaxed density provenance must be an object.")
+        required_mp2_keys = {
+            "wfx_state", "kind", "method", "energy_hartree", "energy_convention",
+            "reference_density_added", "reference_electrons", "density_trace", "basis_group",
+            "basis_order", "rdm_convention", "rdm_block_type", "matrix_layout",
+        }
+        if required_mp2_keys.difference(mp2_unrelaxed_density):
+            raise ValueError("MP2 unrelaxed density provenance is missing required source metadata.")
+        if (mp2_unrelaxed_density["wfx_state"] != 1
+                or mp2_unrelaxed_density["kind"] != "MP2_UNRELAXED"
+                or mp2_unrelaxed_density["rdm_block_type"] != "MP2_UNRELAXED"
+                or mp2_unrelaxed_density["method"] != "MP2"
+                or mp2_unrelaxed_density["energy_convention"] != MP2_UNRELAXED_ENERGY_CONVENTION
+                or mp2_unrelaxed_density["basis_order"] != MP2_UNRELAXED_BASIS_ORDER
+                or mp2_unrelaxed_density["rdm_convention"] != MP2_UNRELAXED_RDM_CONVENTION
+                or mp2_unrelaxed_density["matrix_layout"] != "Fortran DMO(i,j,k); scalar k=IPQTOQ(1,0); full size"
+                or mp2_unrelaxed_density["reference_density_added"] != 1
+                or "state_root" in mp2_unrelaxed_density
+                or "state_symmetry" in mp2_unrelaxed_density):
+            raise ValueError("MP2 unrelaxed density provenance does not match the converter contract.")
+        reference_electrons = float(mp2_unrelaxed_density["reference_electrons"])
+        density_trace = float(mp2_unrelaxed_density["density_trace"])
+        energy_hartree = float(mp2_unrelaxed_density["energy_hartree"])
+        if (not math.isfinite(reference_electrons) or not math.isfinite(density_trace)
+                or not math.isfinite(energy_hartree) or abs(density_trace - reference_electrons) > 1.0e-8):
+            raise ValueError("MP2 unrelaxed density provenance has invalid energy or electron-trace metadata.")
+        if n_elec != int(round(reference_electrons)):
+            raise ValueError("MP2 scalar WFX electron count disagrees with the native reference count.")
+        if (len(krdm_blocks) != 1 or krdm_blocks[0]["state"] != 1
+                or krdm_blocks[0]["kind"] != "MP2_UNRELAXED"
+                or n_spinors < 2 or n_spinors % 2
+                or krdm_blocks[0]["rdm"].shape != (n_spinors, n_spinors)):
+            raise ValueError("MP2 WFX must contain exactly one full-space ordinal-1 MP2_UNRELAXED KRDM block.")
+        mp2_rdm = krdm_blocks[0]["rdm"]
+        pair_residual = max(
+            float(np.max(np.abs(mp2_rdm[0::2, 0::2] - mp2_rdm[1::2, 1::2]))),
+            float(np.max(np.abs(mp2_rdm[0::2, 1::2]))),
+            float(np.max(np.abs(mp2_rdm[1::2, 0::2]))),
+        )
+        if (not np.all(np.isfinite(mp2_rdm))
+                or np.max(np.abs(mp2_rdm - mp2_rdm.conj().T)) > 1.0e-9
+                or abs(np.trace(mp2_rdm) - reference_electrons) > 1.0e-8
+                or pair_residual > 1.0e-9):
+            raise ValueError("MP2 WFX spinor 1-RDM fails the Hermiticity, electron-trace, or paired-block check.")
+
+    ccsdg_txt = extract_tag("CCSDG Density Provenance")
+    ccsdg_basis_order_source = extract_tag("CCSDG Density Basis Order")
+    ccsdg_provenance: Optional[Dict[str, Any]] = None
+    ccsdg_basis_order: Optional[str] = None
+    if ccsdg_txt:
+        ccsdg_blocks = [b for b in krdm_blocks if b["kind"] == "CCSDG_LAMBDA_UNRELAXED"]
+        if (len(ccsdg_blocks) != 1 or len(krdm_blocks) != 1 or ccsdg_blocks[0]["state"] != 1
+                or ccsdg_blocks[0]["rdm"].shape != (n_spinors, n_spinors)):
+            raise ValueError("CCSDG WFX must contain one full-space selected-state KRDM block.")
+        ccsdg_rdm = ccsdg_blocks[0]["rdm"]
+        ccsdg_rdm_eigenvalues = np.linalg.eigvalsh(ccsdg_rdm)
+        ccsdg_rdm_hermiticity_error = float(np.max(np.abs(ccsdg_rdm - ccsdg_rdm.conj().T)))
+
+        if ccsdg_txt.lstrip().startswith("{"):
+            ccsdg_provenance = json.loads(ccsdg_txt)
+            ccsdg_basis_order = ccsdg_basis_order_source
+            if not isinstance(ccsdg_provenance, dict):
+                raise ValueError("CCSDG density provenance must be a JSON object.")
+            required_ccsdg_keys = {
+                "wfx_state", "kind", "rdm_block_type", "method", "energy_hartree", "energy_convention",
+                "n_electrons_reference", "n_open_shells", "electron_count", "basis_order", "rdm_convention",
+                "amplitude_rms", "amplitude_tolerance", "lambda_rms", "lambda_tolerance",
+                "amplitude_iterations", "lambda_iterations", "density_basis", "density_nz", "n_spinors",
+                "n_mo", "n_fsym", "n_positronic", "c1_column_to_native_mo",
+                "rdm_hermiticity_error", "natural_spinor_occupation_min", "natural_spinor_occupation_max",
+            }
+            if required_ccsdg_keys.difference(ccsdg_provenance):
+                raise ValueError("CCSDG density provenance is missing required state or convergence metadata.")
+            if (ccsdg_provenance["basis_order"] != CCSDG_UNRELAXED_BASIS_ORDER
+                    or ccsdg_basis_order != CCSDG_UNRELAXED_BASIS_ORDER
+                    or ccsdg_provenance["density_basis"] != "DIRAC Kramers-spinor MO basis mapped to C1 electron-pair order"
+                    or ccsdg_provenance["density_nz"] not in (1, 2, 4)
+                    or ccsdg_provenance["n_spinors"] != n_spinors
+                    or ccsdg_provenance["n_mo"] <= 0 or ccsdg_provenance["n_fsym"] <= 0
+                    or ccsdg_provenance["n_positronic"] < 0
+                    or ccsdg_provenance["n_spinors"] != 2 * (ccsdg_provenance["n_mo"] - ccsdg_provenance["n_positronic"])):
+                raise ValueError("CCSDG density provenance does not match the supported basis-order contract.")
+            native_map = np.asarray(ccsdg_provenance["c1_column_to_native_mo"], dtype=np.int64)
+            if (native_map.shape != (ccsdg_provenance["n_mo"],)
+                    or np.any(native_map < 1) or np.any(native_map > ccsdg_provenance["n_mo"])
+                    or np.unique(native_map).size != ccsdg_provenance["n_mo"]):
+                raise ValueError("CCSDG WFX mo_index_C1 provenance is not a 1-based MO permutation.")
+        else:
+            # Earlier native and converter WFX files used a compact two-line record.
+            # Preserve support for those files while normalizing their verified fields.
+            provenance_lines = [line.split() for line in ccsdg_txt.strip().splitlines() if line.strip()]
+            legacy_basis_lines = [line.strip() for line in (ccsdg_basis_order_source or "").splitlines() if line.strip()]
+            expected_legacy_basis = [
+                "DIRAC quaternion MO order: irrep-major Kramers pairs",
+                "Spinor index 2p-1 is unbarred; 2p is barred",
+                "Exported C1 pair p maps to source pair mo_index_C1[p]; positronic pairs excluded",
+            ]
+            if (len(provenance_lines) != 2 or provenance_lines[0] != ["CCSDG_LAMBDA_UNRELAXED"]
+                    or len(provenance_lines[1]) != 9 or legacy_basis_lines != expected_legacy_basis):
+                raise ValueError("Legacy CCSDG density provenance or basis order is malformed.")
+            values = provenance_lines[1]
+            try:
+                n_ref, n_open = int(values[0]), int(values[1])
+                electron_count = float(values[2])
+                amp_rms, amp_tol, lambda_rms, lambda_tol = map(float, values[3:7])
+                amp_iterations, lambda_iterations = int(values[7]), int(values[8])
+            except (TypeError, ValueError, OverflowError) as exc:
+                raise ValueError("Legacy CCSDG density convergence metadata is malformed.") from exc
+            ccsdg_provenance = {
+                "wfx_state": 1,
+                "kind": "CCSDG_LAMBDA_UNRELAXED",
+                "rdm_block_type": "CCSDG_LAMBDA_UNRELAXED",
+                "method": "CCSDG",
+                "energy_hartree": None,
+                "energy_convention": "not stored in the legacy native WFX handoff",
+                "n_electrons_reference": n_ref,
+                "n_open_shells": n_open,
+                "electron_count": electron_count,
+                "basis_order": CCSDG_UNRELAXED_BASIS_ORDER,
+                "basis_order_source": "\n".join(legacy_basis_lines),
+                "rdm_convention": CCSDG_UNRELAXED_RDM_CONVENTION,
+                "amplitude_rms": amp_rms,
+                "amplitude_tolerance": amp_tol,
+                "amplitude_iterations": amp_iterations,
+                "lambda_rms": lambda_rms,
+                "lambda_tolerance": lambda_tol,
+                "lambda_iterations": lambda_iterations,
+                "density_basis": "legacy native quaternion spinor order; C1 mo_index_C1 mapping declared",
+                "density_nz": None,
+                "n_spinors": n_spinors,
+                "rdm_hermiticity_error": ccsdg_rdm_hermiticity_error,
+                "natural_spinor_occupation_min": float(ccsdg_rdm_eigenvalues[0]),
+                "natural_spinor_occupation_max": float(ccsdg_rdm_eigenvalues[-1]),
+                "legacy_native_metadata": True,
+            }
+            ccsdg_basis_order = CCSDG_UNRELAXED_BASIS_ORDER
+
+        if (ccsdg_provenance["wfx_state"] != 1
+                or ccsdg_provenance["kind"] != "CCSDG_LAMBDA_UNRELAXED"
+                or ccsdg_provenance["rdm_block_type"] != "CCSDG_LAMBDA_UNRELAXED"
+                or ccsdg_provenance["method"] != "CCSDG"
+                or ccsdg_provenance["basis_order"] != CCSDG_UNRELAXED_BASIS_ORDER
+                or ccsdg_provenance["rdm_convention"] != CCSDG_UNRELAXED_RDM_CONVENTION
+                or ccsdg_provenance["n_open_shells"] != 0):
+            raise ValueError("CCSDG density provenance does not match the supported converter contract.")
+        numeric_ccsdg = np.asarray([
+            ccsdg_provenance["electron_count"], ccsdg_provenance["amplitude_rms"],
+            ccsdg_provenance["amplitude_tolerance"], ccsdg_provenance["lambda_rms"],
+            ccsdg_provenance["lambda_tolerance"], ccsdg_provenance["rdm_hermiticity_error"],
+            ccsdg_provenance["natural_spinor_occupation_min"],
+            ccsdg_provenance["natural_spinor_occupation_max"],
+        ], dtype=np.float64)
+        if not ccsdg_provenance.get("legacy_native_metadata", False):
+            energy = ccsdg_provenance["energy_hartree"]
+            if not math.isfinite(float(energy)):
+                raise ValueError("CCSDG WFX provenance has a non-finite energy.")
+        if (not np.all(np.isfinite(numeric_ccsdg))
+                or ccsdg_provenance["amplitude_iterations"] < 0
+                or ccsdg_provenance["lambda_iterations"] < 0
+                or ccsdg_provenance["amplitude_tolerance"] <= 0.0
+                or ccsdg_provenance["lambda_tolerance"] <= 0.0
+                or ccsdg_provenance["amplitude_rms"] < 0.0
+                or ccsdg_provenance["amplitude_rms"] > ccsdg_provenance["amplitude_tolerance"]
+                or ccsdg_provenance["lambda_rms"] < 0.0
+                or ccsdg_provenance["lambda_rms"] > ccsdg_provenance["lambda_tolerance"]
+                or ccsdg_provenance["rdm_hermiticity_error"] > 1.0e-9):
+            raise ValueError("CCSDG density provenance contains invalid convergence or Hermiticity values.")
+        reference_electrons = float(ccsdg_provenance["n_electrons_reference"])
+        if (reference_electrons <= 0.0
+                or abs(reference_electrons - ccsdg_provenance["electron_count"]) > 1.0e-8
+                or n_elec != int(round(reference_electrons))):
+            raise ValueError("CCSDG WFX electron count disagrees with its native density provenance.")
+        if (not np.all(np.isfinite(ccsdg_rdm))
+                or ccsdg_rdm_hermiticity_error > 1.0e-9
+                or abs(np.trace(ccsdg_rdm).real - reference_electrons) > 1.0e-8
+                or ccsdg_rdm_eigenvalues[0] < -1.0e-8
+                or ccsdg_rdm_eigenvalues[-1] > 1.0 + 1.0e-8):
+            raise ValueError("CCSDG WFX spinor 1-RDM fails Hermiticity, trace, or natural-occupation checks.")
+
+    ktdm_blocks: List[Dict[str, Any]] = []
+    ktdm_sec = extract_tag("Kramers Transition Spinor 1-RDMs")
+    if ktdm_sec:
+        for blk in re.findall(r"<KTDM Block>\s*(.*?)\s*</KTDM Block>", ktdm_sec, re.DOTALL):
+            hdr = blk.splitlines()[0].split()
+            bra_i, ket_i, n_sp_b = int(hdr[0]), int(hdr[1]), int(hdr[2])
+            re_m = np.fromstring(extract_tag("Real Part", blk), sep=" ").reshape(n_sp_b, n_sp_b)
+            im_m = np.fromstring(extract_tag("Imag Part", blk), sep=" ").reshape(n_sp_b, n_sp_b)
+            ktdm_blocks.append({"bra": bra_i, "ket": ket_i, "tdm": re_m + 1j * im_m})
+
+    # Optional state-specific active-space 2-RDMs: Gamma_{pqrs} = <a+_p a+_r a_s a_q> in active-spinor index order
+    k2rdm_blocks: List[Dict[str, Any]] = []
+    k2rdm_map = None
+    k2_sec = extract_tag("Kramers State Specific Active 2-RDMs")
+    if k2_sec:
+        map_txt = extract_tag("Active Spinor Map", k2_sec)
+        k2rdm_map = np.fromstring(map_txt, sep=" ", dtype=float).astype(int)
+        for blk in re.findall(r"<K2RDM Block>\s*(.*?)\s*</K2RDM Block>", k2_sec, re.DOTALL):
+            hdr = blk.splitlines()[0].split()
+            st_i, kind_s, n_a = int(hdr[0]), hdr[1], int(hdr[2])
+            re_t = np.fromstring(extract_tag("Real Part", blk), sep=" ").reshape((n_a,) * 4)
+            im_t = np.fromstring(extract_tag("Imag Part", blk), sep=" ").reshape((n_a,) * 4)
+            k2rdm_blocks.append({"state": st_i, "kind": kind_s, "gamma": re_t + 1j * im_t})
+
+    x2c_pc_block = None
+    x2c_txt = extract_tag("X2C Picture Change Density")
+    if x2c_txt:
+        xlines = [ln.split() for ln in x2c_txt.strip().splitlines() if ln.strip()]
+        hdr = xlines[0]
+        rows = np.array([[float(v) for v in r] for r in xlines[1:]], dtype=np.float64)
+        x2c_pc_block = {
+            "mode": hdr[1],
+            "n_points": int(hdr[2]),
+            "header_vals": [float(v) for v in hdr[3:]],
+            "table": rows,
+        }
+
+    return {
+        "hamiltonian": ham_str,
+        "kramers_mode": kramers_mode,
+        "c_au": c_au,
+        "n_nuc": n_nuc,
+        "n_elec": n_elec,
+        "n_prim_l": len(p_exp_l),
+        "n_prim_s": int(n_prim_s),
+        "n_spinors": n_spinors,
+        "nuc_coords": coords,
+        "prim_l": (p_cent_l, p_type_l, p_exp_l),
+        "prim_s": (p_cent_s, p_type_s, p_exp_s),
+        "kp_energies": kp_energies,
+        "kp_occs": kp_occs,
+        "q_l": q_l,
+        "q_s": q_s,
+        "sp_basis_l": sp_basis_l,
+        "sp_basis_s": sp_basis_s,
+        "gas_spec": gas_spec,
+        "sagas_convergence": sagas_convergence,
+        "state_weights": np.asarray(state_weights, dtype=np.float64),
+        "krdm_blocks": krdm_blocks,
+        "krmc_natural_density": krmc_natural_density,
+        "krci_gascip_density": krci_gascip_density,
+        "mp2_unrelaxed_density": mp2_unrelaxed_density,
+        "ccsdg_provenance": ccsdg_provenance,
+        "ccsdg_basis_order": ccsdg_basis_order,
+        "ktdm_blocks": ktdm_blocks,
+        "k2rdm_blocks": k2rdm_blocks,
+        "k2rdm_map": k2rdm_map,
+        "x2c_pc_block": x2c_pc_block,
+        "no_occs": no_occs,
+        "c_no": c_no,
+    }
+
+
+def eval_raw_primitives_at_points(
+    nuc_coords: np.ndarray,
+    p_cent: np.ndarray,
+    p_type: np.ndarray,
+    p_exp: np.ndarray,
+    points: np.ndarray,
+) -> np.ndarray:
+    """Evaluates chi_k^raw(r) at M points in Bohr -> array of shape (M, N_prim)."""
+    pts = np.atleast_2d(np.asarray(points, dtype=np.float64))
+    m_pts = pts.shape[0]
+    n_prim = len(p_exp)
+    if n_prim == 0:
+        return np.zeros((m_pts, 0), dtype=np.float64)
+    out = np.zeros((m_pts, n_prim), dtype=np.float64)
+    for k in range(n_prim):
+        rc = nuc_coords[int(p_cent[k]) - 1]
+        lx, ly, lz = WFX_TYPE_TO_LMN[int(p_type[k])]
+        dx = pts[:, 0] - rc[0]
+        dy = pts[:, 1] - rc[1]
+        dz = pts[:, 2] - rc[2]
+        r2 = dx * dx + dy * dy + dz * dz
+        poly = np.ones(m_pts, dtype=np.float64)
+        if lx:
+            poly *= dx ** lx
+        if ly:
+            poly *= dy ** ly
+        if lz:
+            poly *= dz ** lz
+        out[:, k] = poly * np.exp(-p_exp[k] * r2)
+    return out
+
+
+def evaluate_wfx_relativistic_fields(
+    wfx_data: Dict[str, Any], points_bohr: np.ndarray
+) -> Dict[str, np.ndarray]:
+    """
+    Reconstructs at arbitrary 3D points r (Bohr) directly from parsed WFX data:
+      - rho_large(r) = sum_p occ_p |psi_{p,L}(r)|^2
+      - rho_small(r) = sum_p occ_p |psi_{p,S}(r)|^2
+      - psi_dag_psi(r) = rho_large(r) + rho_small(r)  (DMN-AIM osmotic density > 0, matches VISUAL 'ed')
+      - psi_bar_psi(r) = rho_large(r) - rho_small(r)  (Dirac scalar density bar(psi) psi)
+      - rho_core_no(r) = scalar density reconstructed from Standard Core WFX natural orbitals
+    """
+    pts = np.atleast_2d(np.asarray(points_bohr, dtype=np.float64))
+    chi_l = eval_raw_primitives_at_points(wfx_data["nuc_coords"], *wfx_data["prim_l"], pts)
+    chi_s = eval_raw_primitives_at_points(wfx_data["nuc_coords"], *wfx_data["prim_s"], pts)
+
+    ccsdg_krdms = [
+        b for b in wfx_data.get("krdm_blocks", [])
+        if b["kind"] == "CCSDG_LAMBDA_UNRELAXED"
+    ]
+    unrel_krdms = [
+        b for b in wfx_data.get("krdm_blocks", [])
+        if b["kind"] in ("CI_UNRELAXED", "KRCI_GASCIP_UNRELAXED", "MP2_UNRELAXED")
+    ]
+    sp_l_bas = wfx_data.get("sp_basis_l")
+    sp_s_bas = wfx_data.get("sp_basis_s")
+    st_w = wfx_data.get("state_weights", np.zeros(0))
+
+    if ccsdg_krdms and sp_l_bas is not None:
+        dbar = ccsdg_krdms[0]["rdm"]
+        psi_l_sp = np.einsum("mk,skc->msc", chi_l, sp_l_bas, optimize=True)
+        rho_large = np.real(np.einsum("rs,mrc,msc->m", dbar, np.conj(psi_l_sp), psi_l_sp, optimize=True))
+        if chi_s.shape[1] > 0 and sp_s_bas is not None and sp_s_bas.shape[1] > 0:
+            psi_s_sp = np.einsum("mk,skc->msc", chi_s, sp_s_bas, optimize=True)
+            rho_small = np.real(np.einsum("rs,mrc,msc->m", dbar, np.conj(psi_s_sp), psi_s_sp, optimize=True))
+        else:
+            rho_small = np.zeros(pts.shape[0], dtype=np.float64)
+    elif unrel_krdms and sp_l_bas is not None and len(st_w) == len(unrel_krdms):
+        dbar = sum(w * b["rdm"] for w, b in zip(st_w, unrel_krdms))
+        psi_l_sp = np.einsum("mk,skc->msc", chi_l, sp_l_bas, optimize=True)
+        rho_large = np.real(np.einsum("rs,mrc,msc->m", dbar, np.conj(psi_l_sp), psi_l_sp, optimize=True))
+        if chi_s.shape[1] > 0 and sp_s_bas is not None and sp_s_bas.shape[1] > 0:
+            psi_s_sp = np.einsum("mk,skc->msc", chi_s, sp_s_bas, optimize=True)
+            rho_small = np.real(np.einsum("rs,mrc,msc->m", dbar, np.conj(psi_s_sp), psi_s_sp, optimize=True))
+        else:
+            rho_small = np.zeros(pts.shape[0], dtype=np.float64)
+    else:
+        occs = wfx_data["kp_occs"]
+        occ_mask = occs > 1e-14
+        psi_l_q = np.einsum("mk,pkq->mpq", chi_l, wfx_data["q_l"][occ_mask], optimize=True)
+        rho_large = np.einsum("p,mpq,mpq->m", occs[occ_mask], psi_l_q, psi_l_q, optimize=True)
+
+        if chi_s.shape[1] > 0:
+            psi_s_q = np.einsum("mk,pkq->mpq", chi_s, wfx_data["q_s"][occ_mask], optimize=True)
+            rho_small = np.einsum("p,mpq,mpq->m", occs[occ_mask], psi_s_q, psi_s_q, optimize=True)
+        else:
+            rho_small = np.zeros(pts.shape[0], dtype=np.float64)
+
+    phi_no = chi_l @ wfx_data["c_no"]
+    rho_core_no = np.einsum("m,pm,pm->p", wfx_data["no_occs"], phi_no, phi_no, optimize=True)
+
+    return {
+        "rho_large": rho_large,
+        "rho_small": rho_small,
+        "psi_dag_psi": rho_large + rho_small,
+        "psi_bar_psi": rho_large - rho_small,
+        "rho_core_no": rho_core_no,
+    }
+
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(
+        description="Convert DIRAC CHECKPOINT.h5 + DIRAC.OUT to PGA-WFX-2.0 Expanded .wfx"
+    )
+    parser.add_argument("--h5", required=True, help="Path to CHECKPOINT.h5 / <job>.h5")
+    parser.add_argument("--wfx", required=True, help="Output Expanded .wfx path")
+    parser.add_argument("--out", default=None, help="Optional DIRAC .out file for response/NMR/PV")
+    parser.add_argument("--meta", default=None, help="Optional PGA_WFX_META.txt from scratch")
+    parser.add_argument("--section", default="scf",
+                        help="Wavefunction section in HDF5, krmc-natural, krci-gascip, mp2-unrelaxed, or ccsdg")
+    parser.add_argument("--state-root", type=int, default=None,
+                        help="Original KRCI GASCIP root number (required for --section krci-gascip)")
+    parser.add_argument("--state-symmetry", type=int, default=None,
+                        help="Original DIRAC symmetry index (required for --section krci-gascip)")
+    parser.add_argument("--summary-json", default=None, help="Optional path to write JSON summary")
+    parser.add_argument("--quiet", action="store_true", help="Suppress stdout summary")
+    args = parser.parse_args()
+
+    summary = convert_dirac_to_expanded_wfx(
+        h5_path=args.h5,
+        wfx_path=args.wfx,
+        out_path=args.out,
+        meta_path=args.meta,
+        section=args.section,
+        summary_json_path=args.summary_json,
+        state_root=args.state_root,
+        state_symmetry=args.state_symmetry,
+    )
+
+    if not args.quiet:
+        print(
+            f"  [PGA-WFX-2.0] Wrote {summary['wfx_path']} "
+            f"({summary['hamiltonian']}, L/S prims={summary['n_prim_large']}/{summary['n_prim_small']}, "
+            f"int(psi^+psi)={summary['integrated_psi_dag_psi']:.12f}, "
+            f"|err_Ne|={summary['electron_count_error']:.2e})"
+        )
+        if summary.get("dropped_output_properties"):
+            print(
+                "  [PGA-WFX-2.0] KR-SA-GASSCF: not written (from a non-KRMC property pass, not the "
+                "state-averaged density): " + ", ".join(summary["dropped_output_properties"])
+            )
+    sg_sum = summary.get("kr_sagasscf") or {}
+    if sg_sum.get("converged") is False:
+        # also with --quiet: an unconverged wave function must not pass unnoticed
+        print(
+            "  [PGA-WFX-2.0] WARNING: KR-SA-GASSCF NOT CONVERGED (" + str(sg_sum.get("convergence", "")) + "); "
+            + str(summary["wfx_path"]) + " is labelled NOT CONVERGED",
+            file=sys.stderr,
+        )
+    krci_sum = summary.get("krci_gascip_density") or {}
+    if krci_sum.get("state_converged") is False:
+        print(
+            "  [PGA-WFX-2.0] WARNING: KRCI GASCIP state is NOT CONVERGED (symmetry "
+            + str(krci_sum.get("state_symmetry")) + ", root " + str(krci_sum.get("state_root")) + "); "
+            + str(summary["wfx_path"]) + " is labelled NOT CONVERGED",
+            file=sys.stderr,
+        )
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

@@ -117,6 +117,10 @@ C
 #endif
          CALL TITLER('Properties for ' // trim(WFlabel) //
      &               ' wave function','*',110)
+C        ecbrown: after KR-SA-GASSCF, say that DHF properties are those of
+C        the SCF wave function, and warn when the KR-SA-GASSCF wave function
+C        of the KRMC pass is not converged (pga_wfx_export.F90)
+         CALL PGA_SAGAS_PROPERTY_WARNING(WF)
 
          IF (WF .EQ. 'EOM ') THEN
            CALL number_of_states(state)
@@ -166,6 +170,7 @@ C***********************************************************************
 
 #include "implicit.h"
 #include "mxcent.h"
+#include "aim_config.h"
 C
 #include "dcbprp.h"
 #include "dcbexp.h"
@@ -309,6 +314,13 @@ C
          CALL TITLER('Output FDE data to file','*',118)
          call fde_export_to_file(wf)
       END IF
+
+#ifdef ENABLE_AIM_WFX
+      IF (DOWFX .OR. DOAIM) THEN
+         CALL TITLER('Output PGA-WFX-2.0 Expanded Wavefunction','*',118)
+         CALL PGA_EXPORT_WFX(WF)
+      END IF
+#endif
 
 
 C

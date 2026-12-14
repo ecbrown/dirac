@@ -80,6 +80,35 @@ and then copy it back for the property calculation e.g. ::
 
    pam --put=CCDENS ...
 
+keyword(WFX)
+
+*Only in the* ``ecbrown`` *branch of DIRAC.* At the end of the property module, write the wave function to
+``DIRAC.wfx`` in the work directory in the PGA-WFX-2.0 format, an extension of the AIM WFX format with the
+relativistic spinors and, after KR-SA-GASSCF, the state-specific density matrices; see :doc:`pga_wfx`.
+``pam`` then also runs the converter ``utils/dirac_to_expanded_wfx.py`` and puts ``<output name>.wfx`` in the
+directory where ``pam`` was started; ``DIRAC.wfx`` itself is only copied back with ``pam --get=DIRAC.wfx``. The
+same converted file is obtained without this keyword with ``pam --wfx``. *default*: no WFX file.
+
+keyword(AIM)
+
+*Only in the* ``ecbrown`` *branch of DIRAC.* With ``ENABLE_AIM_WFX=ON`` (*default*), ``.WFX`` and ``.AIM`` under ``**PROPERTIES`` export expanded ``DIRAC.wfx`` (:ref:`PROPERTIES_.WFX`) together with the ``AIM_DENSITY`` metadata selector in ``PGA_WFX_META.txt`` and ``<job>.wfx`` from ``pam`` without linking ``libaim`` into ``dirac.x``.
+
+For a four-component wave function, ``.AIM``, ``.AIM FULL`` and ``.AIM J0`` record
+``AIM_DENSITY J0`` (:math:`J^0 = \rho_L + \rho_S`). Use ``.AIM LARGE`` to record
+``AIM_DENSITY RHO_L`` (:math:`\rho_L` alone).
+
+The open-shell SCF deck below is exercised by the ``aim_asymmetric_h2p`` regression. It uses different
+bases on the two nuclei, so the exported density and subsequent standalone analysis follow the symmetry
+of the density rather than the nuclear frame.
+
+.. literalinclude:: ../../test/aim_asymmetric_h2p/h2p.inp
+   :language: text
+
+The native SCF path uses the C1 checkpoint orbitals and occupations, including for a properties restart.
+Run ``pam --inp=job.inp --mol=job.mol --get="DIRAC.wfx"`` to keep both ``<job>.wfx``
+and the native Fortran ``DIRAC.wfx`` for standalone ``libaim`` analysis.
+The :doc:`export reference <pga_wfx>` describes state selection and the converter output.
+
 
 
 Predefined electric properties

@@ -1,0 +1,79 @@
+#!/usr/bin/env python
+
+# Properties-only restarts from CHECKPOINT without occupations in the input. DIRAC then has only a default: no
+# electrons at all with two fermion irreps (He2, whose atoms came out with N = 0), or with one irrep every electron
+# at the charge the molecule input declares (this H2+ input declares none, which gave two electrons on one proton).
+# The .AIM directive enables .WFX export and must take the occupations stored after the SCF instead; the electrons
+# it takes and the default are on the line it prints. The bare-nucleus start in scf_open.inp selects the lower 6-31G
+# state on H2.
+
+import os
+import sys
+
+here = os.path.dirname(os.path.abspath(__file__))
+sys.path.append(os.path.join(here, '..'))
+sys.path.append(os.path.join(here, '..', '..', 'utils'))
+from runtest_dirac import Filter, TestRun
+
+test = TestRun(__file__, sys.argv)
+
+f = Filter()
+f.add(from_string = 'those stored after the SCF are used',
+      num_lines = 1,
+      abs_tolerance = 1.0e-4)
+f.add(from_string = 'PGA-WFX-2.0 native Fortran file written to DIRAC.wfx',
+      num_lines = 1)
+
+test.run(['scf.inp'], ['he2.xyz'])
+test.run(['restart.inp'], ['he2.xyz'], f, args='--put="scf_he2.h5=CHECKPOINT.h5" --get="DIRAC.wfx=fortran_he2.wfx"')
+test.run(['scf_open.inp'], ['h2p.mol'])
+test.run(['restart_open.inp'], ['h2p.mol'], f, args='--put="scf_open_h2p.h5=CHECKPOINT.h5" --get="DIRAC.wfx=fortran_h2p.wfx"')
+
+if not test.skip_run:
+    import numpy as np
+    from dirac_to_expanded_wfx import (
+        evaluate_wfx_relativistic_fields,
+        parse_expanded_wfx_relativistic,
+    )
+
+    for wfx_name in ('restart_he2.wfx', 'fortran_he2.wfx'):
+        wfx_path = os.path.join(test.work_dir, wfx_name)
+        if not os.path.isfile(wfx_path):
+            sys.stderr.write('ERROR: missing %s\n' % wfx_name)
+            sys.exit(1)
+        if '<End of WFX File>' not in open(wfx_path, 'r', encoding='utf-8').read():
+            sys.stderr.write('ERROR: incomplete WFX %s\n' % wfx_name)
+            sys.exit(1)
+        parsed = parse_expanded_wfx_relativistic(wfx_path)
+        if int(parsed['n_elec']) != 4:
+            sys.stderr.write('ERROR: %s expected n_elec=4, got %s\n' % (wfx_name, parsed['n_elec']))
+            sys.exit(1)
+        rho = evaluate_wfx_relativistic_fields(parsed, parsed['nuc_coords'])['psi_dag_psi']
+        if float(np.min(rho)) <= 2.5 or abs(float(rho[0]) - float(rho[1])) >= 1.0e-6:
+            sys.stderr.write('ERROR: %s unexpected He2 density %r\n' % (wfx_name, rho.tolist()))
+            sys.exit(1)
+
+    for wfx_name in ('restart_open_h2p.wfx', 'fortran_h2p.wfx'):
+        wfx_path = os.path.join(test.work_dir, wfx_name)
+        if not os.path.isfile(wfx_path):
+            sys.stderr.write('ERROR: missing %s\n' % wfx_name)
+            sys.exit(1)
+        if '<End of WFX File>' not in open(wfx_path, 'r', encoding='utf-8').read():
+            sys.stderr.write('ERROR: incomplete WFX %s\n' % wfx_name)
+            sys.exit(1)
+        parsed = parse_expanded_wfx_relativistic(wfx_path)
+        if int(parsed['n_elec']) != 1:
+            sys.stderr.write('ERROR: %s expected n_elec=1, got %s\n' % (wfx_name, parsed['n_elec']))
+            sys.exit(1)
+        coords = parsed['nuc_coords']
+        idx_neg = int(np.argmin(coords[:, 2]))
+        idx_pos = int(np.argmax(coords[:, 2]))
+        rho = evaluate_wfx_relativistic_fields(parsed, coords)['psi_dag_psi']
+        if float(rho[idx_neg]) >= 1.0e-12 or float(rho[idx_pos]) <= 0.25:
+            sys.stderr.write(
+                'ERROR: %s unexpected H2+ restart density rho(H1)=%r rho(H2)=%r\n'
+                % (wfx_name, float(rho[idx_neg]), float(rho[idx_pos]))
+            )
+            sys.exit(1)
+
+sys.exit(test.return_code)

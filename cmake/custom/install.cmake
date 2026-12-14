@@ -7,7 +7,19 @@ file(COPY ${PROJECT_SOURCE_DIR}/utils/DIRACschema.txt    DESTINATION ${PROJECT_B
 file(COPY ${PROJECT_SOURCE_DIR}/utils/dirac_data.py      DESTINATION ${PROJECT_BINARY_DIR})
 file(COPY ${PROJECT_SOURCE_DIR}/utils/process_schema.py  DESTINATION ${PROJECT_BINARY_DIR})
 file(COPY ${PROJECT_SOURCE_DIR}/utils/merge_amf.py       DESTINATION ${PROJECT_BINARY_DIR})
+file(COPY ${PROJECT_SOURCE_DIR}/utils/dirac_to_expanded_wfx.py DESTINATION ${PROJECT_BINARY_DIR})
+file(COPY ${PROJECT_SOURCE_DIR}/utils/periodic_table.py  DESTINATION ${PROJECT_BINARY_DIR})
 message(STATUS "Copied data schema and python utilities into the build directory")
+
+add_custom_target(sync_wfx_and_schema_to_build ALL
+    COMMAND ${CMAKE_COMMAND} -E copy_if_different
+        ${PROJECT_SOURCE_DIR}/utils/DIRACschema.txt
+        ${PROJECT_BINARY_DIR}/DIRACschema.txt
+    COMMAND ${CMAKE_COMMAND} -E copy_if_different
+        ${PROJECT_SOURCE_DIR}/utils/dirac_to_expanded_wfx.py
+        ${PROJECT_BINARY_DIR}/dirac_to_expanded_wfx.py
+    COMMENT "Syncing DIRACschema.txt and dirac_to_expanded_wfx.py to build directory"
+)
 
 foreach(
     EXECUTABLE

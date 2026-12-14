@@ -1,6 +1,7 @@
 include_directories(
    ${PROJECT_SOURCE_DIR}/src/include
    ${PROJECT_SOURCE_DIR}/src/prp  # local include files
+   ${PROJECT_BINARY_DIR}          # aim_config.h
   )
 
 if (ENABLE_64BIT_INTEGERS AND ${CMAKE_SYSTEM_NAME} STREQUAL "AIX" AND CMAKE_Fortran_COMPILER_ID MATCHES XL)
@@ -44,7 +45,10 @@ set(FREE_PRP_FORTRAN_SOURCES
    pamxqr.F90 
    dirac_rsp_utils.F90
    dirac_conmat_lao_utils.F90
+   pga_wfx_export.F90
 )
+
+set(PRP_C_SOURCES)
 
 if(CMAKE_Fortran_COMPILER_ID MATCHES XL)
     set_source_files_properties(${FREE_PRP_FORTRAN_SOURCES}  PROPERTIES COMPILE_FLAGS "-qfree=f90")
@@ -65,6 +69,7 @@ add_library(
     STATIC
     ${FREE_PRP_FORTRAN_SOURCES}
     ${FIXED_PRP_FORTRAN_SOURCES}
+    ${PRP_C_SOURCES}
 )
 
 # deal with intermodule dependencies

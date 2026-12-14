@@ -11,7 +11,7 @@ logical function krci_gascip_export_requested()
   character(len=32) :: env_value
   integer :: env_length, env_status
 
-  krci_gascip_export_requested = .false.
+  krci_gascip_export_requested = dowfx .or. doaim
   env_value = ' '
   call get_environment_variable('DIRAC_PGA_EXPORT_KRCI_1RDM', env_value, &
        env_length, env_status)

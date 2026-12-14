@@ -1720,7 +1720,7 @@ C
       ENV_STATUS = 1
       CALL GET_ENVIRONMENT_VARIABLE('DIRAC_PGA_EXPORT_MP2_1RDM',
      &     ENV_VALUE,ENV_LEN,ENV_STATUS)
-      SAVE_RDM = (ENV_STATUS .EQ. 0 .AND.
+      SAVE_RDM = DOWFX .OR. (ENV_STATUS .EQ. 0 .AND.
      &     TRIM(ENV_VALUE) .EQ. '1')
       IF (.NOT. SAVE_RDM) RETURN
       IF (.NOT. MH5_IS_AVAILABLE()) RETURN
@@ -1928,8 +1928,8 @@ C&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&
 
       call get_environment_variable('DIRAC_PGA_EXPORT_CCSDG_1RDM',
      &                              ENV_VALUE,status=ENV_STATUS)
-      CCSDG_WFX_REQUESTED=MH5_IS_AVAILABLE() .and.
-     &     (ENV_STATUS.eq.0 .and. trim(ENV_VALUE).eq.'1')
+      CCSDG_WFX_REQUESTED=MH5_IS_AVAILABLE() .and. (DOWFX .or.
+     &     (ENV_STATUS.eq.0 .and. trim(ENV_VALUE).eq.'1'))
       END
 C&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&
       SUBROUTINE STORE_CCSDG_RDM(DMO,NOZG,LAMBDA_CONV,LAMBDA_RMS,

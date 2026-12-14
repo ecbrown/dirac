@@ -2040,6 +2040,7 @@ dvmolf_states, dvmolf_avg, pvmolf_avg, pvmolf_states, zeeman_act_re, zeeman_act_
     real(8) :: kry_rhs_1(1, 1)
     integer :: krylov_thresh, max_ndetq_sa, ios_env
     logical :: use_krylov
+    logical, external :: pga_aim_requested
     character(len=64) :: env_kry
 
     integer, allocatable :: kp_to_iorb(:), iorb_to_kp(:), kp_ifsym(:), kp_class(:), kp_igas(:)
@@ -2215,7 +2216,7 @@ dvmolf_states, dvmolf_avg, pvmolf_avg, pvmolf_states, zeeman_act_re, zeeman_act_
     end do
     write(lupri, '(A,I6)') '  * Non-redundant quaternion orbital rotations (e-e + e-p): ', nzxoptq
 
-    pga_export_2rdm = .false.
+    pga_export_2rdm = (pga_aim_requested() .and. nasht <= 20)
     env_val = ' '
     call get_environment_variable('DIRAC_PGA_EXPORT_2RDM', env_val, env_len, env_stat)
     if (env_stat == 0 .and. env_len >= 1) then

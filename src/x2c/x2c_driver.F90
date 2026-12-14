@@ -445,6 +445,12 @@ contains
       close(x2c_famfi,status="delete")
 
 !     ----------------------------------------------------------------------------------------
+!     Save pre-X2C 4c Small-component AO basis and exact 4c SO->C1 picture-change map onto
+!     CHECKPOINT.h5 so PGA-WFX-2.0 can evaluate exact 4c picture-change densities!
+!     ----------------------------------------------------------------------------------------
+      call pga_save_x2c_pct_checkpoint(x2c_funit, nr_fsym, nr_quat, nr_ao_all, nr_ao_l)
+
+!     ----------------------------------------------------------------------------------------
 !     step 6: renew dimensions on common blocks, i.e. "remove" references to positronic shells
 !     ----------------------------------------------------------------------------------------
       call renew_x2c_cb_orb_shell_dim(final_ham_lvl_x2c)

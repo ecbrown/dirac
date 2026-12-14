@@ -1,0 +1,60 @@
+#!/usr/bin/env python
+
+# H2+ with distant protons and unequal basis sets: the bare-nucleus start selects the lower 6-31G state on H2.
+# The nuclear frame is inversion symmetric and the density near the centroid is zero. In-memory .AIM must integrate
+# both atoms; copying one to the other by symmetry would give N = 1 on each and two electrons in total.
+#
+# Only Z / Total energy and the native Fortran WFX export marker + real-space WFX density are checked.
+# DIRAC itself no longer runs in-memory AIM; .AIM enables .WFX export for standalone libaim analysis.
+
+import os
+import sys
+
+here = os.path.dirname(os.path.abspath(__file__))
+sys.path.append(os.path.join(here, '..'))
+sys.path.append(os.path.join(here, '..', '..', 'utils'))
+from runtest_dirac import Filter, TestRun
+
+test = TestRun(__file__, sys.argv)
+
+f = Filter()
+f.add(from_string = 'Total energy                             :',
+      num_lines = 1,
+      abs_tolerance = 1.0e-6)
+f.add(from_string = 'PGA-WFX-2.0 native Fortran file written to DIRAC.wfx',
+      num_lines = 1)
+
+test.run(['h2p.inp'], ['h2p.mol'], f, args='--get="DIRAC.wfx=fortran.wfx"')
+
+if not test.skip_run:
+    import numpy as np
+    from dirac_to_expanded_wfx import (
+        evaluate_wfx_relativistic_fields,
+        parse_expanded_wfx_relativistic,
+    )
+
+    for wfx_name in ('h2p.wfx', 'fortran.wfx'):
+        wfx_path = os.path.join(test.work_dir, wfx_name)
+        if not os.path.isfile(wfx_path):
+            sys.stderr.write('ERROR: missing %s\n' % wfx_name)
+            sys.exit(1)
+        txt = open(wfx_path, 'r', encoding='utf-8').read()
+        if '<End of WFX File>' not in txt:
+            sys.stderr.write('ERROR: incomplete WFX %s\n' % wfx_name)
+            sys.exit(1)
+        parsed = parse_expanded_wfx_relativistic(wfx_path)
+        if int(parsed['n_elec']) != 1:
+            sys.stderr.write('ERROR: %s expected n_elec=1, got %s\n' % (wfx_name, parsed['n_elec']))
+            sys.exit(1)
+        coords = parsed['nuc_coords']
+        idx_neg = int(np.argmin(coords[:, 2]))
+        idx_pos = int(np.argmax(coords[:, 2]))
+        rho = evaluate_wfx_relativistic_fields(parsed, coords)['psi_dag_psi']
+        if float(rho[idx_neg]) >= 1.0e-12 or float(rho[idx_pos]) <= 0.25:
+            sys.stderr.write(
+                'ERROR: %s unexpected asymmetric density rho(H1)=%r rho(H2)=%r\n'
+                % (wfx_name, float(rho[idx_neg]), float(rho[idx_pos]))
+            )
+            sys.exit(1)
+
+sys.exit(test.return_code)

@@ -45,8 +45,9 @@
 
 #include "implicit.h"
 #include "priunit.h"
+#include "aim_config.h"
       PARAMETER(D0=0.0D0,D1=1.0D0)
-      PARAMETER (NDIR = 11, NTABLE = 45)
+      PARAMETER (NDIR = 11, NTABLE = 46)
 #include "maxorb.h"
 #include "mxcent.h"
 #include "dcbham.h"
@@ -95,8 +96,8 @@
      &             '.BZLAO ','.EFFDEN','.EFFDE2','.SHIEL2',             &
 !                    41        42        43        44
      &             '.RDCCDM','.PVCSR ','.HDF5IO','.PVCEFG',             &
-!                    45
-     &             'xXXXXXX' /
+!                    45        46
+     &             '.WFX   ','.AIM   ' /
 !
       CALL QENTER('PRPINP')
 #include "memint.h"
@@ -110,6 +111,9 @@
 !     support is stable for all functionality related to ccsd, such as
 !     mp2fnos
       HDF5IO       = .FALSE.
+      DOWFX        = .FALSE.
+      DOAIM      = .FALSE.
+      CALL PGA_SET_AIM_LARGE_ONLY(.FALSE.)
       DOESR        = .FALSE.
       DOXLR        = .FALSE.
       DOXPP        = .FALSE.
@@ -216,7 +220,7 @@
      &                117,118,119,120,121,122,123,124,                  &
      &                125,126,127,128,129,130,131,132,                  &
      &                133,134,135,136,137,138,139,140,                  &
-     &                141,142,143,144), I
+     &                141,142,143,144,145,146), I
             END IF
   99    CONTINUE
             IF (WORD .EQ. '.OPTION') THEN
@@ -502,7 +506,24 @@
             IF(NBSYM .GT. 1) CALL QUIT('.PVCEFG only for C1 symmetry')
             GOTO 100
   145    CONTINUE
-!&&&& xXXXXXX
+!&&&& .WFX - PGA-WFX-2.0 Expanded Wavefunction export
+#ifdef ENABLE_AIM_WFX
+            DOWFX = .TRUE.
+#else
+            CALL QUIT('*** ERROR in PRPINP *** ' //                     &
+     &           '.WFX requested but DIRAC built with ENABLE_AIM_WFX=OFF')
+#endif
+            GOTO 100
+  146    CONTINUE
+!&&&& .AIM [FULL|J0|LARGE] - AIM wavefunction export
+            DOAIM = .FALSE.
+#ifdef ENABLE_AIM_WFX
+            DOWFX   = .TRUE.
+#else
+            CALL QUIT('*** ERROR in PRPINP *** ' //                     &
+     &           '.AIM requested but DIRAC built with ENABLE_AIM_WFX=OFF')
+#endif
+            CALL PGA_PARSE_AIM_INPUT(LUCMD, LUPRI)
             GOTO 100
 !
       ELSE IF (PROMPT .EQ. '*') THEN
@@ -712,6 +733,7 @@
 !***********************************************************************
 #include "implicit.h"
 #include "priunit.h"
+#include "aim_config.h"
       PARAMETER(D1 = 1.0D0)
 #include "maxorb.h"
 #include "mxcent.h"
@@ -1024,6 +1046,7 @@
 !***********************************************************************
 #include "implicit.h"
 #include "priunit.h"
+#include "aim_config.h"
 #include "dcbgen.h"
       CHARACTER*7 WORD
 !
@@ -1428,6 +1451,7 @@
 !***********************************************************************
 #include "implicit.h"
 #include "priunit.h"
+#include "aim_config.h"
       INTEGER   IPTYP, NPCOMP, INDXPR, ISYXPR, ITRXPR, IPRINT
       CHARACTER PNAME*16, PLABEL(NPCOMP)*8
       REAL*8    PFAC(NPCOMP)
@@ -1527,6 +1551,7 @@
 !***********************************************************************
 #include "implicit.h"
 #include "priunit.h"
+#include "aim_config.h"
       CHARACTER PNAME*16, PLABEL(NPCOMP)*8
       DIMENSION PFAC(NPCOMP)
 !
@@ -1778,6 +1803,7 @@
 !***********************************************************************
 #include "implicit.h"
 #include "priunit.h"
+#include "aim_config.h"
       CHARACTER PLABEL*8, PCOMB*4,CLASLB*7
 !
 ! Used from common blocks:
@@ -1886,6 +1912,7 @@
 !&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&
 #include "implicit.h"
 #include "priunit.h"
+#include "aim_config.h"
       CHARACTER LABINT*8,CLASLB*7
 
       CALL QENTER('GETCLS')
@@ -2257,6 +2284,7 @@
       use memory_allocator
 #include "implicit.h"
 #include "priunit.h"
+#include "aim_config.h"
 !
 #include "mxcent.h"
 #include "maxaqn.h"
@@ -2483,6 +2511,7 @@
 !CCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCC
 #include "implicit.h"
 #include "priunit.h"
+#include "aim_config.h"
 !
 #include "maxorb.h"
 #include "mxcent.h"
@@ -2650,6 +2679,7 @@
 !***********************************************************************
 #include "implicit.h"
 #include "priunit.h"
+#include "aim_config.h"
       PARAMETER (D0 = 0.0D0)
 !
 #include "dcbxpr.h"
@@ -2835,6 +2865,7 @@
 !***********************************************************************
 #include "implicit.h"
 #include "priunit.h"
+#include "aim_config.h"
       CHARACTER OP1KEY*(*) ! MI: instead of previous OP1KEY*6; fix for gfortran 4.9
       DIMENSION IPR1OP(MAX1OP)
 !
@@ -2908,6 +2939,7 @@
 !***********************************************************************
 #include "implicit.h"
 #include "priunit.h"
+#include "aim_config.h"
 !
 #include "dcbxpr.h"
 #include "dgroup.h"
@@ -2991,6 +3023,7 @@
 !***********************************************************************
 #include "implicit.h"
 #include "priunit.h"
+#include "aim_config.h"
       PARAMETER(D1 = 1.0D0,D0=0.0D0)
 #include "maxorb.h"
 #include "mxcent.h"

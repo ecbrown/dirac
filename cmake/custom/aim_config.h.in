@@ -1,0 +1,6 @@
+#ifndef DIRAC_AIM_CONFIG_H
+#define DIRAC_AIM_CONFIG_H
+
+#cmakedefine ENABLE_AIM_WFX
+
+#endif

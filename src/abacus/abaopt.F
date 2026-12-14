@@ -1902,6 +1902,11 @@ C     Single point energy is calculated if requested.
 C
          IF (DOSPE) CALL SPNRGY(GEINFO,EXHER,EXSIR,EXABA)
 
+#ifdef PRG_DIRAC
+C        Save the converged orbitals and expanded basis for WFX export.
+C        Optimization bypasses the checkpoint sync in PAMDRV.
+         CALL PGA_SYNC_C1_CHECKPOINT()
+#endif
 C
 C     Final results are printed, partially through PRI_GEOINF.
 C

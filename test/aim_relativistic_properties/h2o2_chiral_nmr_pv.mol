@@ -1,0 +1,13 @@
+INTGRL
+Chiral H2O2 (C1) NMR London + GAUGEO + nonzero EPV + finite nuclei + LR + WFX
+STO-3G
+C   2    0
+        8.    2
+O1      1.3800000000         0.0000000000         0.0000000000
+O2     -1.3800000000         0.0000000000         0.0000000000
+LARGE BASIS STO-3G
+        1.    2
+H1      1.6500000000         1.2500000000         1.2000000000
+H2     -1.6500000000        -1.2500000000         1.2000000000
+LARGE BASIS STO-3G
+FINISH
