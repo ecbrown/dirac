@@ -315,6 +315,13 @@ C
          call fde_export_to_file(wf)
       END IF
 
+#ifdef ENABLE_AIM_DIRECT
+      IF (DOAIM) THEN
+         CALL TITLER('In-Memory AIM and 3D Punctured-Maxwell IQA',
+     &               '*',118)
+         CALL PGA_RUN_AIM(WF)
+      END IF
+#endif
 #if defined(ENABLE_AIM_WFX) || defined(ENABLE_AIM_HDF5)
       IF (DOWFX .OR. DOAIM) THEN
          CALL TITLER('Output PGA-WFX-2.0 Expanded Wavefunction','*',118)

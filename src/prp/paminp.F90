@@ -516,12 +516,19 @@
             GOTO 100
   146    CONTINUE
 !&&&& .AIM [FULL|J0|LARGE] - AIM wavefunction export
+#ifdef ENABLE_AIM_DIRECT
+            DOAIM = .TRUE.
+#ifdef ENABLE_AIM_WFX
+            DOWFX   = .TRUE.
+#else
+            DOWFX   = .FALSE.
+#endif
+#elif defined(ENABLE_AIM_WFX) || defined(ENABLE_AIM_HDF5)
             DOAIM = .FALSE.
-#if defined(ENABLE_AIM_WFX) || defined(ENABLE_AIM_HDF5)
             DOWFX   = .TRUE.
 #else
             CALL QUIT('*** ERROR in PRPINP *** ' //                     &
-     &           '.AIM requested without ENABLE_AIM_WFX or ENABLE_AIM_H5')
+     &           '.AIM requested without ENABLE_AIM_WFX, ENABLE_AIM_H5, or ENABLE_AIM_DIRECT')
 #endif
             CALL PGA_PARSE_AIM_INPUT(LUCMD, LUPRI)
             GOTO 100
