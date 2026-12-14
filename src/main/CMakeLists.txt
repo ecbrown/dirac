@@ -28,6 +28,10 @@ if(ENABLE_RUNTIMECHECK)
     set_source_files_properties(${FIXED_MAIN_FORTRAN_SOURCES} PROPERTIES COMPILE_FLAGS ${CMAKE_Fortran_FLAGS_runtimecheck})
 endif()
 
+if(ENABLE_NEO)
+    list(APPEND FREE_MAIN_FORTRAN_SOURCES ${PROJECT_SOURCE_DIR}/src/neo/neo_checkpoint.F90)
+endif()
+
 add_library(
     dirac_main
     STATIC

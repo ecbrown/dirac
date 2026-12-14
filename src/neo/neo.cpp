@@ -1,0 +1,614 @@
+// Copyright (C) 2026 Eric Brown
+// Finite-basis nuclear-electronic Hartree-Fock with distinguishable quantum nuclei.
+// libcint supplies analytic Coulomb integrals in the spinor basis for both species.
+#include <Eigen/Eigenvalues>
+extern "C" {
+#include <cint_funcs.h>
+}
+#include <algorithm>
+#include <cctype>
+#include <cmath>
+#include <complex>
+#include <cstdint>
+#include <fstream>
+#include <iomanip>
+#include <iostream>
+#include <limits>
+#include <sstream>
+#include <stdexcept>
+#include <string>
+#include <vector>
+
+namespace {
+using Complex = std::complex<double>;
+using Matrix = Eigen::MatrixXcd;
+using std::vector;
+
+void require(bool condition, const std::string &what) {
+    if (!condition)
+        throw std::runtime_error(what);
+}
+
+struct Shell {
+    int atom, l;
+    vector<double> exps, coeffs;
+};
+struct Molecule {
+    vector<double> charges;
+    vector<Eigen::Vector3d> xyz;
+    vector<Shell> shells;
+};
+struct Nucleus {
+    int center;
+    double mass;
+    vector<Shell> shells;
+};
+struct Config {
+    bool direct = false, cartesian = false;
+    std::string mode;
+    vector<Nucleus> nuclei;
+    bool quantum(int center) const {
+        for (const auto &a : nuclei)
+            if (a.center == center)
+                return true;
+        return false;
+    }
+};
+std::string trim(const std::string &s) {
+    const auto a = s.find_first_not_of(" \t\r");
+    return a == std::string::npos ? "" : s.substr(a, s.find_last_not_of(" \t\r") - a + 1);
+}
+std::string next_line(std::istream &s) {
+    std::string line;
+    while (std::getline(s, line)) {
+        line = trim(line.substr(0, line.find_first_of("!#")));
+        if (!line.empty())
+            return line;
+    }
+    throw std::runtime_error("unexpected end of input");
+}
+template <class... T> void read_values(const std::string &line, T &...values) {
+    std::istringstream in(line);
+    require(static_cast<bool>((in >> ... >> values)), "invalid values: " + line);
+    std::string extra;
+    require(!(in >> extra), "unexpected values: " + line);
+}
+Config read_config() {
+    Config cfg;
+    std::ifstream in("DIRAC.INP");
+    std::string line;
+    bool found = false;
+    while (std::getline(in, line)) {
+        line = trim(line.substr(0, line.find_first_of("!#")));
+        std::transform(line.begin(), line.end(), line.begin(),
+                       [](unsigned char c) { return std::toupper(c); });
+        if (line == "**NEO") {
+            found = true;
+            break;
+        }
+    }
+    require(found, "missing **NEO section");
+    while (in.peek() != std::istream::traits_type::eof()) {
+        line = next_line(in);
+        std::transform(line.begin(), line.end(), line.begin(),
+                       [](unsigned char c) { return std::toupper(c); });
+        if (line[0] == '*')
+            break;
+        if (line == ".DIRECT") {
+            cfg.direct = true;
+        } else if (line == ".CARTNUC") {
+            cfg.cartesian = true;
+        } else if (line == ".MODE") {
+            cfg.mode = next_line(in);
+            std::transform(cfg.mode.begin(), cfg.mode.end(), cfg.mode.begin(),
+                           [](unsigned char c) { return std::toupper(c); });
+        } else if (line == ".QUANTUM") {
+            int center;
+            double mass;
+            read_values(next_line(in), center, mass);
+            require(center > 0 && std::isfinite(mass) && mass > 0,
+                    "invalid quantum center or mass");
+            require(!cfg.quantum(center - 1), "duplicate quantum center");
+            cfg.nuclei.push_back({center - 1, mass, {}});
+        } else if (line == ".SHELL") {
+            int l;
+            double exponent;
+            read_values(next_line(in), l, exponent);
+            require(l >= 0 && l <= 6 && std::isfinite(exponent) && exponent > 0,
+                    "invalid proton shell");
+            require(!cfg.nuclei.empty(), "place .QUANTUM before .SHELL");
+            cfg.nuclei.back().shells.push_back(
+                {cfg.nuclei.back().center, l, {exponent}, {CINTgto_norm(l, exponent)}});
+        } else
+            throw std::runtime_error("unknown NEO keyword: " + line);
+    }
+    require(cfg.mode.empty() || cfg.mode == "LL" || cfg.mode == "X2C" || cfg.mode == "4C",
+            "choose .MODE LL, X2C or 4C");
+    require(!cfg.nuclei.empty(), "specify at least one .QUANTUM");
+    for (const auto &a : cfg.nuclei)
+        require(!a.shells.empty(), "quantum center lacks basis shells");
+    return cfg;
+}
+Molecule read_basis() {
+    Molecule mol;
+    std::ifstream in("interface_ao");
+    require(bool(in), "missing DIRAC interface_ao");
+    std::string line;
+    int centers = 0;
+    while (std::getline(in, line)) {
+        line = trim(line);
+        if (line == "nr_centers") {
+            read_values(next_line(in), centers);
+            require(centers > 0, "invalid center count");
+        } else if (line == "charges_and_coordinates") {
+            for (int i = 0; i < centers; ++i) {
+                double z;
+                Eigen::Vector3d r;
+                read_values(next_line(in), z, r[0], r[1], r[2]);
+                require(z == std::round(z) && z >= 0 && z <= 118 && r.allFinite(),
+                        "invalid charge or coordinates");
+                mol.charges.push_back(z);
+                mol.xyz.push_back(r);
+            }
+        } else if (line == "nr_primitive_exp") {
+            int n;
+            read_values(next_line(in), n);
+            require(n > 0, "invalid primitive count");
+            std::getline(in, line); // column headings
+            int prev = 0;
+            for (int p = 0; p < n; ++p) {
+                int center, id, l;
+                std::string ls;
+                double a, c;
+                read_values(next_line(in), center, ls, id, l, a, c);
+                if (ls == "S")
+                    continue;
+                require(ls == "L" && l >= 0 && l <= 6 && center > 0 && center <= centers &&
+                            std::isfinite(a) && a > 0 && std::isfinite(c),
+                        "invalid large-component primitive");
+                if (id != prev) {
+                    mol.shells.push_back({center - 1, l, {}, {}});
+                    prev = id;
+                }
+                require(!mol.shells.empty() && mol.shells.back().atom == center - 1 &&
+                            mol.shells.back().l == l,
+                        "inconsistent shell");
+                mol.shells.back().exps.push_back(a);
+                mol.shells.back().coeffs.push_back(c);
+            }
+        }
+    }
+    require(!mol.shells.empty() && mol.charges.size() == static_cast<size_t>(centers),
+            "incomplete DIRAC basis");
+    return mol;
+}
+
+struct Integrals {
+    vector<FINT> atm, bas;
+    vector<double> env;
+    FINT na, nb;
+    bool cartesian;
+    FINT append(const vector<double> &v) {
+        require(v.size() <= static_cast<size_t>(std::numeric_limits<FINT>::max()) - env.size(),
+                "libcint offset overflow");
+        FINT k = static_cast<FINT>(env.size());
+        env.insert(env.end(), v.begin(), v.end());
+        return k;
+    }
+    Integrals(const Molecule &mol, const Config &cfg)
+        : env(PTR_ENV_START, 0), cartesian(cfg.cartesian) {
+        require(mol.charges.size() < SHLS_MAX, "too many centers for libcint");
+        na = static_cast<FINT>(mol.charges.size());
+        size_t shells = mol.shells.size();
+        for (const auto &a : cfg.nuclei) {
+            require(a.shells.size() < SHLS_MAX && shells < SHLS_MAX - a.shells.size(),
+                    "too many shells for libcint");
+            shells += a.shells.size();
+        }
+        nb = static_cast<FINT>(shells);
+        atm.resize(static_cast<size_t>(na) * ATM_SLOTS);
+        for (int a = 0; a < na; ++a) {
+            FINT *p = &atm[a * ATM_SLOTS];
+            p[CHARGE_OF] = cfg.quantum(a) ? 0 : static_cast<int>(mol.charges[a]);
+            p[NUC_MOD_OF] = POINT_NUC;
+            auto &r = mol.xyz[a];
+            p[PTR_COORD] = append({r[0], r[1], r[2]});
+        }
+        vector<Shell> all = mol.shells;
+        for (const auto &a : cfg.nuclei)
+            all.insert(all.end(), a.shells.begin(), a.shells.end());
+        bas.resize(nb * BAS_SLOTS);
+        for (int s = 0; s < nb; ++s) {
+            auto &sh = all[s];
+            auto *p = &bas[s * BAS_SLOTS];
+            p[ATOM_OF] = sh.atom;
+            p[ANG_OF] = sh.l;
+            p[NCTR_OF] = 1;
+            require(sh.exps.size() <= NPRIM_MAX, "shell exceeds libcint primitive limit");
+            p[NPRIM_OF] = static_cast<FINT>(sh.exps.size());
+            p[PTR_EXP] = append(sh.exps);
+            p[PTR_COEFF] = append(sh.coeffs);
+        }
+    }
+    CINTIntegralFunction *kernel(CINTIntegralFunction *fn) const {
+        if (!cartesian)
+            return fn;
+        if (fn == int1e_kin_spinor)
+            return int1e_kin_cart;
+        if (fn == int1e_ovlp_spinor)
+            return int1e_ovlp_cart;
+        if (fn == int1e_nuc_spinor)
+            return int1e_nuc_cart;
+        require(fn == int2e_spinor, "unsupported Cartesian integral");
+        return int2e_cart;
+    }
+    int dimension(FINT sh) {
+        return cartesian ? 2 * CINTcgto_cart(sh, bas.data()) : CINTcgto_spinor(sh, bas.data());
+    }
+    void eval(CINTIntegralFunction *fn, FINT *slots, vector<Complex> &out) {
+        if (!cartesian) {
+            // libcint uses interleaved real/imaginary doubles for spinor integrals.
+            fn(reinterpret_cast<double *>(out.data()), nullptr, slots, atm.data(), na, bas.data(),
+               nb, env.data(), nullptr, nullptr);
+            return;
+        }
+        bool coulomb = fn == int2e_spinor;
+        vector<double> spatial(out.size() / (coulomb ? 16 : 4));
+        kernel(fn)(spatial.data(), nullptr, slots, atm.data(), na, bas.data(), nb, env.data(),
+                   nullptr, nullptr);
+        // A scalar operator preserves each particle's spin. Within each spatial
+        // AO the two Cartesian spin orbitals are ordered alpha then beta.
+        int n[4] = {dimension(slots[0]) / 2, dimension(slots[1]) / 2, 1, 1};
+        if (coulomb) {
+            n[2] = dimension(slots[2]) / 2;
+            n[3] = dimension(slots[3]) / 2;
+        }
+        size_t p = 0;
+        for (int l = 0; l < n[3]; ++l)
+            for (int k = 0; k < n[2]; ++k)
+                for (int j = 0; j < n[1]; ++j)
+                    for (int i = 0; i < n[0]; ++i, ++p)
+                        for (int t = 0; t <= int(coulomb); ++t)
+                            for (int u = 0; u < 2; ++u) {
+                                size_t right = (2 * k + t) + size_t(2 * n[2]) * (2 * l + t);
+                                size_t index =
+                                    2 * i + u + size_t(2 * n[0]) * (2 * j + u + 2 * n[1] * right);
+                                out[index] = spatial[p];
+                            }
+    }
+};
+struct Block {
+    FINT shell;
+    int start, n;
+    bool small;
+};
+struct Species {
+    vector<Block> blocks;
+    int n = 0, large = 0, occ = 0;
+    double charge = 0, mass = 0;
+    Matrix s, h, x, positive;
+};
+Species make_species(Integrals &ints, int begin, int end, double charge, double mass, int occ,
+                     bool relat, double light, long double &available) {
+    Species sp;
+    sp.charge = charge;
+    sp.mass = mass;
+    sp.occ = occ;
+    for (int comp = 0; comp <= (relat ? 1 : 0); ++comp) {
+        for (int shell = begin; shell < end; ++shell) {
+            int n = ints.dimension(shell);
+            require(n > 0 && n <= std::numeric_limits<int>::max() - sp.n,
+                    "invalid spinor AO dimension");
+            sp.blocks.push_back({shell, sp.n, n, comp != 0});
+            sp.n += n;
+        }
+        if (comp == 0)
+            sp.large = sp.n;
+    }
+    require(occ > 0 && occ <= sp.large, "occupation exceeds basis dimension");
+    require(static_cast<size_t>(sp.n) <=
+                static_cast<size_t>(std::numeric_limits<int>::max()) / sp.n,
+            "density matrix exceeds checkpoint dimension limit");
+    // Reserve dense matrices, eigensolver temporaries and the packed checkpoint
+    // before permitting the integral cache to use the remaining DIRAC workspace.
+    available -= 24.L * sizeof(Complex) * sp.n * sp.n;
+    require(available > 0, "insufficient DIRAC workspace for NEO density matrices");
+    sp.s = Matrix::Zero(sp.n, sp.n);
+    sp.h = sp.s;
+    double scale = 1 / (2 * mass * light);
+    for (auto &a : sp.blocks)
+        for (auto &b : sp.blocks) {
+            int n = a.n * b.n;
+            vector<Complex> v(n), t(n), s(n);
+            FINT ids[] = {a.shell, b.shell};
+            if (a.small != b.small) {
+                ints.eval(int1e_spsp_spinor, ids, t);
+                for (auto &e : t)
+                    e /= 2 * mass;
+            } else if (!a.small) {
+                ints.eval(int1e_ovlp_spinor, ids, s);
+                ints.eval(int1e_nuc_spinor, ids, v);
+                if (!relat) {
+                    ints.eval(int1e_kin_spinor, ids, t);
+                    for (auto &e : t)
+                        e /= mass;
+                }
+            } else {
+                ints.eval(int1e_spsp_spinor, ids, s);
+                ints.eval(int1e_spnucsp_spinor, ids, v);
+                for (int i = 0; i < n; ++i) {
+                    s[i] *= scale * scale;
+                    v[i] *= scale * scale;
+                    t[i] = -2 * mass * light * light * s[i];
+                }
+            }
+            for (int j = 0; j < b.n; ++j)
+                for (int i = 0; i < a.n; ++i) {
+                    int k = i + j * a.n;
+                    sp.s(a.start + i, b.start + j) = s[k];
+                    sp.h(a.start + i, b.start + j) = t[k] - charge * v[k];
+                }
+        }
+    // Normalize each AO before testing the overlap condition, including RKB small components.
+    require((sp.s.diagonal().real().array() > 0).all(), "nonpositive AO norm");
+    Matrix d = sp.s.diagonal().real().array().rsqrt().matrix().asDiagonal();
+    Eigen::SelfAdjointEigenSolver<Matrix> se(d * sp.s * d);
+    require(se.info() == Eigen::Success &&
+                se.eigenvalues().minCoeff() > 1e-12 * se.eigenvalues().maxCoeff(),
+            "singular overlap matrix");
+    sp.x = d * se.eigenvectors() * se.eigenvalues().array().rsqrt().matrix().asDiagonal();
+    return sp;
+}
+
+Matrix density(const Species &sp, const Matrix &f, bool four) {
+    const Matrix &x = sp.positive.cols() ? sp.positive : sp.x;
+    Eigen::SelfAdjointEigenSolver<Matrix> eig(x.adjoint() * f * x);
+    require(eig.info() == Eigen::Success, "Fock diagonalization failed");
+    int first = four ? sp.large : 0;
+    int filled = sp.occ == 1 ? 2 : sp.occ;
+    Matrix c = x * eig.eigenvectors().middleCols(first, filled);
+    // A one-particle Kramers pair has identical time-even charge density.
+    return (static_cast<double>(sp.occ) / filled) * (c * c.adjoint());
+}
+struct Quartet {
+    Block a, b, c, d;
+    vector<Complex> eri;
+};
+template <typename Visit>
+void repulsion(Integrals &ints, const Species &s, const Species &t, double light,
+               long double workspace, Visit visit) {
+    for (auto &a : s.blocks)
+        for (auto &b : s.blocks)
+            if (a.small == b.small)
+                for (auto &c : t.blocks)
+                    for (auto &d : t.blocks)
+                        if (c.small == d.small) {
+                            bool swap = !a.small && c.small;
+                            auto &i = swap ? c : a, &j = swap ? d : b, &k = swap ? a : c,
+                                 &l = swap ? b : d;
+                            FINT ids[] = {i.shell, j.shell, k.shell, l.shell};
+                            CINTIntegralFunction *fn =
+                                i.small ? (k.small ? int2e_spsp1spsp2_spinor : int2e_spsp1_spinor)
+                                        : int2e_spinor;
+                            size_t count = static_cast<size_t>(i.n) * j.n * k.n * l.n;
+                            auto scratch = ints.kernel(fn)(nullptr, nullptr, ids, ints.atm.data(),
+                                                           ints.na, ints.bas.data(), ints.nb,
+                                                           ints.env.data(), nullptr, nullptr);
+                            require(scratch >= 0 &&
+                                        ((2.L * sizeof(Complex) +
+                                          (ints.cartesian ? sizeof(double) / 16.L : 0.L)) *
+                                             count +
+                                         sizeof(double) * static_cast<long double>(scratch)) <=
+                                            workspace,
+                                    "insufficient DIRAC workspace for a NEO shell quartet");
+                            vector<Complex> raw(count), v(count);
+                            ints.eval(fn, ids, raw);
+                            double scale = s.charge * t.charge;
+                            if (a.small)
+                                scale /= 4 * s.mass * s.mass * light * light;
+                            if (c.small)
+                                scale /= 4 * t.mass * t.mass * light * light;
+                            size_t nleft = static_cast<size_t>(a.n) * b.n,
+                                   nright = static_cast<size_t>(c.n) * d.n;
+                            for (size_t r = 0; r < nright; ++r)
+                                for (size_t p = 0; p < nleft; ++p)
+                                    v[p + nleft * r] =
+                                        scale * raw[swap ? r + nright * p : p + nleft * r];
+                            visit(Quartet{a, b, c, d, std::move(v)});
+                        }
+}
+void contract(const Quartet &v, const Matrix &p, const Matrix &q, Matrix &f, Matrix &g, bool same) {
+    size_t n = 0;
+    for (int l = v.d.start; l < v.d.start + v.d.n; ++l)
+        for (int k = v.c.start; k < v.c.start + v.c.n; ++k)
+            for (int j = v.b.start; j < v.b.start + v.b.n; ++j)
+                for (int i = v.a.start; i < v.a.start + v.a.n; ++i, ++n) {
+                    Complex eri = v.eri[n];
+                    f(i, j) += eri * q(l, k);
+                    if (same)
+                        f(i, l) -= eri * p(j, k);
+                    else
+                        g(k, l) += eri * p(j, i);
+                }
+}
+double trace(const Matrix &p, const Matrix &h) { return (p * h).trace().real(); }
+extern "C" void dirac_neo_store(int, int, double, double, double, int, int, const int *,
+                                const int *, const int *, const double *, const double *, int,
+                                const int *, const int *, const int *, const int *, int,
+                                const double *, const double *, int, const double *, const double *,
+                                const double *, const double *);
+
+void checkpoint(const Config &cfg, const Molecule &mol, const vector<Species> &species,
+                const vector<Matrix> &density, double energy, double light, double residual,
+                int cycles) {
+    vector<int> dim, large, center, owner, shellcenter, angular, nprim;
+    vector<double> mass, charge, alpha, coef, pr, pi, sr, si;
+    for (size_t a = 0; a < species.size(); ++a) {
+        const auto &sp = species[a];
+        dim.push_back(sp.n);
+        large.push_back(sp.large);
+        center.push_back(a > 0 ? cfg.nuclei[a - 1].center + 1 : 0);
+        mass.push_back(sp.mass);
+        charge.push_back(sp.charge);
+        const auto &shells = a > 0 ? cfg.nuclei[a - 1].shells : mol.shells;
+        for (const auto &sh : shells) {
+            owner.push_back(static_cast<int>(a) + 1);
+            shellcenter.push_back(sh.atom + 1);
+            angular.push_back(sh.l);
+            nprim.push_back(sh.exps.size());
+            alpha.insert(alpha.end(), sh.exps.begin(), sh.exps.end());
+            coef.insert(coef.end(), sh.coeffs.begin(), sh.coeffs.end());
+        }
+        for (Eigen::Index i = 0; i < sp.s.size(); ++i) {
+            auto d = density[a].data()[i], s = sp.s.data()[i];
+            pr.push_back(d.real());
+            pi.push_back(d.imag());
+            sr.push_back(s.real());
+            si.push_back(s.imag());
+        }
+    }
+    for (auto n : {dim.size(), owner.size(), alpha.size(), pr.size()})
+        require(n <= std::numeric_limits<int>::max(), "checkpoint count exceeds C ABI");
+    dirac_neo_store(cfg.mode == "LL"    ? 1
+                    : cfg.mode == "X2C" ? 2
+                                        : 4,
+                    cfg.cartesian, energy, light, residual, cycles, dim.size(), dim.data(),
+                    large.data(), center.data(), mass.data(), charge.data(), owner.size(),
+                    owner.data(), shellcenter.data(), angular.data(), nprim.data(), alpha.size(),
+                    alpha.data(), coef.data(), pr.size(), pr.data(), pi.data(), sr.data(),
+                    si.data());
+}
+void solve(const Molecule &mol, const Config &cfg, int ne, double light, int64_t words) {
+    require(std::isfinite(light) && light > 0, "invalid speed of light");
+    for (const auto &a : cfg.nuclei)
+        require(a.center < static_cast<int>(mol.charges.size()) && mol.charges[a.center] == 1,
+                "NEO requires hydrogen isotope centers");
+    require(ne == 1 || (ne > 0 && ne % 2 == 0),
+            "open shells with more than one electron are unsupported");
+    long double available = static_cast<long double>(words) * sizeof(double);
+    if (cfg.cartesian) {
+        require(cfg.mode == "LL", "Cartesian nuclear shells require the LL electronic Hamiltonian");
+        for (const auto &s : mol.shells)
+            require(s.l <= 1, "Cartesian NEO requires an s/p electronic basis");
+    }
+    Integrals ints(mol, cfg);
+    bool four = cfg.mode == "4C", relat = cfg.mode != "LL";
+    Species el = make_species(ints, 0, mol.shells.size(), -1, 1, ne, relat, light, available);
+
+    if (cfg.mode == "X2C") {
+        // Frozen one-body positive spectral subspace. Transform every Coulomb operator
+        // with the same isometry by evaluating matrix elements in lifted spinors.
+        Eigen::SelfAdjointEigenSolver<Matrix> eig(el.x.adjoint() * el.h * el.x);
+        require(eig.info() == Eigen::Success, "X2C decoupling failed");
+        el.positive = el.x * eig.eigenvectors().rightCols(el.large);
+    }
+    vector<Species> species;
+    species.push_back(std::move(el));
+    int begin = mol.shells.size();
+    for (const auto &a : cfg.nuclei) {
+        int end = begin + a.shells.size();
+        species.push_back(make_species(ints, begin, end, 1, a.mass, 1, false, light, available));
+        begin = end;
+    }
+    struct Interaction {
+        size_t a, b;
+        vector<Quartet> quartets;
+    };
+    vector<Interaction> terms;
+    // Reserve half of the post-SCF workspace for transient shell integrals.
+    // Uncached interactions can always be formed one shell quartet at a time.
+    const long double workspace = available / 2;
+    long double cache = cfg.direct ? 0 : available - workspace;
+    for (size_t a = 0; a < species.size(); ++a)
+        for (size_t b = a; b < species.size(); ++b) {
+            if (a == b && species[a].occ == 1)
+                continue;
+            terms.push_back({a, b, {}});
+            const auto &s = species[a], &t = species[b];
+            auto pairs = [](const Species &p) { return static_cast<long double>(p.large) * p.n; };
+            auto shell_pairs = [](const Species &p) {
+                auto large = p.blocks.size() / (p.n == p.large ? 1 : 2);
+                return static_cast<long double>(large) * p.blocks.size();
+            };
+            auto nquartets = shell_pairs(s) * shell_pairs(t);
+            auto bytes = pairs(s) * pairs(t) * sizeof(Complex) + nquartets * (sizeof(Quartet) + 32);
+            if (bytes <= cache) {
+                auto &blocks = terms.back().quartets;
+                blocks.reserve(static_cast<size_t>(nquartets));
+                repulsion(ints, s, t, light, workspace,
+                          [&](Quartet v) { blocks.push_back(std::move(v)); });
+                cache -= bytes;
+            }
+        }
+    double classical = 0;
+    for (size_t i = 0; i < mol.xyz.size(); ++i)
+        for (size_t j = 0; j < i; ++j) {
+            if (mol.charges[i] == 0 || mol.charges[j] == 0 || cfg.quantum(i) || cfg.quantum(j))
+                continue;
+            double r = (mol.xyz[i] - mol.xyz[j]).norm();
+            require(r > 0, "coincident classical centers");
+            classical += mol.charges[i] * mol.charges[j] / r;
+        }
+    vector<Matrix> p;
+    for (const auto &sp : species)
+        p.push_back(density(sp, sp.h, four && sp.charge < 0));
+    double last = std::numeric_limits<double>::infinity();
+    for (int cycle = 0; cycle < 512; ++cycle) {
+        vector<Matrix> f, pnext;
+        for (const auto &sp : species)
+            f.push_back(sp.h);
+        for (const auto &term : terms) {
+            auto a = term.a, b = term.b;
+            auto apply = [&](const Quartet &q) { contract(q, p[a], p[b], f[a], f[b], a == b); };
+            if (term.quartets.empty())
+                repulsion(ints, species[a], species[b], light, workspace, apply);
+            else
+                for (const auto &q : term.quartets)
+                    apply(q);
+        }
+        double energy = classical, residual = 0.0, change = 0.0;
+        for (size_t a = 0; a < species.size(); ++a) {
+            const auto &sp = species[a];
+            const Matrix &x = sp.positive.cols() ? sp.positive : sp.x;
+            energy += 0.5 * trace(p[a], sp.h + f[a]);
+            residual = std::max(
+                residual, (x.adjoint() * (f[a] * p[a] * sp.s - sp.s * p[a] * f[a]) * x).norm());
+            pnext.push_back(density(sp, f[a], four && a == 0));
+            change =
+                std::max(change, (x.adjoint() * sp.s * (pnext.back() - p[a]) * sp.s * x).norm());
+        }
+        if (cycle > 0 && std::abs(energy - last) < 1e-11 && residual < 1e-8 && change < 1e-8) {
+            checkpoint(cfg, mol, species, p, energy, light, residual, cycle + 1);
+            std::cout << std::setprecision(15) << "NEO electronic Hamiltonian " << cfg.mode << "\n"
+                      << "NEO speed of light / au " << light << "\n"
+                      << "NEO electron Tr(P S) " << trace(p[0], species[0].s) << "\n";
+            for (size_t a = 1; a < species.size(); ++a)
+                std::cout << "NEO quantum center " << cfg.nuclei[a - 1].center + 1
+                          << " nuclear mass / me " << species[a].mass << " nuclear Tr(P S) "
+                          << trace(p[a], species[a].s) << "\n";
+            std::cout << "NEO maximum SCF residual " << residual << " cycles " << cycle + 1 << "\n"
+                      << "NEO total energy / hartree " << energy << "\n";
+            return;
+        }
+        last = energy;
+        for (size_t a = 0; a < p.size(); ++a)
+            p[a] = 0.5 * (p[a] + pnext[a]);
+    }
+    throw std::runtime_error("NEO SCF did not converge");
+}
+} // namespace
+
+extern "C" int dirac_neo_run(int ne, double light, int model, int64_t words) {
+    try {
+        auto cfg = read_config();
+        const std::string requested = model == 1 ? "LL" : model == 2 ? "X2C" : "4C";
+        if (cfg.mode.empty())
+            cfg.mode = requested;
+        require(cfg.mode == requested, "NEO mode conflicts with **HAMILTONIAN");
+        solve(read_basis(), cfg, ne, light, words);
+        return 0;
+    } catch (const std::exception &e) {
+        std::cerr << "DIRAC NEO: " << e.what() << "\n";
+        return 1;
+    }
+}

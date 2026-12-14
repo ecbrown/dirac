@@ -1,0 +1,86 @@
+:orphan:
+
+Nuclear-electronic Hartree-Fock
+===============================
+
+The optional **NEO** driver computes a time-reversal invariant electronic Slater
+determinant coupled self-consistently to a Hartree product of distinguishable
+hydrogen isotope orbitals. The basis centers are fixed in the laboratory frame.
+Each quantum nucleus has its own normalized orbital and mass. The number of
+electrons must be even for a closed shell, or one. The driver calculates
+single-point energies for isolated molecules at zero external field. Energies
+are in Hartree, distances in bohr, and masses in electron masses.
+
+Build with ``-DENABLE_NEO=ON``. CMake needs Eigen 3.3 or later and the spinor
+integrals in libcint (``Eigen3_DIR``, ``NEO_CINT_INCLUDE_DIR`` and
+``NEO_CINT_LIBRARY``). Run with the regular ``pam --inp=... --mol=...`` command.
+Use C1 symmetry, point nuclei (``**INTEGRALS .NUCMOD 1``), and the same nuclear
+charge model in the reference calculation. Electronic angular functions are
+spherical. Cartesian and spherical shells span the same space for s and p.
+
+Choose the electronic Hamiltonian under **HAMILTONIAN**:
+
+* ``.NONREL`` or ``.LEVY-LEBLOND`` gives nonrelativistic kinetic energy.
+* ``.X2C`` selects the positive spectral subspace of the one-particle Dirac
+  Hamiltonian in the potential of the classical nuclei. All interactions are
+  evaluated in its lifted spinors, including electronic exchange and the
+  Coulomb coupling to each quantum particle.
+* The four-component option uses the Dirac-Coulomb Fock matrix with restricted
+  kinetic balance. All LL and SS density pairings enter Coulomb and exchange.
+  At every iteration the electrons occupy roots in the positive-energy branch.
+
+The quantum nuclei use nonrelativistic kinetic energy in each electronic mode.
+Their pair interaction is Coulomb repulsion. Quantizing a hydrogen atom removes
+its classical point charge from the one-body potentials and the classical
+repulsion sum.
+
+The **NEO** section assigns the quantum centers. ``.QUANTUM`` takes the
+one-based center index from DIRAC's C1 molecular input and the isotope mass.
+Each following ``.SHELL`` supplies the angular momentum and positive exponent
+of an uncontracted spherical Gaussian belonging to that center. Repeat
+``.QUANTUM`` for each distinguishable nucleus. An optional ``.MODE`` value
+(``LL``, ``X2C``, or ``4C``) checks agreement with the electronic Hamiltonian.
+For LL calculations with an s/p electronic basis, ``.CARTNUC`` selects Cartesian
+nuclear shells. Each d shell then contributes all six Cartesian monomials.
+The scalar one- and two-particle integrals preserve the spin of each particle.
+
+.. literalinclude:: ../../test/aim_neo_chronusq_parity/water.inp
+
+Results
+-------
+
+The program prints the energy, each species' metric trace, and the largest
+orthonormal-basis Fock commutator norm. Convergence requires an energy change
+below 1e-11 Hartree and both the commutator norm and the change in density
+below 1e-8. The driver caches shell quartets within the available DIRAC workspace
+(``pam --mw``). For larger interactions, or when the NEO section specifies
+``.DIRECT``, it recomputes one shell quartet at a time.
+
+The native checkpoint stores the state in ``/result/wavefunctions/neo``.
+A current, converged NEO state has ``active=1``. A subsequent calculation with
+the same checkpoint clears this flag before processing its new geometry.
+Real and imaginary parts of each density and overlap matrix are flattened
+column first. Matrices are concatenated in species order, with the electrons
+first, followed by quantum nuclei in deck order. Within a species, each shell
+uses libcint's spherical spinors with kappa=0 when ``cartesian_spin_orbitals``
+is zero. A value of one indicates libcint Cartesian monomial order with alpha
+and beta spin adjacent within each monomial. Relativistic electronic states
+store all large components followed by the small components in the same shell
+order. The latter use :math:`(\sigma\cdot p)/(2c)` acting on the angular
+spinors. X2C densities use the same lifted representation. ``centers`` and the
+shell metadata, exponents and radial contraction coefficients, together with
+the checkpoint molecular geometry, identify the full AO representation.
+The one-particle Kramers partners have equal occupations in the stored
+time-even density.
+
+The ``aim_neo_chronusq_parity`` regression compares the nonrelativistic water
+energy with a native ChronusQ NEO-RHF calculation using STO-3G and PROT-SP.
+It compares HCN in STO-3G and Cartesian PB4-D with ChronusQ and openLOWDIN.
+One- and two-electron analytic controls use one centered Gaussian per species.
+Their Coulomb integrals and kinetic energies test LL, one-electron X2C and
+four-component energies separately, including small-component pair repulsion.
+The controls integrate particle counts
+from the checkpoint density matrices and the overlap metric.
+
+See `the nuclear Hartree-product equations <https://pubs.aip.org/aip/jcp/article/164/7/074103/3380084/Efficient-and-robust-optimization-of-nuclear-and>`_
+and `the DIRAC discussion of X2C decoupling <https://www.diracprogram.org/doc/release-22/tutorials/two_component_hamiltonians/x2c_mol_loc.html>`_.

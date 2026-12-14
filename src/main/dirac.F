@@ -106,6 +106,8 @@ C&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&
 C  /* Deck dirctl */
       SUBROUTINE DIRCTL()
 
+      use iso_c_binding, only: c_int,c_double,c_int64_t
+      use memory_allocator, only: allocator_get_words_available
       use checkpoint
       use interface_ao_specific
       use interface_mo_specific
@@ -124,10 +126,27 @@ C  /* Deck dirctl */
 #include "dgroup.h"
 #include "dcbdhf.h"
 #include "mxcent.h"
+#include "nuclei.h"
 #include "dcbgrd.h"
 
       logical run_pamset, tobe, prior_ccsdg_density
       integer ierr
+      logical neo_requested,prior_neo
+      integer(c_int) neo_electrons,neo_mode
+      integer(c_int64_t) neo_words
+      logical find_keyword
+#ifdef DIRAC_ENABLE_NEO
+      interface
+        function dirac_neo_run(n,light,model,words) bind(c)
+     &      result(status)
+          import c_int,c_double,c_int64_t
+          real(c_double), value :: light
+          integer(c_int), value :: n,model
+          integer(c_int64_t), value :: words
+          integer(c_int) :: status
+        end function
+      end interface
+#endif
 C
       CALL QENTER('DIRCTL')
       call xml_open_file('dirac.xml')
@@ -138,12 +157,26 @@ C
      &                      prior_ccsdg_density)
       if (prior_ccsdg_density) call checkpoint_write(
      &     '/result/wavefunctions/ccsdg/active',idata=0)
+      call checkpoint_query('/result/wavefunctions/neo/energy',
+     &                      prior_neo)
+      if (prior_neo) call checkpoint_write(
+     &     '/result/wavefunctions/neo/active',idata=0)
       call init_propfile
 C
 C***********************************************************************
 C*****   I  N  P  U  T    S  E  C  T  I  O  N   ************************
 C***********************************************************************
 C
+      open(lucmd,file='DIRAC.INP',status='old')
+      neo_requested=find_keyword('**NEO')
+      close(lucmd)
+      if (neo_requested) then
+#ifdef DIRAC_ENABLE_NEO
+         call neo_validate_keywords()
+#else
+         call quit('Reconfigure DIRAC with ENABLE_NEO=ON')
+#endif
+      end if
       CALL PAMINP()
       IF ( INPTES ) RETURN
 !     write input coordinates to checkpoint file (and also to xyz file)
@@ -152,12 +185,12 @@ C
 C***********************************************************************
 C*****  S E T U P  -  M O D U L E  *************************************
 C***********************************************************************
-      IF (RUN_PAMSET()) THEN
-         CALL PAMSET()
+      IF (RUN_PAMSET().or.neo_requested) THEN
+         CALL PAMSET_IMPL(neo_requested)
 !        write info to files
 !        this is used in dft and visualization
          call interface_ao_write()
-         call interface_mo_write()
+         if (.not.neo_requested) call interface_mo_write()
       END IF
 
 #ifdef HAS_PCMSOLVER
@@ -196,7 +229,37 @@ C***********************************************************************
 C**** M A I N    S E C T I O N  ****************************************
 C***********************************************************************
 C
-      IF(.NOT.DOHRM) THEN
+      if (neo_requested) then
+#ifdef DIRAC_ENABLE_NEO
+         if (nbsym.gt.1) call quit('NEO requires .NOSYM geometry')
+         if (gaunuc) call quit('NEO requires .NUCMOD 1 (point nuclei)')
+         if (gaunt.or.qdots.or.qed.or.n1oper.gt.0.or.
+     &       dirac_cfg_pcm) call quit(
+     &      'NEO supports the Coulomb Hamiltonian only')
+         if (optimi.or.dohrm.or.doprp.or.doana.or.dotra.or.
+     &       .not.dopsi.or.n_wf.ne.1.or.dirac_wf(1).ne.'HF')
+     &      call quit('NEO supports a single-point HF energy')
+         if (nelect_dhf.lt.0.or.naelec_dhf.lt.0)
+     &      call quit('Invalid NEO occupation')
+         if (naelec_dhf.gt.huge(neo_electrons).or.
+     &       nelect_dhf.gt.huge(neo_electrons)-naelec_dhf)
+     &      call quit('NEO electron count exceeds C integer range')
+         neo_electrons=int(nelect_dhf+naelec_dhf,c_int)
+         if (nopen.gt.0) then
+            if (neo_electrons.ne.1.or.nopen.ne.1.or.nacsh(1,1).ne.1)
+     &         call quit('NEO supports only a single open Kramers pair'
+     &                   //' with one electron')
+         end if
+         neo_mode=4
+         if (nonrel.or.levyle) neo_mode=1
+         if (x2c) neo_mode=2
+         call allocator_get_words_available(neo_words)
+         if (dirac_neo_run(neo_electrons,cval,neo_mode,neo_words).ne.0)
+     &      call quit('NEO calculation failed')
+#else
+         call quit('Reconfigure DIRAC with ENABLE_NEO=ON')
+#endif
+      else IF(.NOT.DOHRM) THEN
          IF (OPTIMI) THEN
             CALL PAMGEO()
          ELSE

@@ -1,0 +1,123 @@
+#!/usr/bin/env python3
+# Copyright (C) 2026 Eric Brown
+"""Native NEO energies and checkpoint metric traces; all energies in Hartree."""
+import argparse
+import math
+import os
+from pathlib import Path
+import re
+import shutil
+import subprocess
+
+import h5py
+import numpy as np
+
+parser = argparse.ArgumentParser()
+parser.add_argument("--binary-dir", required=True, type=Path)
+parser.add_argument("--work-dir", required=True, type=Path)
+parser.add_argument("--verbose", action="store_true")
+options = parser.parse_args()
+pam = options.binary_dir.resolve() / "pam"
+root = options.work_dir.resolve()
+source = Path(__file__).resolve().parent
+root.mkdir(parents=True, exist_ok=True)
+env = dict(os.environ, OPENBLAS_NUM_THREADS="1", MKL_NUM_THREADS="1", OMP_NUM_THREADS="1")
+
+def run(label, deck, molecule, expected, electrons):
+    work = root / label
+    work.mkdir(exist_ok=True)
+    (work / "case.inp").write_text(deck)
+    path = work / ("case" + molecule.suffix)
+    shutil.copyfile(molecule, path)
+    subprocess.run([str(pam), "--inp=case.inp", "--mol=" + path.name,
+                    "--scratchfull=" + str(work / "scratch"), "--noarch", "--nobackup"],
+                   cwd=work, env=env, check=True)
+    report = (work / "case.out").read_text()
+    with h5py.File(work / "case.h5", "r") as checkpoint:
+        node = checkpoint["result/wavefunctions/neo"]
+        energy = node["energy"][0]
+        light = node["speed_of_light"][0]
+        actual = float(re.search(r"NEO total energy / hartree ([^\s]+)", report).group(1))
+        assert abs(actual-energy) < 1e-12
+        assert abs(energy-expected(light)) < (1e-7 if molecule.suffix==".xyz" else 2e-10), (label, energy, expected(light))
+        assert node["active"][0] == 1
+        assert node["cartesian_spin_orbitals"][0] == int(".CARTNUC" in deck)
+        assert 0 <= node["residual"][0] < 1e-8
+        density = node["density_real"][:] + 1j*node["density_imag"][:]
+        overlap = node["overlap_real"][:] + 1j*node["overlap_imag"][:]
+        offset = 0
+        for sector, n in enumerate(node["dimensions"][:]):
+            end = offset + n*n
+            p = density[offset:end].reshape((n,n),order="F")
+            s = overlap[offset:end].reshape((n,n),order="F")
+            assert np.linalg.norm(p-p.conj().T) < 1e-10
+            assert np.linalg.eigvalsh(s).min() > 0
+            count = electrons if sector==0 else 1
+            assert abs(np.trace(p @ s)-count) < 1e-9
+            offset = end
+        assert offset==len(density)==len(overlap)
+
+# ChronusQ NEO-RHF (single proton, STO-3G/PROT-SP) and independent openLOWDIN APMO-RHF.
+run("water", (source/"water.inp").read_text(), source/"water.xyz", lambda _: -74.8412496356, 10)
+
+# The Cartesian d shell includes all six components per exponent.
+run("hcn-pb4d", (source/"hcn-pb4d.inp").read_text(), source/"hcn-pb4d.xyz",
+    lambda _: -91.637696221014, 14)
+
+# For one centered s orbital per species, the electronic RKB matrix has two
+# dimensions per spin.  The normalized small charge is r^2 times the s density.
+# Differentiating the s-s Coulomb integral with respect to the electronic exponent
+# gives its small-component diagonal element.
+alpha, beta, mass = 0.8, 4., 1836.15267343
+jlarge = 2*math.sqrt(2*alpha*beta/((alpha+beta)*math.pi))
+jsmall = jlarge*(1-beta/(3*(alpha+beta)))
+nuclear_kinetic = 1.5*beta/mass
+def one_electron(mode, c):
+    if mode=="LL":
+        return 1.5*alpha-jlarge+nuclear_kinetic
+    coupling2 = c*c*3*alpha
+    if mode=="4C":
+        half_gap = c*c + (jsmall-jlarge)/2
+        return -jlarge+coupling2/(half_gap+math.sqrt(half_gap**2+coupling2))+nuclear_kinetic
+    efree = coupling2/(c*c+math.sqrt(c**4+coupling2))
+    ratio2 = efree**2/coupling2
+    return efree-(jlarge+ratio2*jsmall)/(1+ratio2)+nuclear_kinetic
+
+# The closed Kramers shell has one repelling pair. Its normalized s and small
+# r^2*s charge interactions follow by differentiating the s-s Coulomb integral
+# once (5/6) or twice (3/4). For self-consistent 4C the resulting 2x2 Fock
+# Hamiltonian fixes the small/large mixing of each spin partner.
+def two_electrons(mode, c):
+    jll = 2*math.sqrt(alpha/math.pi)
+    jls, jss = (5/6)*jll, (3/4)*jll
+    coupling = c*math.sqrt(3*alpha)
+    def ratio(half_gap):
+        return coupling/(half_gap + math.hypot(half_gap, coupling))
+    if mode=="LL":
+        return 3*alpha - 2*jlarge + jll + nuclear_kinetic
+    r = ratio(c*c)
+    if mode=="4C":
+        for _ in range(20):
+            w = r*r/(1+r*r)
+            vl, vs = -jlarge+(1-w)*jll+w*jls, -jsmall+(1-w)*jls+w*jss
+            r = ratio(c*c+(vl-vs)/2)
+    w = r*r/(1+r*r)
+    kinetic = 2*r*(coupling-c*c*r)/(1+r*r)
+    attraction = (1-w)*jlarge+w*jsmall
+    repulsion = (1-w)**2*jll+2*w*(1-w)*jls+w*w*jss
+    return 2*(kinetic-attraction) + repulsion + nuclear_kinetic
+
+for mode,ham in (("LL",".NONREL"),("X2C",".X2C\n.NOAMFI"),("4C",".DOSSSS")):
+    for ne,occupation,expected in (
+        (1, ".CLOSED SHELL\n0\n.OPEN SHELL\n1\n1/2", one_electron),
+        (2, ".CLOSED SHELL\n2", two_electrons),
+    ):
+        deck = ("**DIRAC\n.WAVE FUNCTION\n**INTEGRALS\n.NUCMOD\n1\n"
+                "**HAMILTONIAN\n"+ham+"\n**WAVE FUNCTION\n.SCF\n*SCF\n"+occupation+
+                "\n**NEO  ! coupled calculation\n.DIRECT\n.MODE\n"+mode+
+                "\n.QUANTUM\n1 1836.15267343\n.SHELL\n0 4.0\n*END OF INPUT\n")
+        run(f"atom-{ne}-{mode}", deck, source/"atom.mol", lambda c: expected(mode,c), ne)
+        if ne == 2 and mode != "LL":
+            # Magnify SS-SS contributions and the effect of the electronic decoupler.
+            deck = deck.replace("**HAMILTONIAN", "**GENERAL\n.CVALUE\n8.0\n**HAMILTONIAN")
+            run(f"atom-{ne}-{mode}-c8", deck, source/"atom.mol", lambda c: expected(mode,c), ne)

@@ -1,0 +1,74 @@
+#!/usr/bin/env python3
+# Copyright (C) 2026 Eric Brown
+import argparse
+import os
+from pathlib import Path
+import shutil
+import subprocess
+
+import h5py
+
+parser = argparse.ArgumentParser()
+parser.add_argument("--binary-dir", required=True, type=Path)
+parser.add_argument("--work-dir", required=True, type=Path)
+parser.add_argument("--verbose", action="store_true")
+args = parser.parse_args()
+pam = args.binary_dir.resolve() / "pam"
+root = args.work_dir.resolve()
+fixture = Path(__file__).resolve().parents[1] / "aim_neo_chronusq_parity"
+deck = (fixture / "water.inp").read_text()
+env = dict(os.environ, MKL_NUM_THREADS="1", OMP_NUM_THREADS="1", OPENBLAS_NUM_THREADS="1")
+
+
+def run(label, inp, previous=None, error=None, xyz=None):
+    work = root / label
+    work.mkdir(parents=True, exist_ok=True)
+    (work / "case.inp").write_text(inp)
+    if xyz is None:
+        shutil.copyfile(fixture / "water.xyz", work / "case.xyz")
+    else:
+        (work / "case.xyz").write_text(xyz)
+    cmd = [str(pam), "--inp=case.inp", "--mol=case.xyz", "--noarch", "--nobackup",
+           "--scratchfull=" + str(work / "scratch")]
+    if previous is not None:
+        shutil.copyfile(previous, work / "previous.h5")
+        cmd.append("--put=previous.h5=CHECKPOINT.h5")
+    proc = subprocess.run(cmd, cwd=work, env=env)
+    output = (work / "case.out").read_text()
+    if error:
+        assert proc.returncode and error in output, (label, error, output[-2500:])
+        assert "NEO total energy / hartree" not in output
+    else:
+        assert proc.returncode == 0, (label, output[-2500:])
+    return work / "case.h5"
+
+
+def active(checkpoint):
+    with h5py.File(checkpoint, "r") as source:
+        return source["result/wavefunctions/neo/active"][0]
+
+
+converged = run("neo", deck)
+assert active(converged) == 1
+
+ordinary = deck[:deck.index("**NEO")] + "*END OF INPUT\n"
+assert active(run("conventional", ordinary, previous=converged)) == 0
+
+field = deck.replace(".NONREL", ".NONREL\n.OPERATOR\n ZDIPLEN\n COMFACTOR\n 1.0\n")
+assert active(run("field", field, previous=converged, error="Unsupported NEO Hamiltonian option")) == 0
+
+run("post-hf", deck.replace(".SCF\n", ".SCF\n.MP2\n"), error="NEO requires a single-point HF")
+run("open-shell", deck.replace("SHELL\n10", "SHELL\n8\n.OPEN SHELL\n1\n2/4"),
+    error="NEO supports only a single open Kramers pair")
+cart = deck.replace("**HAMILTONIAN", "**GENERAL\n.SPHTRA\n0 0\n**HAMILTONIAN")
+run("cartesian", cart.replace("STO-3G", "cc-pVDZ"),
+    error="NEO requires spherical electronic d and higher shells")
+
+# DIRAC builds Cartesian AO integrals by default, then projects d and higher
+# shells onto spherical harmonics.  cc-pVTZ on hydrogen includes a d shell.
+atom = deck.replace("STO-3G", "cc-pVTZ").replace("SHELL\n10", "SHELL\n0\n.OPEN SHELL\n1\n1/2")
+atom = atom.replace(".QUANTUM\n2 ", ".QUANTUM\n1 ")
+with h5py.File(run("spherical", atom, xyz="1\nHydrogen\nH 0 0 0\n"), "r") as checkpoint:
+    g = checkpoint["result/wavefunctions/neo"]
+    angular = g["shell_angular"][:][g["shell_species"][:] == 1]
+    assert 2 in angular and g["dimensions"][0] == sum(2 * (2 * angular + 1))

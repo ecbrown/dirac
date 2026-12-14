@@ -1,0 +1,10 @@
+INTGRL
+Single s Gaussian for a hydrogen atom
+Electron and proton are both quantum particles
+C   1    0
+        1.    1
+H            0.00000000          0.00000000          0.00000000
+LARGE EXPLICIT    1    1
+F   1    1
+ 0.8 1.0
+FINISH

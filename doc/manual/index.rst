@@ -55,6 +55,8 @@ Keyword reference
    - :doc:`*DENSITY <analyze/density>` --- Density
    - :doc:`*RHO1 <analyze/density>` --- Rho1
 
+* :doc:`**NEO <neo>` --- Nuclear-electronic Hartree-Fock
+
 * :doc:`**PROPERTIES <properties>` --- Property module
    - :doc:`*EXPECTATION VALUES <properties/expectation>` --- Expectation values
    - :doc:`*EXCITATION ENERGIES <properties/excitation>` --- Excitation energies

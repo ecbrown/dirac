@@ -19,6 +19,10 @@ C
 C&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&
 C  /* Deck pamset */
       SUBROUTINE PAMSET()
+      CALL PAMSET_IMPL(.FALSE.)
+      END
+
+      SUBROUTINE PAMSET_IMPL(neo_requested)
 C***********************************************************************
 C
 C     Subroutine for setting dimensions and generate overlap and Lowdin
@@ -39,6 +43,7 @@ C***********************************************************************
 #include "implicit.h"
 #include "priunit.h"
 #include "maxorb.h"
+#include "shells.h"
 C
 #include "dcbham.h"
 #include "dcbgen.h"
@@ -48,6 +53,7 @@ C
 #include "gen1int.h"
 #endif
 C
+      logical, intent(in) :: neo_requested
       LOGICAL TWOBUF,GOFAST,TOBE
       real(8) :: TIMSTR(2), TIMEND(2)
       real(8), allocatable :: WORK(:)
@@ -86,6 +92,18 @@ C     exit if DOHRM: .ONLY INTEGRALS -- only calc. 1-el. integrals
 C
 C     Start RECP integral     
 C     ===================
+      if (neo_requested) then
+         if (ecpcalc) call quit('NEO requires an all-electron basis')
+         if (.not.btest(isphtr,0).and.
+     &       any(nhkt(:nlrgsh).gt.2.and..not.sphr(:nlrgsh)))
+     &      call quit('NEO requires spherical electronic d and higher'
+     &                //' shells')
+         call write_basis_fromcommon(.false.)
+         call timer2('PAMSET',timstr,timend)
+         call dealloc(work)
+         call qexit('PAMSET')
+         return
+      endif
       IF (ECPCALC) CALL RECP
 
 #ifdef BUILD_GEN1INT

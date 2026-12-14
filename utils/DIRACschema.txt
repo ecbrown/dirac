@@ -85,10 +85,36 @@ mo_matrices      composite single    optional    # MO representations of operato
 *end
 
 *wavefunctions
+neo              composite single    optional    # coupled nuclear-electronic Hartree-Fock state
 scf              composite single    optional    # results for Hartree-Fock and KS-DFT type wave functions
 mbpt             composite single    optional    # results for Many-Body Perturbation Theory
 rose             composite single    optional    # modified orbitals produced by the ROSE module
 ccsdg            composite single    optional    # CCSD gradient/property 1-RDM handoff
+*end
+
+*neo
+active           integer   single    optional    # 1 after all state data are written for this run, 0 on restart
+cartesian_spin_orbitals integer single optional  # 0 = libcint spinors, 1 = Cartesian spatial AOs with spin fastest
+model            integer   single    required    # 1 = Levy-Leblond, 2 = one-electron X2C, 4 = Dirac-Coulomb
+energy           real      single    required    # total NEO energy, Hartree, excluding particle rest energy
+speed_of_light   real      single    required    # speed of light in atomic units
+residual         real      single    required    # largest orthonormal-basis Fock commutator norm
+cycles           integer   single    required    # number of SCF iterations
+dimensions       integer   array     required    # AO spinor matrix dimension per species, electrons first
+large_dimensions integer   array     required    # number of spinors in each species' large block
+centers          integer   array     required    # 0 for electrons; 1-based quantum nuclear center otherwise
+mass             real      array     required    # particle mass per species in electron mass units
+charge           real      array     required    # particle charge per species in elementary charge units
+shell_species    integer   array     required    # species of each basis shell, starting at 1
+shell_centers    integer   array     required    # one-based molecular center of each shell
+shell_angular    integer   array     required    # angular momentum per shell (kappa = 0)
+shell_nprim      integer   array     required    # primitive count per shell
+exponents        real      array     required    # Gaussian exponents, shell-major order
+contractions     real      array     required    # libcint radial contraction coefficients, same order
+density_real     real      array     required    # column-major AO density matrices, species concatenated
+density_imag     real      array     required    # imaginary parts, same order
+overlap_real     real      array     required    # overlap matrices in the same AO basis/order
+overlap_imag     real      array     required    # imaginary parts of overlap matrices
 *end
 
 *ccsdg
