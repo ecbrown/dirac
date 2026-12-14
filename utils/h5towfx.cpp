@@ -104,6 +104,16 @@ int main(int argc, char *argv[])
  string aux_mos(argv[2]);
  calctyp=aux_mos;
  h5_name=aux;
+ // KR-SA-GASSCF (DIRAC ecbrown fork): its final orbitals are in /result/krmcscf_sagasscf/mobasis and are
+ // canonical, not natural, spinors; per-orbital occupations cannot represent the state-averaged density.
+ if(calctyp=="krmcscf_sagasscf" || calctyp=="sagas")
+ {
+  cout<<endl;
+  cout<<"The KR-SA-GASSCF state-averaged density cannot be written from orbitals and occupations:"<<endl;
+  cout<<"its spinors are not natural spinors. Use DIRAC.wfx (pam --wfx) or utils/dirac_to_expanded_wfx.py."<<endl;
+  cout<<endl;
+  return -1;
+ }
  h5_read();
  // Read Dirac output
  // Find repeated shells ("pairing")
@@ -307,6 +317,15 @@ void h5_read()
  string path;
 
  file_id = H5Fopen(h5_name.c_str(), H5F_ACC_RDWR, H5P_DEFAULT);
+ // After KR-SA-GASSCF the scf group still holds the SCF wave function (orbitals and occupations);
+ // say so, so that the file written here is not taken for the KR-SA-GASSCF density.
+ if(H5Lexists(file_id,"/result",H5P_DEFAULT)>0 && H5Lexists(file_id,"/result/krmcscf_sagasscf",H5P_DEFAULT)>0
+    && H5Lexists(file_id,"/result/krmcscf_sagasscf/active",H5P_DEFAULT)>0)
+ {
+  cout<<"Note: this file also holds a KR-SA-GASSCF state ensemble (/result/krmcscf_sagasscf). The "<<calctyp<<endl;
+  cout<<"      group read here is that wave function, not the KR-SA-GASSCF state-averaged density"<<endl;
+  cout<<"      (for that use DIRAC.wfx from pam --wfx or utils/dirac_to_expanded_wfx.py)."<<endl;
+ }
  // Reading charges
   path="/input/molecule/";
   // Retrieve nuclear charges

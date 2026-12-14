@@ -1844,9 +1844,15 @@ C---------------------
 C---------------------
 C        H = H - (K, N, L, M)
 C---------------------
+C        The imaginary parts follow the real parts: GASCIP_HMAT uses
+C        H_IJ = phase*(V(K,M,L,N) - V(K,N,L,M)) for both the real and the
+C        imaginary part, so (K,M,L,N) gets +cl_I^* cr_J and (K,N,L,M) gets
+C        -cl_I^* cr_J. (These two lines had the signs swapped, which made
+C        the complex 2-RDM non-hermitian and Sum V*PV differ from the CI
+C        energy, e.g. by 8.7D-3 hartree for H2O in Cs.)
          IF (DOIMAG) THEN
-            PV(K,N,L,M,2) = PV(K,N,L,M,2) + DMIIJ1
-            PV(K,M,L,N,2) = PV(K,M,L,N,2) - DMIIJ1
+            PV(K,M,L,N,2) = PV(K,M,L,N,2) + DMIIJ1
+            PV(K,N,L,M,2) = PV(K,N,L,M,2) - DMIIJ1
             PV(M,K,N,L,2) = PV(M,K,N,L,2) + DMIJI1
             PV(M,L,N,K,2) = PV(M,L,N,K,2) - DMIJI1
          END IF
@@ -2543,7 +2549,7 @@ C  /* Deck gascip_rcistd */
       SUBROUTINE GASCIP_RCISTD(N_ROOTS_in,THR_CONV,MAX_CI_IT,
      &                         ECI_OUT,CVECS,NDET,IDET,CMO,
      &                         THR_CVEC,I_STATE,ICONV_TOT,
-     &                         THR_PCI,IPRINT_in,WORK,LWORK)
+     &                         THR_PCI,IPRINT_in,WORK,LWORK,ROOT_CONV)
 C***********************************************************************
 C
 C     Do up to MAX_CI_IT CI iterations to converge the N_ROOTS lowest states
@@ -2584,6 +2590,7 @@ C
 #include "dgroup.h"
 C
       INTEGER*8 IDET(2,*)
+      INTEGER ROOT_CONV(*)
       DIMENSION ECI_OUT(*), CVECS(NDET*NZ_in_CI,*), CMO(*), WORK(*)
 C
 C     Local variales:
@@ -3861,6 +3868,10 @@ C
 !
 !     return the final eigenvalues to the incoming array (needed in the calling routine)
       call dcopy(N_ROOTS,eci,1,eci_out,1)
+      DO I_ROOT = 1,N_ROOTS
+         ROOT_CONV(I_ROOT) = 0
+         IF (DNRES(I_ROOT) .LE. THR_CONV) ROOT_CONV(I_ROOT) = 1
+      END DO
 
       close(LUGASCIP, status='KEEP')
       LUGASCIP = -1

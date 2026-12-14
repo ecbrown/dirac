@@ -26,6 +26,8 @@ sys.path.append(os.path.abspath('sphinxext'))
 extensions = ['sphinx.ext.autodoc',
               'sphinx.ext.mathjax',
               'sphinx.ext.doctest',
+              # converts images LaTeX cannot include (SVG) with ImageMagick for the PDF
+              'sphinx.ext.imgconverter',
               'sphinxcontrib.bibtex']
 bibtex_bibfiles = ['references.bib']
 # be safe about adding new extensions
@@ -220,10 +222,28 @@ htmlhelp_basename = 'DIRAC'
 
 # Grouping the document tree into LaTeX files. List of tuples
 # (source start file, target name, title, author, documentclass [howto/manual]).
+#
+# The LaTeX builder only includes documents reached through toctree directives,
+# while index.rst links (almost) all pages with :doc: roles. Building the PDF from
+# 'index' therefore gives a manual of a few dozen pages. pdf_manual.rst lists all
+# pages in toctrees; its sections become parts, its subsections chapters.
 latex_documents = [
-  ('index', 'dirac_manual.tex', u'DIRAC Documentation',
+  ('pdf_manual', 'dirac_manual.tex', u'DIRAC Documentation',
    u'DIRAC authors', 'manual'),
 ]
+latex_toplevel_sectioning = 'part'
+# the text contains Greek letters and other Unicode characters, which pdflatex
+# only handles with extra packages; lualatex uses the GNU FreeFont OpenType fonts
+latex_engine = 'lualatex'
+latex_elements = {
+    # table of contents with parts, chapters and sections (= documents)
+    'tocdepth': r'\setcounter{tocdepth}{1}',
+    # Dirac notation used in math, known to MathJax but not to LaTeX
+    'preamble': r'''
+\providecommand{\bra}[1]{\left\langle #1\right\rvert}
+\providecommand{\ket}[1]{\left\lvert #1\right\rangle}
+''',
+}
 
 # The name of an image file (relative to this directory) to place at the top of
 # the title page.

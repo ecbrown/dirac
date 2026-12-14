@@ -10,6 +10,11 @@ DIRAC will allocate the following memory segments:
 -  WORK array for F77 "dynamic" allocation (specified by ``./pam --mb``)
 -  Additional F90 dynamic allocations (depends on the calculation)
 
+.. note::
+
+   *ecbrown branch of DIRAC:* the default size of the WORK array set by ``pam`` is 1000 megawords
+   (8 GB, about 7.5 GiB) per MPI process instead of 64 megawords.
+
 
 MEMGET errors
 -------------

@@ -1,6 +1,7 @@
       SUBROUTINE cceqn_driver_amplitudes(MAXDIM,MAXIT,EPS,FOO,FVO,FVV,
      &                 T1,S1,T2,S2,AZ,H,HO,HV,HOV,GO,GV,
-     &                 BUF1,BUF2,BUF3,CONV,NBUF2,NBUF3)
+     &                 BUF1,BUF2,BUF3,CONV,NBUF2,NBUF3,
+     &                 FINAL_RMS,NITER_OUT,IS_CONVERGED)
 
       use interface_to_mpi
       use xmlout
@@ -16,10 +17,12 @@ C     Author : Luuk Visscher
 C
 C---------------Calling variables--------------------------------------
 C
-      REAL*8 CONV                ! Desired convergence
+      REAL*8 CONV,FINAL_RMS      ! Desired and achieved convergence
       INTEGER MAXIT              ! Maximum number of iterations that is allowed
       INTEGER MAXDIM             ! Maximum size of DIIS expansion space
       INTEGER NBUF2,NBUF3        ! Size of the buffer arrays
+      INTEGER NITER_OUT
+      LOGICAL IS_CONVERGED
 
 C     Pre-allocated arrays used for intermediaries etc.
       REAL*8 EPS(*),FOO(*),FVO(*),FVV(*),T1(*),S1(*),T2(*),S2(*)
@@ -260,6 +263,10 @@ C
       CPUH1 = CPU - CPUH1
       CALL XTIMRD (CPU,'--- T2EQNS: HINTM*T2           ')
       CPUH2 = CPU - CPUH2
+
+      FINAL_RMS = RMS
+      NITER_OUT = NIT
+      IS_CONVERGED = RMS.LT.CONV
 C
 C     Compute & print the performance in Mega/Giga/TeraFlops
 C

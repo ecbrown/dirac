@@ -1510,6 +1510,8 @@ C     Say Hi!
 C     -------
 C
       CALL KRCIHI
+      CALL KRCI_GASCIP_CHECKPOINT_BEGIN(OPT_CIPROGRAM,
+     &                                 NKRCI_MAX_SYM)
 C
 C     ***************************************************
 C     *** Open files needed *****************************
@@ -1615,6 +1617,13 @@ C
      &              KFREE,LFREE)
   100 CONTINUE
 C     ^-- end loop JOPT_SYMMETRY over CI state symmetries
+C
+C     Finalize the opt-in per-root GASCIP checkpoint only after every
+C     requested symmetry has completed, so active=1 means the handoff is whole.
+C
+      CALL KRCI_GASCIP_CHECKPOINT_FINISH(OPT_CIPROGRAM,
+     &                                   NKRCI_MAX_SYM,NKRCI_CIROOTS,
+     &                                   KTRLVL)
 C
 C     ***************************************************
 C     *** KR-CI property calculation ********************

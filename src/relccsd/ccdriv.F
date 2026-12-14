@@ -2382,6 +2382,7 @@ C&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&
       use memory_allocator
       use allocator_parameters, only : klongint, kreal
       use xmlout
+      use checkpoint, only: checkpoint_write
 C
       IMPLICIT NONE
 C
@@ -2415,8 +2416,7 @@ C
 #include "eqns.inc"
 #include "results.inc"
 #include "complex.inc"
-! ccpar.inc not needed, because there is no parallelization in this subroutine
-! include "ccpar.inc"
+#include "ccpar.inc"
 C
 C---------------Local variables--------------------------------------
 C
@@ -2446,13 +2446,38 @@ c
       integer                :: freemem = 0
       integer                :: maxit_save
       logical                :: is_ccsd_converged = .false.
+      logical                :: amp_solver_converged
+      logical                :: record_ccsdg
+      logical, external      :: ccsdg_wfx_requested
+      integer                :: cc_niter
       integer                :: dum,irp,nbuf1,nbuf2,nbuf3,nvovv
+      real(8)                :: cc_final_rms
 
 C
 C---------------Executable code--------------------------------------
 C
       ALLOC_ME = ICALC.GE.2
       IF (ICALC.LE.0) RETURN
+
+      amp_solver_converged = .FALSE.
+      cc_niter = 0
+      cc_final_rms = HUGE(1.0D0)
+      record_ccsdg = DOCCSDG .AND. ICALC.GE.2 .AND.
+     &             MYPROC.EQ.MASTER .AND. ccsdg_wfx_requested()
+      IF (record_ccsdg) THEN
+         CALL checkpoint_write('/result/wavefunctions/ccsdg/active',
+     &                         idata=[0])
+         CALL checkpoint_write(
+     &   '/result/wavefunctions/ccsdg/amplitude_converged',idata=[0])
+         CALL checkpoint_write(
+     &   '/result/wavefunctions/ccsdg/amplitude_iterations',idata=[0])
+         CALL checkpoint_write(
+     &   '/result/wavefunctions/ccsdg/amplitude_rms',
+     &   rdata=[HUGE(1.0D0)])
+         CALL checkpoint_write(
+     &   '/result/wavefunctions/ccsdg/amplitude_tolerance',
+     &   rdata=[0.0D0])
+      END IF
 
       call allocator_get_words_inuse(start_mem_use)
 C
@@ -2640,7 +2665,22 @@ C
          CALL cceqn_driver_amplitudes(maxdim,MAXIT_SAVE,EPS,a_FOO,
      &        a_FVO,a_FVV,a_T1,a_S1,a_T2,a_S2,a_AZ,a_H,a_HO,a_HV,a_HOV,
      &        a_GO,a_GV,a_BUF1,a_BUF2,a_BUF3,
-     &        TOL,NBUF2,NBUF3)
+     &        TOL,NBUF2,NBUF3,cc_final_rms,cc_niter,
+     &        amp_solver_converged)
+         if (record_ccsdg) then
+            CALL checkpoint_write(
+     &       '/result/wavefunctions/ccsdg/amplitude_converged',
+     &       idata=[merge(1,0,amp_solver_converged)])
+            CALL checkpoint_write(
+     &       '/result/wavefunctions/ccsdg/amplitude_iterations',
+     &       idata=[cc_niter])
+            CALL checkpoint_write(
+     &       '/result/wavefunctions/ccsdg/amplitude_rms',
+     &       rdata=[cc_final_rms])
+            CALL checkpoint_write(
+     &       '/result/wavefunctions/ccsdg/amplitude_tolerance',
+     &       rdata=[TOL])
+         endif
          CALL XTIME(5,2,'CCSD equations                ')
          if (maxit_save.le.maxit) is_ccsd_converged = .true.
 
@@ -2834,7 +2874,12 @@ C
       REAL*8 TOL
       COMPLEX*16 EPHASE,CEXPA
       LOGICAL ALLOC_ME
+      LOGICAL lambda_solver_converged
+      LOGICAL cc_full_ccsd
+      LOGICAL, EXTERNAL :: ccsdg_wfx_requested
       INTEGER*8 NV5IRP,NV6IRP,NVIRP
+      INTEGER lambda_niter
+      REAL*8 lambda_final_rms, lambda_tolerance
 C
 C
       real(kind=kreal), allocatable, target :: a_FOO(:), a_FVO(:),
@@ -3278,11 +3323,18 @@ C         this means that, for the time being, we can deallocate everything?
 
          TOL = 10.0D0**(-NTOLCC)
 
+         lambda_solver_converged = .FALSE.
+         lambda_niter = 0
+         lambda_final_rms = HUGE(1.0D0)
+         lambda_tolerance = TOL
+
          CALL cceqn_driver_lambda(MAXIT,EPS,a_FOO,a_FVO,a_FVV,a_T1,a_S1,
      &          a_T2 ,a_S2 ,a_AZ,wvvvo,a_H,a_Hbar,wovoo,a_HO,a_HV,a_HOV,
      &           a_BUF1,a_BUF2,a_BUF3,
      &           a_CCC,a_BB1,a_BB2,
-     &           TOL,NBUF2,NBUF3)
+     &           lambda_tolerance,NBUF2,NBUF3,lambda_final_rms,
+     &           lambda_niter,
+     &           lambda_solver_converged)
 
 
 #if defined (VAR_MPI)
@@ -3311,6 +3363,12 @@ C        Write density matrix to file for later processing
          if (myproc==0) then 
 
            CALL STORE_CC_DENSITY ('CCSD', a_DMO, NORBT, NZ )
+           cc_full_ccsd = DOCCSD .and. (.not.NOCCS) .and. (.not.NOCCD)
+           IF (ccsdg_wfx_requested()) THEN
+              CALL STORE_CCSDG_RDM(a_DMO, NOZG,
+     &             lambda_solver_converged, lambda_final_rms,
+     &             lambda_niter, lambda_tolerance, cc_full_ccsd)
+           END IF
 
          endif
 
@@ -3749,6 +3807,9 @@ c
       integer(kind=8)        :: mxcorr, mxcorr1
       integer                :: maxit_save
       logical                :: is_ccsd_converged = .false.
+      logical                :: amp_solver_converged
+      integer                :: cc_niter
+      real(8)                :: cc_final_rms
       integer                :: dum,ifstat,irp,nbuf1,nbuf2,nbuf3
 C
 C---------------Executable code--------------------------------------
@@ -3936,7 +3997,8 @@ C
      &             a_T2  , a_S2  , a_AZ   ,a_H,
      &             a_HO  , a_HV  , a_HOV, a_GO, a_GV,
      &             a_BUF1 , a_BUF2 , a_BUF3 ,
-     &             TOL, NBUF2, NBUF3)
+     &             TOL, NBUF2, NBUF3,cc_final_rms,cc_niter,
+     &             amp_solver_converged)
 
 C         Calculate the energies for this sector
           CALL HEFF1(ICURFSS,IPRNT,a_S1,a_S2,a_FVO,EPS,a_BUF1,

@@ -1,7 +1,7 @@
       SUBROUTINE cceqn_driver_lambda(MAXIT,EPS,FOO,FVO,FVV,L1,S1,L2,S2,
      &                 W_OOOO,CZ,W_VOOV,W_OVVO,W_OVOO,HO,HV,HOV,
      &                 BUF1,BUF2,BUF3,CC1,BB1,BB2,CONV,
-     &                 NBUF2,NBUF3)
+     &                 NBUF2,NBUF3,FINAL_RMS,NITER_OUT,IS_CONVERGED)
 
       use interface_to_mpi
       use xmlout
@@ -30,9 +30,10 @@ C     for diis ...
       REAL*8 CC1(*)
       REAL*8 BB1(*),BB2(*)
 
-      REAL*8 RMS,CONV,RMS1,ddot,sum1,sum2,zdotc
+      REAL*8 RMS,CONV,RMS1,ddot,sum1,sum2,zdotc,FINAL_RMS
       REAL*8 DIAG
-      INTEGER k,l
+      INTEGER k,l,NITER_OUT
+      LOGICAL IS_CONVERGED
 
 
 C---------------Common Blocks--------------------------------------
@@ -277,6 +278,10 @@ C
       if(rms.lt.conv) exit
 
       enddo  ! end of iteration loop
+
+      FINAL_RMS = RMS
+      NITER_OUT = NIT
+      IS_CONVERGED = RMS.LT.CONV
 
       write(iw,6079) nit 
 

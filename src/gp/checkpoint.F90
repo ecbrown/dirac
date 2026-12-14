@@ -445,22 +445,44 @@ module checkpoint
 
       character*(*), intent(in) :: mylabel, mytype
       logical :: found = .false.
-      integer :: i,i_wild
+      integer :: i, i_start, i_end, j
       character(:),allocatable  :: mylabel1
-      character(len=2)          :: subdir
+      character(:),allocatable  :: normalized_label
+      logical :: numeric_component
 
-      ! First check whether the label is a later instance of an array.
-      ! In that case we need to check the first instance
-      ! Note that for simplicity we allow only 9 instances of the same kind of data
+      ! Normalize numeric components of composite-array paths to the schema's
+      ! first instance (for example, /group/12/value -> /group/1/value).
+      ! Numeric components are handled as full path segments, so array indices
+      ! are not limited to one digit.
       mylabel1 = trim(mylabel)
-      do i = 2, 9
-         write (subdir,'(A,I1)') '/',i
-         i_wild = index(mylabel1,subdir)
-         if (i_wild > 0) then
-            mylabel1(i_wild+1:i_wild+1) = '1'
-            exit
-         endif
+      normalized_label = ''
+      i_start = 1
+      do while (i_start <= len_trim(mylabel1))
+         if (mylabel1(i_start:i_start) == '/') then
+            i_start = i_start + 1
+            cycle
+         end if
+         i_end = index(mylabel1(i_start:), '/')
+         if (i_end == 0) then
+            i_end = len_trim(mylabel1)
+         else
+            i_end = i_start + i_end - 2
+         end if
+         numeric_component = i_end >= i_start
+         do j = i_start, i_end
+            if (mylabel1(j:j) < '0' .or. mylabel1(j:j) > '9') then
+               numeric_component = .false.
+               exit
+            end if
+         end do
+         if (numeric_component) then
+            normalized_label = normalized_label // '/1'
+         else
+            normalized_label = normalized_label // '/' // mylabel1(i_start:i_end)
+         end if
+         i_start = i_end + 1
       end do
+      mylabel1 = normalized_label
 
       ! Try to find the label in the list of allowed labels
       do i = 1, size(labels)

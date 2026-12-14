@@ -45,6 +45,7 @@ C
 #include "dcborb.h"
 #include "dgroup.h"
 #include "dcbopt.h"
+#include "dcbkrmc.h"
 #include "dcbgen.h"
 !dcbgen.h needed for DOLVC for LVCORR
 #include "dcbham.h"
@@ -122,16 +123,8 @@ C     ... default quadratic conv. factor for MCSCF
 
 !     set logical flag on common block in dcbopt.h for spinfree MCSCF
 #ifdef MOD_MCSCF_spinfree
-!     if(spinfr.or.levyle)then
-      if(spinfr)then
+      if(spinfr .or. levyle)then
         spinfr_krmc = .true.
-      else if(levyle)then
-!       fixme: already the initial CI using Levy-Leblond yields
-!              wrong results compared to Dalton. S. Knecht - Aug 2010
-        write(lupri,*) ' *** error in KRMCSCF: MCSCF with
-     &            Levy-Leblond Hamiltonian is not working.***'
-        call quit('*** error in KRMCSCF: MCSCF with '//
-     &            'Levy-Leblond Hamiltonian is not working.***')
       else
         spinfr_krmc = .false.
       end if
@@ -262,7 +255,8 @@ C     *** Call output routines **************************
 C     ***************************************************
 C
 C
-      IF (MOPT_MXMACRO .GT. 0) CALL KRMCOUT(WORK,KFREE,LFREE)
+      IF (MOPT_MXMACRO .GT. 0 .AND. (.NOT. LKRMC_SAMCSCF))
+     &   CALL KRMCOUT(WORK,KFREE,LFREE)
 C
 C
 C
@@ -316,12 +310,14 @@ C
 #include "consts.h"
 #include "thrzer.h"
 C
+#include "maxash.h"
 #include "maxorb.h"
 #include "dcbnrt.h"
 #include "dcbkrmc_itinfo.h"
 #include "dcbgen.h"
 #include "dcbopt.h"
 #include "dcborb.h"
+#include "dcbkrmc.h"
 #include "frame.h"
 C
       LOGICAL   WFCONV, MOISNO
@@ -405,6 +401,15 @@ C
 C     Only integral transformation done
 C
       IF (KTRLVL.eq.5) GOTO 3000
+C
+C     Multi-root / Multi-symmetry State-Averaged KR-SA-GASSCF + Z-Vector
+C
+      IF (MCTYPE .GE. JMCMIN .AND. LKRMC_SAMCSCF) THEN
+         CALL KRMC_SAGASSCF_RUN(CMO,DV,PV,FC,FV,FQ,FCAC,CREF,H2AC,
+     &                          GCI,GOEE,GOEP,IBEIG,WFCONV,
+     &                          WORK,KFREE,LFREE)
+         GO TO 3000
+      END IF
 C
 C     Check if only do CI (no MCSCF iterations)
 C
@@ -799,7 +804,7 @@ C
       WRITE(LUPRI,9300) CPUTID,WALLTID
 
 C     calculate 1-particle density to be exported on file - default
-      if(.not.no1pdens_save)then
+      if((.not.no1pdens_save).and.(.not.LKRMC_SAMCSCF))then
         WRITE(LUPRI,'(//A/)') ' INFO: dumping 1-particle density'//
      &  ' matrix calculated for the (converged) MCSCF wave function'//
      &  ' to file.'
@@ -3561,7 +3566,9 @@ C
 C
 !     REAL*8  CMO(*), CREF(NZCONFQ,*), WORK(*)
       REAL*8  CMO(*), CREF(*), WORK(*) ! because NZCONFQ=-1 for KR_CI with LUCIAREL
-      LOGICAL MOISNO, EX
+      LOGICAL MOISNO, EX, KRCI_GASCIP_EXPORT_REQUESTED
+      INTEGER KRCI_CI_ROOT_CONVERGED(41)
+      EXTERNAL KRCI_GASCIP_EXPORT_REQUESTED
 C
       CALL QENTER('RCIST')
       CALL RTKTIME(.TRUE.,2)
@@ -3607,7 +3614,20 @@ C
             CALL GASCIP_RCISTD(NCIROOT,THRGCI,MAXCIT,
      &                         WORK(KECI),CREF,NZCONF,WORK(KZCONF),CMO,
      &                         OPT_THR_CVEC,IOPT_STATE,ICONV_TOT,
-     &                         THRPCI,IPROPT,WORK(KFREE),LFREE)
+     &                         THRPCI,IPROPT,WORK(KFREE),LFREE,
+     &                         KRCI_CI_ROOT_CONVERGED)
+
+C           Persist the actual state-specific GASCIP 1-RDMs for a standalone
+C           KR-CI run while all roots, determinant strings, and energies are
+C           still available. The checkpoint writer is deliberately scoped to
+C           JKRRUNTYPE=2; the MCSCF density path remains unchanged.
+            IF (JKRRUNTYPE .EQ. 2 .AND.
+     &          OPT_CIPROGRAM .EQ. 'GASCIP' .AND.
+     &          KRCI_GASCIP_EXPORT_REQUESTED()) THEN
+               CALL KRCI_GASCIP_CHECKPOINT_DENS(CMO,CREF,WORK(KECI),
+     &              WORK(KZCONF),NZCONF,NZCONFQ,NCIROOT,
+     &              IOPT_SYMMETRY,KRCI_CI_ROOT_CONVERGED)
+            END IF
 
 C
             ECI = WORK(KECI)

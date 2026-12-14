@@ -1617,6 +1617,7 @@ C
 #include "priunit.h"
 #include "mxcent.h"
 #include "dcbprp.h"
+#include "dcbpsi.h"
 C
 C---------------Calling variables--------------------------------------
 C
@@ -1651,6 +1652,11 @@ C     without being able to do a replace or check for old data.
       CALL LAB_WRITE(MCCDENS,EOFLABEL)
       CLOSE(Unit=MCCDENS,Status='KEEP')
 
+C     Keep the MP2 one-particle density in CHECKPOINT only when a WFX
+C     export was requested or the explicit environment switch is on.
+      IF (WF .EQ. 'MP2 ') CALL STORE_MP2_RDM_CHECKPOINT(
+     &     DMO,NMO,NZ,DOMP2NO)
+
 C     Switch on evaluation of property output
       DOEXP = .TRUE.
 C     Add this density matrix to the list to be evaluated
@@ -1668,6 +1674,482 @@ C     Add this density matrix to the list to be evaluated
          PRP_WF(IPRP_WF) = WF
       END IF
 
+      END
+C&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&
+      SUBROUTINE STORE_MP2_RDM_CHECKPOINT(DMO,NMO,NZMAT,MP2NO_REQUESTED)
+      use checkpoint, only: checkpoint_query, checkpoint_read,
+     &                      checkpoint_write
+      use mh5, only: mh5_is_available
+      use relcc_cfg, only: relcc_ifroz_input
+C
+C     Opt-in CHECKPOINT handoff for the MP2 1-RDM used by first-order
+C     properties. The matrix keeps its full MO-basis dimension. Raw
+C     selectors record the configured correlated-space provenance.
+C     This is a density handoff, not a CI root or a new orbital set.
+C
+#include "implicit.h"
+#include "mxcent.h"
+#include "dcbprp.h"
+#include "priunit.h"
+#include "dcbmp2no.h"
+#include "dgroup.h"
+#include "symm.inc"
+#include "inpt.inc"
+#include "results.inc"
+C
+      REAL*8 DMO(*)
+      INTEGER NMO,NZMAT
+      LOGICAL MP2NO_REQUESTED
+      CHARACTER*256 ENV_VALUE
+      CHARACTER*128 BASIS_GROUP
+      CHARACTER*128 DENSITY_KIND,CONVERGENCE_STATUS,DENSITY_SCOPE
+      CHARACTER*96 MATRIX_LAYOUT
+      CHARACTER*72 ACTIVE_SELECTORS(2)
+      REAL*8, ALLOCATABLE :: REFERENCE_OCCUPATIONS(:),FULL_DMO(:)
+      REAL*8 TRACE_ELECTRONS,REFERENCE_ELECTRONS,TRACE_ERROR
+      INTEGER ENV_LEN,ENV_STATUS,I,N_OCC,SCALAR_COMPONENT
+      INTEGER BASIS_ID,BASIS_NMO(2),BASIS_NZ,BASIS_NFSYM
+      INTEGER MP2NO_ACTIVE,REFERENCE_AVAILABLE
+      INTEGER MP2_STATUS
+      LOGICAL X2C_MOBASIS,HAS_OCC,HAS_BASIS_ID
+      LOGICAL HAS_BASIS_NMO,HAS_BASIS_NZ,HAS_BASIS_NFSYM
+      LOGICAL SAVE_RDM
+C
+      ENV_VALUE = ' '
+      ENV_LEN = 0
+      ENV_STATUS = 1
+      CALL GET_ENVIRONMENT_VARIABLE('DIRAC_PGA_EXPORT_MP2_1RDM',
+     &     ENV_VALUE,ENV_LEN,ENV_STATUS)
+      SAVE_RDM = (ENV_STATUS .EQ. 0 .AND.
+     &     TRIM(ENV_VALUE) .EQ. '1')
+      IF (.NOT. SAVE_RDM) RETURN
+      IF (.NOT. MH5_IS_AVAILABLE()) RETURN
+C
+C     Associate the density with the SCF MO basis used by RELCCSD. For
+C     X2C, this is the two-component transformed basis.
+      BASIS_GROUP = '/result/wavefunctions/scf/mobasis'
+      CALL CHECKPOINT_QUERY(
+     & '/result/wavefunctions/scf/x2c_mobasis/mobasis/nz',
+     & X2C_MOBASIS)
+      IF (X2C_MOBASIS) BASIS_GROUP =
+     & '/result/wavefunctions/scf/x2c_mobasis/mobasis'
+C     Require matching dimensions before pairing this density with the
+C     checkpoint MO basis; otherwise leave the optional handoff absent.
+      CALL CHECKPOINT_QUERY(TRIM(BASIS_GROUP)//'/n_mo',HAS_BASIS_NMO)
+      CALL CHECKPOINT_QUERY(TRIM(BASIS_GROUP)//'/nz',HAS_BASIS_NZ)
+      CALL CHECKPOINT_QUERY(TRIM(BASIS_GROUP)//'/n_fsym',
+     &     HAS_BASIS_NFSYM)
+      IF (.NOT.HAS_BASIS_NMO .OR. .NOT.HAS_BASIS_NZ .OR.
+     &    .NOT.HAS_BASIS_NFSYM) THEN
+         WRITE (LUPRI,*) ' MP2 density handoff skipped: ',
+     &                   'basis metadata'
+         RETURN
+      END IF
+      CALL CHECKPOINT_READ(TRIM(BASIS_GROUP)//'/n_mo',
+     &     IDATA=BASIS_NMO)
+      CALL CHECKPOINT_READ(TRIM(BASIS_GROUP)//'/nz',IDATA=BASIS_NZ)
+      CALL CHECKPOINT_READ(TRIM(BASIS_GROUP)//'/n_fsym',
+     &     IDATA=BASIS_NFSYM)
+      IF (SUM(BASIS_NMO) .NE. NMO .OR. BASIS_NZ .NE. NZMAT .OR.
+     &    BASIS_NFSYM .NE. NFSYM) THEN
+         WRITE (LUPRI,*) ' MP2 density handoff skipped: ',
+     &                   'basis dimensions'
+         RETURN
+      END IF
+      BASIS_ID = 0
+      CALL CHECKPOINT_QUERY(TRIM(BASIS_GROUP)//'/mobasis_id',
+     &     HAS_BASIS_ID)
+      IF (HAS_BASIS_ID) CALL CHECKPOINT_READ(
+     &     TRIM(BASIS_GROUP)//'/mobasis_id',IDATA=BASIS_ID)
+C
+C     ADD_TWO_FOCK adds the closed-shell/open-shell SCF reference to the
+C     MP2 correction density. Apply that established convention to a private
+C     copy, leaving the legacy property/CCDENS matrix untouched.
+      ALLOCATE(FULL_DMO(NMO*NMO*NZMAT))
+      FULL_DMO(1:NMO*NMO*NZMAT) = DMO(1:NMO*NMO*NZMAT)
+      CALL ADD_TWO_FOCK(FULL_DMO,NOZG,0)
+C     The trace of a quaternion/complex MO-basis 1-RDM is its scalar
+C     component diagonal. Compare it with the electron count from the
+C     matching SCF occupation vector when it is present in CHECKPOINT.
+      SCALAR_COMPONENT = IPQTOQ(1,0)
+      IF (SCALAR_COMPONENT .LT. 1 .OR.
+     &    SCALAR_COMPONENT .GT. NZMAT) THEN
+         WRITE (LUPRI,*) ' MP2 density handoff skipped: ',
+     &                   'invalid scalar component mapping'
+         DEALLOCATE(FULL_DMO)
+         RETURN
+      END IF
+      TRACE_ELECTRONS = 0.0D0
+      DO I = 1,NMO
+         TRACE_ELECTRONS = TRACE_ELECTRONS +
+     &        FULL_DMO(I+(I-1)*NMO+(SCALAR_COMPONENT-1)*NMO*NMO)
+      END DO
+      REFERENCE_AVAILABLE = 0
+      REFERENCE_ELECTRONS = 0.0D0
+      TRACE_ERROR = 0.0D0
+      N_OCC = 0
+      CALL CHECKPOINT_QUERY(TRIM(BASIS_GROUP)//'/occupations',
+     &     HAS_OCC,N_OCC)
+      IF (HAS_OCC .AND. N_OCC .EQ. NMO) THEN
+         ALLOCATE(REFERENCE_OCCUPATIONS(N_OCC))
+         CALL CHECKPOINT_READ(TRIM(BASIS_GROUP)//'/occupations',
+     &        RDATA=REFERENCE_OCCUPATIONS)
+         REFERENCE_ELECTRONS = 2.0D0*SUM(REFERENCE_OCCUPATIONS)
+         TRACE_ERROR = TRACE_ELECTRONS-REFERENCE_ELECTRONS
+         REFERENCE_AVAILABLE = 1
+         DEALLOCATE(REFERENCE_OCCUPATIONS)
+      END IF
+C
+C     Preserve raw MP2-NO selectors and RELCCSD frozen-space metadata.
+C     The full-size matrix may reflect a restricted input space; raw
+C     selector expressions are not resolved to MO indices here.
+      ACTIVE_SELECTORS = ' '
+      MP2NO_ACTIVE = 0
+      DENSITY_SCOPE =
+     & 'Full NMO layout; RELCCSD scope in NFROZ/input metadata'
+      IF (MP2NO_REQUESTED) THEN
+         MP2NO_ACTIVE = 1
+         ACTIVE_SELECTORS(1:NFSYM) = VECMP2NO(1:NFSYM)
+         DENSITY_SCOPE =
+     &    'Full NMO layout; MP2-NO scope described by raw selectors'
+      END IF
+C
+      IF (NOZG) THEN
+         DENSITY_KIND = 'MP2 unrelaxed total spinor 1-RDM'
+         CONVERGENCE_STATUS =
+     &    'unrelaxed perturbative 1-RDM; no iterative density solve'
+      ELSE
+         DENSITY_KIND = 'MP2 Z-vector relaxed total spinor 1-RDM'
+         CONVERGENCE_STATUS =
+     &    'MP2ZVEC returned; its convergence flag is not exposed here'
+      END IF
+      MATRIX_LAYOUT =
+     & 'Fortran DMO(i,j,k); scalar k=IPQTOQ(1,0); full size'
+      MP2_STATUS = IMSTAT(5)
+C
+      CALL CHECKPOINT_WRITE(
+     & '/result/wavefunctions/mbpt/method',SDATA='MP2')
+      CALL CHECKPOINT_WRITE(
+     & '/result/wavefunctions/mbpt/e_corr',RDATA=EMP2)
+      CALL CHECKPOINT_WRITE(
+     & '/result/wavefunctions/mbpt/energy',RDATA=ESCF+EMP2)
+      CALL CHECKPOINT_WRITE(
+     & '/result/wavefunctions/mbpt/mp2_density/density_mo',
+     & RDATA=FULL_DMO(1:NMO*NMO*NZMAT))
+      CALL CHECKPOINT_WRITE(
+     & '/result/wavefunctions/mbpt/mp2_density/n_mo',IDATA=NMO)
+      CALL CHECKPOINT_WRITE(
+     & '/result/wavefunctions/mbpt/mp2_density/nz',IDATA=NZMAT)
+      CALL CHECKPOINT_WRITE(
+     & '/result/wavefunctions/mbpt/mp2_density/n_fsym',IDATA=NFSYM)
+      CALL CHECKPOINT_WRITE(
+     & '/result/wavefunctions/mbpt/mp2_density/relcc_n_sym',
+     & IDATA=NSYMRP)
+      CALL CHECKPOINT_WRITE(
+     & '/result/wavefunctions/mbpt/mp2_density/basis_group',
+     & SDATA=TRIM(BASIS_GROUP))
+      CALL CHECKPOINT_WRITE(
+     & '/result/wavefunctions/mbpt/mp2_density/basis_mobasis_id',
+     & IDATA=BASIS_ID)
+      CALL CHECKPOINT_WRITE(
+     & '/result/wavefunctions/mbpt/mp2_density/'//
+     & 'basis_dimensions_verified',IDATA=1)
+      CALL CHECKPOINT_WRITE(
+     & '/result/wavefunctions/mbpt/mp2_density/'//
+     & 'reference_density_added',IDATA=1)
+      CALL CHECKPOINT_WRITE(
+     & '/result/wavefunctions/mbpt/mp2_density/matrix_layout',
+     & SDATA=TRIM(MATRIX_LAYOUT))
+      CALL CHECKPOINT_WRITE(
+     & '/result/wavefunctions/mbpt/mp2_density/density_scope',
+     & SDATA=TRIM(DENSITY_SCOPE))
+      CALL CHECKPOINT_WRITE(
+     & '/result/wavefunctions/mbpt/mp2_density/density_kind',
+     & SDATA=TRIM(DENSITY_KIND))
+      CALL CHECKPOINT_WRITE(
+     & '/result/wavefunctions/mbpt/mp2_density/zvector_requested',
+     & IDATA=1-MERGE(1,0,NOZG))
+      CALL CHECKPOINT_WRITE(
+     & '/result/wavefunctions/mbpt/mp2_density/mp2_energy_status',
+     & IDATA=MP2_STATUS)
+      CALL CHECKPOINT_WRITE(
+     & '/result/wavefunctions/mbpt/mp2_density/convergence_status',
+     & SDATA=TRIM(CONVERGENCE_STATUS))
+      CALL CHECKPOINT_WRITE(
+     & '/result/wavefunctions/mbpt/mp2_density/'//
+     & 'zvector_convergence_available',IDATA=0)
+      CALL CHECKPOINT_WRITE(
+     & '/result/wavefunctions/mbpt/mp2_density/density_trace',
+     & RDATA=TRACE_ELECTRONS)
+      CALL CHECKPOINT_WRITE(
+     & '/result/wavefunctions/mbpt/mp2_density/'//
+     & 'trace_reference_available',
+     & IDATA=REFERENCE_AVAILABLE)
+      IF (REFERENCE_AVAILABLE .EQ. 1) THEN
+         CALL CHECKPOINT_WRITE(
+     &    '/result/wavefunctions/mbpt/mp2_density/reference_electrons',
+     &    RDATA=REFERENCE_ELECTRONS)
+         CALL CHECKPOINT_WRITE(
+     &    '/result/wavefunctions/mbpt/mp2_density/trace_error',
+     &    RDATA=TRACE_ERROR)
+      END IF
+      CALL CHECKPOINT_WRITE(
+     & '/result/wavefunctions/mbpt/mp2_density/mp2no_active_selector',
+     & IDATA=MP2NO_ACTIVE)
+      CALL CHECKPOINT_WRITE(
+     & '/result/wavefunctions/mbpt/mp2_density/'//
+     & 'active_selectors_resolved',
+     & IDATA=0)
+      CALL CHECKPOINT_WRITE(
+     & '/result/wavefunctions/mbpt/mp2_density/frozen_orbitals',
+     & IDATA=NFROZ(1:NSYMRP))
+      CALL CHECKPOINT_WRITE(
+     & '/result/wavefunctions/mbpt/mp2_density/active_selectors',
+     & SARRAY=ACTIVE_SELECTORS(1:NFSYM),SLEN=72)
+      CALL CHECKPOINT_WRITE(
+     & '/result/wavefunctions/mbpt/mp2_density/'//
+     & 'relcc_freeze_input_mask',
+     & IDATA=MERGE(1,0,RELCC_IFROZ_INPUT))
+      CALL CHECKPOINT_WRITE(
+     & '/result/wavefunctions/mbpt/mp2_density/'//
+     & 'correlated_selector_source',
+     & SDATA='/input/dirac_inp and RELCCSD NFROZ/IFROZ settings')
+      DEALLOCATE(FULL_DMO)
+C
+      END
+C&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&
+      LOGICAL FUNCTION CCSDG_WFX_REQUESTED()
+      use mh5, only: mh5_is_available
+      implicit none
+#include "mxcent.h"
+#include "dcbprp.h"
+      character(len=16) :: ENV_VALUE
+      integer :: ENV_STATUS
+
+      call get_environment_variable('DIRAC_PGA_EXPORT_CCSDG_1RDM',
+     &                              ENV_VALUE,status=ENV_STATUS)
+      CCSDG_WFX_REQUESTED=MH5_IS_AVAILABLE() .and.
+     &     (ENV_STATUS.eq.0 .and. trim(ENV_VALUE).eq.'1')
+      END
+C&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&
+      SUBROUTINE STORE_CCSDG_RDM(DMO,NOZG,LAMBDA_CONV,LAMBDA_RMS,
+     &     LAMBDA_NITER,LAMBDA_TOL,FULL_CCSD)
+      use checkpoint, only: checkpoint_query, checkpoint_read,
+     &                     checkpoint_write
+      implicit none
+#include "dcborb.h"
+#include "dcbdhf.h"
+#include "dgroup.h"
+#include "priunit.h"
+C
+C     Persist the CCSDG Lambda 1-RDM in explicit Kramers-spinor form.
+C     DMO is the cc_density correction. Reference restoration and scaling
+C     mirror GET_CC_DENSITY for WF='CCSD'. IPQTOQ(:,0) maps the
+C     packed totally symmetric block to the full quaternion components.
+C
+      logical, intent(in) :: NOZG,LAMBDA_CONV,FULL_CCSD
+      real*8, intent(in) :: DMO(NORBT,NORBT,NZ),LAMBDA_RMS,LAMBDA_TOL
+      integer, intent(in) :: LAMBDA_NITER
+      real*8, allocatable :: DMO_FULL(:,:,:),RDM_RE(:),RDM_IM(:)
+      complex*16, allocatable :: D_SPINOR(:,:)
+      character(len=40) :: DENSITY_KIND
+      character(len=80) :: DENSITY_BASIS
+      character(len=160) :: ORBITAL_ORDER
+      integer :: ACTIVE(1),N_MO_META(1),N_SPINORS_META(1),NZ_META(1)
+      integer :: N_FSYM_META(1),N_POSITRONIC_META(1)
+      integer :: N_ELECTRONS_META(1)
+      integer :: N_OPEN_META(1)
+      integer :: AMP_CONV_META(1),AMP_NITER_META(1)
+      integer :: LAMBDA_CONV_META(1),LAMBDA_NITER_META(1)
+      integer :: I,J,K,P,Q,UP,BP,UQ,BQ,INDEX
+      integer, allocatable :: N_MO_IRREP(:)
+      real*8 :: DQ(4),ELECTRON_COUNT,ELECTRON_ERROR
+      real*8 :: HERMITICITY_RESIDUAL,AMP_RMS_META(1),AMP_TOL_META(1)
+      logical :: EXIST
+      real*8, parameter :: HALF=0.5D0
+
+      ACTIVE(1)=0
+      call checkpoint_write('/result/wavefunctions/ccsdg/active',
+     &                      idata=ACTIVE)
+      if (.not.NOZG .or. (NZ.ne.1 .and. NZ.ne.2 .and. NZ.ne.4)
+     &    .or. NOPEN.ne.0 .or. .not.FULL_CCSD) then
+         write(LUPRI,'(A,2(I0,1X),2(L1,1X))')
+     &      ' CCSDG handoff unsupported (NZ, NOPEN, NOZG, CCSD): ',
+     &      NZ,NOPEN,NOZG,FULL_CCSD
+         return
+      endif
+      if (MINVAL(IPQTOQ(1:NZ,0)).lt.1 .or.
+     &    MAXVAL(IPQTOQ(1:NZ,0)).gt.4) return
+      if (NORBT.lt.1) return
+      if (NORBT.gt.(HUGE(NORBT)/NORBT)/4) then
+         write(LUPRI,'(A)') ' CCSDG handoff: spinor density too large'
+         return
+      endif
+      if (.not.LAMBDA_CONV) then
+         write(LUPRI,'(A,I0,2(1X,ES15.7))')
+     &      ' CCSDG handoff: Lambda iterations, residual, tolerance: ',
+     &      LAMBDA_NITER,LAMBDA_RMS,LAMBDA_TOL
+         return
+      endif
+      if (.not.(LAMBDA_TOL.gt.0.0D0)) return
+      if (.not.(LAMBDA_RMS.ge.0.0D0 .and.
+     &          LAMBDA_RMS.le.LAMBDA_TOL)) return
+
+      call checkpoint_query(
+     & '/result/wavefunctions/ccsdg/amplitude_converged',exist=EXIST)
+      if (.not.EXIST) return
+      call checkpoint_read(
+     & '/result/wavefunctions/ccsdg/amplitude_converged',
+     & idata=AMP_CONV_META)
+      call checkpoint_query(
+     & '/result/wavefunctions/ccsdg/amplitude_iterations',exist=EXIST)
+      if (.not.EXIST) return
+      call checkpoint_read(
+     & '/result/wavefunctions/ccsdg/amplitude_iterations',
+     & idata=AMP_NITER_META)
+      call checkpoint_query('/result/wavefunctions/ccsdg/amplitude_rms',
+     &                      exist=EXIST)
+      if (.not.EXIST) return
+      call checkpoint_read('/result/wavefunctions/ccsdg/amplitude_rms',
+     &                      rdata=AMP_RMS_META)
+      call checkpoint_query(
+     & '/result/wavefunctions/ccsdg/amplitude_tolerance',exist=EXIST)
+      if (.not.EXIST) return
+      call checkpoint_read(
+     & '/result/wavefunctions/ccsdg/amplitude_tolerance',
+     & rdata=AMP_TOL_META)
+      if (AMP_CONV_META(1).ne.1) return
+      if (AMP_NITER_META(1).lt.0 .or. LAMBDA_NITER.lt.0) return
+      if (.not.(AMP_TOL_META(1).gt.0.0D0)) return
+      if (.not.(AMP_RMS_META(1).ge.0.0D0 .and.
+     &          AMP_RMS_META(1).le.AMP_TOL_META(1))) return
+
+      allocate(DMO_FULL(NORBT,NORBT,NZ))
+      DMO_FULL=DMO
+      CALL ADD_TWO_FOCK(DMO_FULL,.TRUE.,0)
+      CALL DSCAL(NZ*NORBT*NORBT,HALF,DMO_FULL,1)
+
+      allocate(D_SPINOR(2*NORBT,2*NORBT))
+      D_SPINOR=(0.0D0,0.0D0)
+      do Q=1,NORBT
+         UQ=2*Q-1
+         BQ=2*Q
+         do P=1,NORBT
+            UP=2*P-1
+            BP=2*P
+            DQ=0.0D0
+            do K=1,NZ
+               DQ(IPQTOQ(K,0))=DMO_FULL(P,Q,K)
+            end do
+            D_SPINOR(UP,UQ)=CMPLX(DQ(1),DQ(2),KIND=8)
+            D_SPINOR(UP,BQ)=CMPLX(DQ(3),DQ(4),KIND=8)
+            D_SPINOR(BP,UQ)=CMPLX(-DQ(3),DQ(4),KIND=8)
+            D_SPINOR(BP,BQ)=CMPLX(DQ(1),-DQ(2),KIND=8)
+         end do
+      end do
+
+      HERMITICITY_RESIDUAL=MAXVAL(ABS(D_SPINOR-
+     &                         CONJG(TRANSPOSE(D_SPINOR))))
+      if (.not.(HERMITICITY_RESIDUAL.le.1.0D-12)) then
+         write(LUPRI,'(A,ES15.7)')
+     &      ' CCSDG handoff: Hermiticity residual ',HERMITICITY_RESIDUAL
+         deallocate(DMO_FULL,D_SPINOR)
+         return
+      endif
+      D_SPINOR=HALF*(D_SPINOR+CONJG(TRANSPOSE(D_SPINOR)))
+      ELECTRON_COUNT=0.0D0
+      do I=1,2*NORBT
+         ELECTRON_COUNT=ELECTRON_COUNT+REAL(D_SPINOR(I,I),KIND=8)
+      end do
+      ELECTRON_ERROR=ELECTRON_COUNT-DBLE(NELECT)
+      if (.not.(DABS(ELECTRON_ERROR).le.1.0D-6)) then
+         write(LUPRI,'(A,ES15.7)')
+     &      ' CCSDG handoff: electron-trace residual ',ELECTRON_ERROR
+         deallocate(DMO_FULL,D_SPINOR)
+         return
+      endif
+
+      allocate(RDM_RE((2*NORBT)*(2*NORBT)))
+      allocate(RDM_IM((2*NORBT)*(2*NORBT)))
+      do I=1,2*NORBT
+         do J=1,2*NORBT
+            INDEX=(I-1)*(2*NORBT)+J
+            RDM_RE(INDEX)=REAL(D_SPINOR(I,J),KIND=8)
+            RDM_IM(INDEX)=AIMAG(D_SPINOR(I,J))
+         end do
+      end do
+
+      DENSITY_KIND='CCSDG_LAMBDA_UNRELAXED'
+      DENSITY_BASIS='DIRAC Kramers-spinor MO basis'
+     & //' (quaternion-expanded)'
+      ORBITAL_ORDER='DIRAC MO order: irrep-major Kramers pairs; '
+     & //'unbarred then barred spinors per pair'
+      allocate(N_MO_IRREP(NFSYM))
+      N_MO_META(1)=NORBT
+      N_SPINORS_META(1)=2*NORBT
+      NZ_META(1)=NZ
+      N_FSYM_META(1)=NFSYM
+      N_POSITRONIC_META(1)=SUM(NPSH(1:NFSYM))
+      N_ELECTRONS_META(1)=NELECT
+      N_OPEN_META(1)=NOPEN
+      LAMBDA_CONV_META(1)=MERGE(1,0,LAMBDA_CONV)
+      LAMBDA_NITER_META(1)=LAMBDA_NITER
+      N_MO_IRREP(1:NFSYM)=NORB(1:NFSYM)
+
+      call checkpoint_write('/result/wavefunctions/ccsdg/density_kind',
+     &                      sdata=DENSITY_KIND)
+      call checkpoint_write('/result/wavefunctions/ccsdg/density_basis',
+     &                      sdata=DENSITY_BASIS)
+      call checkpoint_write('/result/wavefunctions/ccsdg/n_mo',
+     &                      idata=N_MO_META)
+      call checkpoint_write('/result/wavefunctions/ccsdg/n_spinors',
+     &                      idata=N_SPINORS_META)
+      call checkpoint_write('/result/wavefunctions/ccsdg/nz',
+     &                      idata=NZ_META)
+      call checkpoint_write('/result/wavefunctions/ccsdg/n_fsym',
+     &                      idata=N_FSYM_META)
+      call checkpoint_write(
+     & '/result/wavefunctions/ccsdg/n_mo_per_irrep',
+     & idata=N_MO_IRREP(1:NFSYM))
+      call checkpoint_write('/result/wavefunctions/ccsdg/n_positronic',
+     &                      idata=N_POSITRONIC_META)
+      call checkpoint_write(
+     & '/result/wavefunctions/ccsdg/n_electrons_reference',
+     & idata=N_ELECTRONS_META)
+      call checkpoint_write(
+     & '/result/wavefunctions/ccsdg/n_open_shells',
+     & idata=N_OPEN_META)
+      call checkpoint_write(
+     & '/result/wavefunctions/ccsdg/electron_count',
+     & rdata=[ELECTRON_COUNT])
+      call checkpoint_write(
+     & '/result/wavefunctions/ccsdg/electron_count_error',
+     & rdata=[ELECTRON_ERROR])
+      call checkpoint_write(
+     & '/result/wavefunctions/ccsdg/hermiticity_residual',
+     & rdata=[HERMITICITY_RESIDUAL])
+      call checkpoint_write(
+     & '/result/wavefunctions/ccsdg/lambda_converged',
+     & idata=LAMBDA_CONV_META)
+      call checkpoint_write(
+     & '/result/wavefunctions/ccsdg/lambda_iterations',
+     & idata=LAMBDA_NITER_META)
+      call checkpoint_write('/result/wavefunctions/ccsdg/lambda_rms',
+     &                      rdata=[LAMBDA_RMS])
+      call checkpoint_write(
+     & '/result/wavefunctions/ccsdg/lambda_tolerance',
+     & rdata=[LAMBDA_TOL])
+      call checkpoint_write('/result/wavefunctions/ccsdg/orbital_order',
+     &                      sdata=ORBITAL_ORDER)
+      call checkpoint_write('/result/wavefunctions/ccsdg/rdm_re',
+     &                      rdata=RDM_RE)
+      call checkpoint_write('/result/wavefunctions/ccsdg/rdm_im',
+     &                      rdata=RDM_IM)
+      ACTIVE(1)=1
+      call checkpoint_write('/result/wavefunctions/ccsdg/active',
+     &                      idata=ACTIVE)
+
+      deallocate(DMO_FULL,D_SPINOR,RDM_RE,RDM_IM,N_MO_IRREP)
       END
 C&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&
       SUBROUTINE STORE_EOM_DENSITY (WF,STATE,DMO)

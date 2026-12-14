@@ -4546,6 +4546,7 @@ C           FIXME: run over symmetries instead of transforming the
 C           whole matrix.
 C
             CALL DVSCT(DV,WORK(KDVF))
+            IF (JTIMOP .EQ. 1) CALL DMOLI_ACTCONJ(WORK(KBTMP),IREP)
 #ifdef UNDEF
             CALL QGEMM(NORBT,NORBT,NORBT,D1,
      &           'T','N',IPQTOQ(1,0),WORK(KDVF),NORBT,NORBT,NZ,
@@ -4709,6 +4710,7 @@ C           FIXME: run over symmetries instead of transforming the
 C           whole matrix.
 C
             CALL DVSCT(DV,WORK(KDVF))
+            IF (JTIMOP .EQ. 1) CALL DMOLI_ACTCONJ(WORK(KBTMP),IREP)
             CALL QGEMM(NORBT,NORBT,NORBT,D1,
      &           'T','N',IPQTOQ(1,0),WORK(KBTMP),NORBT,NORBT,NZ,
      &           'N','N',IPQTOQ(1,0),WORK(KDVF),NORBT,NORBT,NZ,
@@ -4745,6 +4747,39 @@ C
 C
       RETURN
 C
+      END
+C&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&
+C  /* Deck dmoli_actconj */
+      SUBROUTINE DMOLI_ACTCONJ(BTMP,IREP)
+C***********************************************************************
+C
+C     Active modified density of DMOLITX1 for a time-symmetric orbital
+C     trial vector B (anti-Hermitian quaternion matrix).
+C
+C     The inactive modified density is built from B^+ (FULMAT followed
+C     by DSCAL(-1) gives BMAT(s,i) = conj(B(i,s))). The active one was
+C     built as (B^T)*DV with a plain transpose, which equals B^+ only for
+C     the real quaternion unit: for the i, j, k units it had the opposite
+C     sign, so the one-index transformed active Fock matrix FVX was wrong
+C     for imaginary rotations in complex and quaternion groups (orbital
+C     Hessian of KR-MCSCF / KR-SA-GASSCF for imaginary inactive-active
+C     rotations off by up to 4 hartree for H2O in Cs, checked against
+C     finite differences of the analytic gradient).
+C     Negate the non-real quaternion components of BTMP, so that the
+C     following QGEMM('T') gives B^+ * DV. Real groups (NZ = 1) are
+C     unchanged; time-antisymmetric trial vectors are left as they were.
+C
+C***********************************************************************
+#include "implicit.h"
+#include "maxorb.h"
+#include "dgroup.h"
+#include "dcborb.h"
+      DIMENSION BTMP(N2ORBX,NZ)
+      DO IZ = 1, NZ
+         IF (IPQTOQ(IZ,IREP) .NE. 1) CALL DSCAL(N2ORBX,-1.0D0,
+     &        BTMP(1,IZ),1)
+      END DO
+      RETURN
       END
 C&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&
 C  /* Deck dvsct */

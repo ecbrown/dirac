@@ -201,7 +201,7 @@ Specify fixed experimental configuration (no rotational average). The orientatio
 
 keyword(NROTAV)
 
-As described under the .BED keyword,  `Lebedev quadrature <https://en.wikipedia.org/wiki/Lebedev_quadrature>`_ is employed for rotational average. This quadrature over the solid angles can integrate a spherical harmonic to high accuracy with a maximum angular momentum :math:`L_\mbox{max}`. The default value of :math:`L_\mbox{max}` is presently 5, but can be reset with this keyword.
+As described under the .BED keyword,  `Lebedev quadrature <https://en.wikipedia.org/wiki/Lebedev_quadrature>`_ is employed for rotational average. This quadrature over the solid angles can integrate a spherical harmonic to high accuracy with a maximum angular momentum :math:`L_{\mbox{max}}`. The default value of :math:`L_{\mbox{max}}` is presently 5, but can be reset with this keyword.
 
 keyword(BEDCON)
 

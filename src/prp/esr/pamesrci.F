@@ -148,6 +148,7 @@ C dcbgascip.h : IMK2(), NMK2(), MINMK2, MAXMK2
 #include "dgroup.h"
 C
       DIMENSION CMO(*), WORK(*)
+      INTEGER GASCIP_ROOT_CONV(41)
       CHARACTER SZTRA(2,4)*200
 C
       CALL QENTER('ESR_RESOLVE')
@@ -232,7 +233,8 @@ C
      &                     WORK(K_EIGVAL),WORK(K_EIGVXX),NZCONF,
      &                     WORK(KZCONF), CMO,
      &                     THR_CVEC_ESR, 0, ICONV_TOT,
-     &                     THRPCI_ESR,IPR_GASCIP,WORK(KFREE), LFREE)
+     &                     THRPCI_ESR,IPR_GASCIP,WORK(KFREE), LFREE,
+     &                     GASCIP_ROOT_CONV)
 
 C        CALL GASCIP_RCISTD(N_ROOTS,RTHRCI,MAX_CI_IT,
 C     &                     ECI,CVECS,NDET,IDET,CMO,

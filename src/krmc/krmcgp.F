@@ -1187,6 +1187,7 @@ C
 C
 #include "dcborb.h"
 #include "dcbopt.h"
+#include "dcbham.h"
 #include "dgroup.h"
 #include "dcbbas.h"
 C
@@ -1199,7 +1200,11 @@ C
 C     Matrix to hold orbitals.
 C
       CALL MEMGET('REAL',KSAO,N2BBASX,WORK,KFREE,LFREE)
-      CALL GTOVLX(WORK(KSAO),D1)
+      IF (LEVYLE) THEN
+         CALL GTOVLX(WORK(KSAO),SSMTRC)
+      ELSE
+         CALL GTOVLX(WORK(KSAO),D1)
+      END IF
       WRITE (LUPRI,'(/A)')
      &   ' -> Gram-Schmidt orthonormalizing MO coefficients.'
       call flshfo(lupri)
@@ -1231,33 +1236,53 @@ C
             CALL QNORM(WORK(KSAO1),CMO(1+ICMOQ(I)),NFBASI,NORBI,
      &                 NZ,IPQTOQ(1,0),IRETUR,WORK(KSCR1),WORK(KSCR2))
          ELSE
-C           --- change CMO order from positron,electron to
-C               electron,positron for the Gram-Schmidt
-C               orthonormalization,
-C               because we want to start with the occupied orbitals
-            CALL MEMGET('REAL',KCMO1,NFBASI*NORBI*NZ,WORK,KFREE,LFREE)
             NPSHI = NPSH(I)
             NESHI = NESH(I)
             LPCMO = NPSHI * NFBASI
             LECMO = NESHI * NFBASI
-            JCMO  = 1+ICMOQ(I)
-            JCMO1 = KCMO1
-            DO IZ = 1,NZ
-               CALL DCOPY(LPCMO,CMO(JCMO),1,WORK(JCMO1+LECMO),1)
-               CALL DCOPY(LECMO,CMO(JCMO+LPCMO),1,WORK(JCMO1),1)
-               JCMO  = JCMO  + NORBI*NFBASI
-               JCMO1 = JCMO1 + NORBI*NFBASI
-            END DO
-            CALL QNORM(WORK(KSAO1),WORK(KCMO1),NFBASI,NORBI,
-     &                 NZ,IPQTOQ(1,0),IRETUR,WORK(KSCR1),WORK(KSCR2))
-            JCMO  = 1+ICMOQ(I)
-            JCMO1 = KCMO1
-            DO IZ = 1,NZ
-               CALL DCOPY(LPCMO,WORK(JCMO1+LECMO),1,CMO(JCMO),1)
-               CALL DCOPY(LECMO,WORK(JCMO1),1,CMO(JCMO+LPCMO),1)
-               JCMO  = JCMO  + NORBI*NFBASI
-               JCMO1 = JCMO1 + NORBI*NFBASI
-            END DO
+            IF (LEVYLE) THEN
+C              In Levy-Leblond (SSMTRC = 0), orthonormalize only the NESHI
+C              electronic spinors under S_LL while preserving positronic columns
+               CALL MEMGET('REAL',KCMO1,NFBASI*NESHI*NZ,
+     &                     WORK,KFREE,LFREE)
+               JCMO  = 1+ICMOQ(I)
+               JCMO1 = KCMO1
+               DO IZ = 1,NZ
+                  CALL DCOPY(LECMO,CMO(JCMO+LPCMO),1,WORK(JCMO1),1)
+                  JCMO  = JCMO  + NORBI*NFBASI
+                  JCMO1 = JCMO1 + NESHI*NFBASI
+               END DO
+               CALL QNORM(WORK(KSAO1),WORK(KCMO1),NFBASI,NESHI,
+     &                    NZ,IPQTOQ(1,0),IRETUR,WORK(KSCR1),WORK(KSCR2))
+               JCMO  = 1+ICMOQ(I)
+               JCMO1 = KCMO1
+               DO IZ = 1,NZ
+                  CALL DCOPY(LECMO,WORK(JCMO1),1,CMO(JCMO+LPCMO),1)
+                  JCMO  = JCMO  + NORBI*NFBASI
+                  JCMO1 = JCMO1 + NESHI*NFBASI
+               END DO
+            ELSE
+               CALL MEMGET('REAL',KCMO1,NFBASI*NORBI*NZ,
+     &                     WORK,KFREE,LFREE)
+               JCMO  = 1+ICMOQ(I)
+               JCMO1 = KCMO1
+               DO IZ = 1,NZ
+                  CALL DCOPY(LPCMO,CMO(JCMO),1,WORK(JCMO1+LECMO),1)
+                  CALL DCOPY(LECMO,CMO(JCMO+LPCMO),1,WORK(JCMO1),1)
+                  JCMO  = JCMO  + NORBI*NFBASI
+                  JCMO1 = JCMO1 + NORBI*NFBASI
+               END DO
+               CALL QNORM(WORK(KSAO1),WORK(KCMO1),NFBASI,NORBI,
+     &                    NZ,IPQTOQ(1,0),IRETUR,WORK(KSCR1),WORK(KSCR2))
+               JCMO  = 1+ICMOQ(I)
+               JCMO1 = KCMO1
+               DO IZ = 1,NZ
+                  CALL DCOPY(LPCMO,WORK(JCMO1+LECMO),1,CMO(JCMO),1)
+                  CALL DCOPY(LECMO,WORK(JCMO1),1,CMO(JCMO+LPCMO),1)
+                  JCMO  = JCMO  + NORBI*NFBASI
+                  JCMO1 = JCMO1 + NORBI*NFBASI
+               END DO
+            END IF
          END IF
 C
          CALL MEMREL('RGMCMO.QNORM',WORK,KWORK,KSCR1,KFREE,LFREE)

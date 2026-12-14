@@ -31,7 +31,7 @@
 #include "dummy.h"
 #include "maxash.h"
 !
-      PARAMETER (NTABLE = 36)
+      PARAMETER (NTABLE = 43)
       PARAMETER (RTOL = 1.0D-15,D1 = 1.0D0,D0=0.0D0,D2=2.0D00)
 !
       LOGICAL SET, NEWDEF, LBIT, RESET
@@ -65,6 +65,11 @@ C
       character(len=400)              :: input_line
       character(len=400)              :: test_string
       integer                         :: ios, islash, icomment
+      integer                         :: isym_sa, nrt_sa, ntot_sa, k_sa
+      integer                         :: ipr_sa, isyx_sa, itrx_sa
+      real(8)                         :: pfac_sa(1)
+      character(len=16)               :: pnam_sa
+      character(len=8)                :: plab_sa(1)
 
       SAVE SET
       DATA TABLE /'.THRESH','.PRINT ','.MAX MA','.MAX MI','.NR ALW',
@@ -74,7 +79,8 @@ C
      &            '.GASSH ','.GASSPC','.MK2REF','.MK2DEL','.FREEZE',
      &            '.CI PRO','.INACTI','.CASSCF','.GAS SH','.SYMMET',
      &            '.NO1pDE','.MEMFAC','.NOCKJZ','.SVRONO','.WITHEP',
-     &            '.MVOFAC'/
+     &            '.MVOFAC','.SAMCSC','.CIROOT','.WSTATE','.KUMODE',
+     &            '.ZVECTO','.NOZVEC','.CVSROT'/
       DATA SET/.FALSE./
 C
 C
@@ -109,6 +115,20 @@ C
       krmc_save_reordered_nos = .false.
 !     initialize logical flag for new full-ci input 
       KRMC_full_ci  = .false.
+!     initialize state-averaged KR-SA-GASSCF settings
+      LKRMC_SAMCSCF       = .false.
+      LKRMC_ALLSYM        = .false.
+      LKRMC_KUMODE        = .false.
+      LKRMC_DOZVEC        = .true.
+      LKRMC_WSTATE_SET    = .false.
+      NKRMC_SAMC_TOTROOTS = 0
+      IKRMC_CVSGAS        = 0
+      DO I = 1, MXSAMC_SYMS
+         NKRMC_CIROOTS(I) = 0
+      END DO
+      DO I = 1, MXSAMC_ROOTS
+         DKRMC_SAWGT(I) = 0.0D0
+      END DO
 C
 C     Initialize /CBIKRMC/
 C     ===================
@@ -202,7 +222,8 @@ C
                     GO TO (1, 2, 3, 4, 5, 6, 7, 8, 9,10,
      &                    11,12,13,14,15,16,17,18,19,20,
      &                    21,22,23,24,25,26,27,28,29,30,
-     &                    31,32,33,34,35,36), I
+     &                    31,32,33,34,35,36,37,38,39,40,
+     &                    41,42,43), I
                  END IF
   200         CONTINUE
               IF (WORD .EQ. '.OPTION') THEN
@@ -576,6 +597,83 @@ C&&&  .WITHEP  -- include e-p rotations in MCSCF optimization
 C&&&  .MVOFAC  -- factor on FV for modified virtual and inactive orbitals
                   READ(LUCMD,*) DKRMC_MVOFAC
                GO TO 100
+ 37            CONTINUE
+C&&&  .SAMCSCF -- state-averaged KR-SA-GASSCF (optional N roots on next line)
+                  READ(LUCMD,'(A)',IOSTAT=ios) input_line
+                  IF (ios .EQ. 0) THEN
+                     test_string = ADJUSTL(input_line)
+                     IF (test_string(1:1) .EQ. '.' .OR.
+     &                   test_string(1:1) .EQ. '*' .OR.
+     &                   test_string(1:1) .EQ. '!' .OR.
+     &                   test_string(1:1) .EQ. '#') THEN
+                        BACKSPACE(LUCMD)
+                        LKRMC_SAMCSCF = .TRUE.
+                     ELSE
+                        READ(test_string,*,IOSTAT=ios)
+     &                       NKRMC_SAMC_TOTROOTS
+                        IF (ios .NE. 0 .OR.
+     &                      NKRMC_SAMC_TOTROOTS .LT. 1 .OR.
+     &                      NKRMC_SAMC_TOTROOTS .GT. MXSAMC_ROOTS) THEN
+                           CALL QUIT('*** ERROR in *KRMCSCF *** ' //
+     &                     'Invalid root count for .SAMCSCF')
+                        END IF
+                        LKRMC_SAMCSCF = .TRUE.
+                        LKRMC_ALLSYM  = .TRUE.
+                     END IF
+                  ELSE
+                     LKRMC_SAMCSCF = .TRUE.
+                  END IF
+               GO TO 100
+ 38            CONTINUE
+C&&&  .CIROOTS -- multi-root / multi-symmetry KR-SA-GASSCF: <isym> <nroots>
+                  READ(LUCMD,*) isym_sa, nrt_sa
+                  IF (nrt_sa .LT. 1 .OR. nrt_sa .GT. MXSAMC_ROOTS) THEN
+                     CALL QUIT('*** ERROR in *KRMCSCF *** ' //
+     &               'Invalid root count for .CIROOTS')
+                  END IF
+                  IF (isym_sa .LE. 0) THEN
+                     LKRMC_ALLSYM        = .TRUE.
+                     NKRMC_SAMC_TOTROOTS = nrt_sa
+                  ELSE IF (isym_sa .LE. MXSAMC_SYMS) THEN
+                     LKRMC_ALLSYM           = .FALSE.
+                     NKRMC_CIROOTS(isym_sa) = nrt_sa
+                     NKRMC_SAMC_TOTROOTS    = SUM(NKRMC_CIROOTS)
+                  ELSE
+                     CALL QUIT('*** ERROR in *KRMCSCF *** ' //
+     &               'Symmetry index exceeds MXSAMC_SYMS in .CIROOTS')
+                  END IF
+                  LKRMC_SAMCSCF = .TRUE.
+               GO TO 100
+ 39            CONTINUE
+C&&&  .WSTATE  -- explicit state-averaging weights w_1 .. w_N
+                  IF (NKRMC_SAMC_TOTROOTS .LE. 0) THEN
+                     CALL QUIT('*** ERROR in *KRMCSCF *** ' //
+     &               'Specify .SAMCSCF or .CIROOTS before .WSTATE')
+                  END IF
+                  READ(LUCMD,*) (DKRMC_SAWGT(k_sa),
+     &                           k_sa = 1, NKRMC_SAMC_TOTROOTS)
+                  LKRMC_WSTATE_SET = .TRUE.
+                  LKRMC_SAMCSCF    = .TRUE.
+               GO TO 100
+ 40            CONTINUE
+C&&&  .KUMODE  -- Kramers-Unrestricted spinor mode (e.g. finite B field)
+                  LKRMC_KUMODE  = .TRUE.
+                  LKRMC_SAMCSCF = .TRUE.
+               GO TO 100
+ 41            CONTINUE
+C&&&  .ZVECTOR -- compute coupled-perturbed quaternion Z-vector 1-RDMs
+                  LKRMC_DOZVEC  = .TRUE.
+                  LKRMC_SAMCSCF = .TRUE.
+               GO TO 100
+ 42            CONTINUE
+C&&&  .NOZVEC  -- skip coupled-perturbed Z-vector solver
+                  LKRMC_DOZVEC  = .FALSE.
+               GO TO 100
+ 43            CONTINUE
+C&&&  .CVSROT  -- core-valence separation for GAS subspace 1..IKRMC_CVSGAS
+                  READ(LUCMD,*) IKRMC_CVSGAS
+                  LKRMC_SAMCSCF = .TRUE.
+               GO TO 100
             ELSE IF (PROMPT .EQ. '*') THEN
                GO TO 300
             ELSE
@@ -641,8 +739,75 @@ C
 C     Use boson symmetry for CI expansion for the spin-free and
 C     the Levy-Leblond Hamiltonian, if KRMC_UCIBOS not set in input.
 C
-      IF(SPINFR)THEN
+      IF(SPINFR .OR. LEVYLE)THEN
          KRMC_UCIBOS = .TRUE.
+      END IF
+      IF (LKRMC_SAMCSCF) THEN
+         IF (NKRMC_SAMC_TOTROOTS .LE. 0) THEN
+            ntot_sa = SUM(NKRMC_CIROOTS)
+            IF (ntot_sa .LE. 0) THEN
+               NKRMC_CIROOTS(IKRMC_SYMMETRY) = 1
+               NKRMC_SAMC_TOTROOTS = 1
+            ELSE
+               NKRMC_SAMC_TOTROOTS = ntot_sa
+            END IF
+         END IF
+         IF (.NOT. LKRMC_WSTATE_SET) THEN
+            DO k_sa = 1, NKRMC_SAMC_TOTROOTS
+               DKRMC_SAWGT(k_sa) = 1.0D0 / DBLE(NKRMC_SAMC_TOTROOTS)
+            END DO
+         ELSE
+            IF (SUM(DKRMC_SAWGT(1:NKRMC_SAMC_TOTROOTS)) .LE. 0.0D0)
+     &         CALL QUIT('*** ERROR in *KRMCSCF: sum(.WSTATE) <= 0 ***')
+            DKRMC_SAWGT(1:NKRMC_SAMC_TOTROOTS) =
+     &         DKRMC_SAWGT(1:NKRMC_SAMC_TOTROOTS) /
+     &         SUM(DKRMC_SAWGT(1:NKRMC_SAMC_TOTROOTS))
+         END IF
+!        Pre-register T-even DIPLEN and T-odd ANGMOM 1e operators so PAMSET
+!        and X2C picture-change transformation populate OPERATORS.h5!
+         pfac_sa(1) = -1.0D0
+         pnam_sa = 'Dipole length: X'; plab_sa(1) = 'XDIPLEN '
+         CALL XPRIND(pnam_sa,1,1,pfac_sa,plab_sa,
+     &               ipr_sa,isyx_sa,itrx_sa,0)
+         pnam_sa = 'Dipole length: Y'; plab_sa(1) = 'YDIPLEN '
+         CALL XPRIND(pnam_sa,1,1,pfac_sa,plab_sa,
+     &               ipr_sa,isyx_sa,itrx_sa,0)
+         pnam_sa = 'Dipole length: Z'; plab_sa(1) = 'ZDIPLEN '
+         CALL XPRIND(pnam_sa,1,1,pfac_sa,plab_sa,
+     &               ipr_sa,isyx_sa,itrx_sa,0)
+         pfac_sa(1) = 1.0D0
+         pnam_sa = 'Orbital angmom X'; plab_sa(1) = 'XANGMOM '
+         CALL XPRIND(pnam_sa,1,1,pfac_sa,plab_sa,
+     &               ipr_sa,isyx_sa,itrx_sa,0)
+         pnam_sa = 'Orbital angmom Y'; plab_sa(1) = 'YANGMOM '
+         CALL XPRIND(pnam_sa,1,1,pfac_sa,plab_sa,
+     &               ipr_sa,isyx_sa,itrx_sa,0)
+         pnam_sa = 'Orbital angmom Z'; plab_sa(1) = 'ZANGMOM '
+         CALL XPRIND(pnam_sa,1,1,pfac_sa,plab_sa,
+     &               ipr_sa,isyx_sa,itrx_sa,0)
+         pfac_sa(1) = 0.5D0
+         pnam_sa = 'Spin S_x        '; plab_sa(1) = 'OVERLAP '
+         CALL XPRIND(pnam_sa,10,1,pfac_sa,plab_sa,
+     &               ipr_sa,isyx_sa,itrx_sa,0)
+         pnam_sa = 'Spin S_y        '; plab_sa(1) = 'OVERLAP '
+         CALL XPRIND(pnam_sa,11,1,pfac_sa,plab_sa,
+     &               ipr_sa,isyx_sa,itrx_sa,0)
+         pnam_sa = 'Spin S_z        '; plab_sa(1) = 'OVERLAP '
+         CALL XPRIND(pnam_sa,12,1,pfac_sa,plab_sa,
+     &               ipr_sa,isyx_sa,itrx_sa,0)
+         IF ((.NOT. TWOCOMP) .AND. (.NOT. X2C) .AND. (.NOT. LEVYLE))
+     &   THEN
+            pfac_sa(1) = CVAL
+            pnam_sa = 'Dirac c*alpha_x '; plab_sa(1) = 'OVERLAP '
+            CALL XPRIND(pnam_sa,2,1,pfac_sa,plab_sa,
+     &                  ipr_sa,isyx_sa,itrx_sa,0)
+            pnam_sa = 'Dirac c*alpha_y '; plab_sa(1) = 'OVERLAP '
+            CALL XPRIND(pnam_sa,3,1,pfac_sa,plab_sa,
+     &                  ipr_sa,isyx_sa,itrx_sa,0)
+            pnam_sa = 'Dirac c*alpha_z '; plab_sa(1) = 'OVERLAP '
+            CALL XPRIND(pnam_sa,4,1,pfac_sa,plab_sa,
+     &                  ipr_sa,isyx_sa,itrx_sa,0)
+         END IF
       END IF
 C
 C     spinfree MCSCF

@@ -22,6 +22,12 @@ instead of::
 
 Note that ``--mpi`` overrides DIRAC_MPI_COMMAND.
 
+.. note::
+
+   *ecbrown branch of DIRAC:* for builds with OpenMPI, ``pam`` appends ``--bind-to none --oversubscribe``
+   (upstream DIRAC: ``--bind-to none``) to the MPI launch command, so that OpenMPI also starts more processes
+   than there are cores.
+
 Passing arguments to MPI launcher
 ---------------------------------
 

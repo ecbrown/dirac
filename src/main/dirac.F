@@ -126,7 +126,7 @@ C  /* Deck dirctl */
 #include "mxcent.h"
 #include "dcbgrd.h"
 
-      logical run_pamset, tobe
+      logical run_pamset, tobe, prior_ccsdg_density
       integer ierr
 C
       CALL QENTER('DIRCTL')
@@ -134,6 +134,10 @@ C
       call xml_begin('run','type="dirac-run"')
       write (lupri,'(/A,I2)') " * Opening checkpoint file "
       call checkpoint_open
+      call checkpoint_query('/result/wavefunctions/ccsdg/active',
+     &                      prior_ccsdg_density)
+      if (prior_ccsdg_density) call checkpoint_write(
+     &     '/result/wavefunctions/ccsdg/active',idata=0)
       call init_propfile
 C
 C***********************************************************************
@@ -248,6 +252,7 @@ C***********************************************************************
 C*****  Write(C1/formatted) MO coefficients   **************************
 C***********************************************************************
 C
+      IF (DOPSI) CALL PGA_SYNC_C1_CHECKPOINT()
 C
 C***********************************************************************
 C*****  A N A L Y S I S    M O D U L E  ********************************

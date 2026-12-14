@@ -194,7 +194,7 @@ rather be written as
 
 .. math::
 
-   \left|\psi^{MO}_i\right> = \sum_A \sum_{p\in A} \left(\psi^A_p c^A_{pi} + \psi^A_\overline{p} c^A_{\overline{p}i}\right) + \left|\psi^{pol}_i\right>
+   \left|\psi^{MO}_i\right> = \sum_A \sum_{p\in A} \left(\psi^A_p c^A_{pi} + \psi^A_{\overline{p}} c^A_{\overline{p}i}\right) + \left|\psi^{pol}_i\right>
 
 where :math:`c^A_{pi}` and :math:`c^A_{\overline{p}i}` is the expansion coefficient of Kramers partner 
 1 and 2, respectively. Let us now define the absolute value

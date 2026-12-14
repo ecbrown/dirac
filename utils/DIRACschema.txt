@@ -16,12 +16,16 @@ symmetry         composite single    optional    # point group symmetry informat
 operators        composite single    optional    # matrix representations of operators
 wavefunctions    composite single    optional    # results for each wave function that was optimized
 hamiltonian      composite single    optional    # results from hamiltonian transformations
+krmcscf_sagasscf composite single    optional    # multi-root KR-SA-GASSCF RDMs, TDMs, and Z-vector results
+krci_gascip      composite single    optional    # standalone KR-CI GASCIP state-specific one-particle densities
+x2c_pct          composite single    optional    # pre-X2C 4c small-component basis and picture-change map
 *end
 
 *molecule
 n_atoms          integer   single    required    # number of atoms in the systems
 geometry         real      array     required    # xyz-coordinates for each atom
 nuc_charge       real      array     required    # nuclear charges for each atom
+nuc_gaussian_exp real      array     optional    # Gaussian finite-nucleus exponents (bohr^-2)
 symbols          string    array     required    # atomic symbol for each atom
 *end
 
@@ -61,6 +65,9 @@ orbitals_C1      real      array     optional    # mo-coefficients that define t
 eigenvalues_C1   real      array     optional    # for each molecular orbital: orbital energy ordered in C1 format
 occupations_C1   real      array     optional    # for each molecular orbital: orbital occupation (1.0 fully occupied, 0.0 empty) ordered in C1 format
 shell_id_C1      integer   array     optional    # for each molecular orbital: shell (-1: closed, 0: virtual, 1: open shell #1, 2: open shell #2, etc.), C1 order
+mo_index_C1      integer   array     optional    # for each C1 MO column: 1-based native irrep-major MO index; absent when this mapping is unknown
+occupations_C1_source string single  optional    # what occupations_C1 holds: SCF occupations, KR-MCSCF natural occupations, or the diagonal of the KR-SA-GASSCF state-averaged 1-RDM
+orbitals_source  string    single    optional    # what the orbitals of this group are (KR-SA-GASSCF group: final KR-SA-GASSCF orbitals, eigenvalues = diagonal of FC+FV, occupations = diagonal of the state-averaged 1-RDM, convergence status)
 *end
 
 *execution
@@ -81,6 +88,35 @@ mo_matrices      composite single    optional    # MO representations of operato
 scf              composite single    optional    # results for Hartree-Fock and KS-DFT type wave functions
 mbpt             composite single    optional    # results for Many-Body Perturbation Theory
 rose             composite single    optional    # modified orbitals produced by the ROSE module
+ccsdg            composite single    optional    # CCSD gradient/property 1-RDM handoff
+*end
+
+*ccsdg
+active                  integer   single    optional    # 1 only when a current-run supported CCSDG density handoff is available
+density_kind            string    single    optional    # CCSDG_LAMBDA_UNRELAXED: Lambda CCSDG density without the Z-vector relaxation step
+density_basis           string    single    optional    # explicit Kramers-spinor MO basis expanded from quaternion MO order
+n_mo                    integer   single    optional    # number of DIRAC molecular orbitals in the stored density basis
+n_spinors               integer   single    optional    # number of explicit Kramers spinors (2*n_mo)
+nz                      integer   single    optional    # number of source quaternion components, 1 real, 2 complex, or 4 quaternion
+n_fsym                  integer   single    optional    # number of fermion irreps in the DIRAC density basis
+n_mo_per_irrep          integer   array     optional    # number of molecular orbitals in each fermion irrep, in stored order
+n_positronic            integer   single    optional    # number of leading positronic orbitals included in the density basis
+n_electrons_reference   integer   single    optional    # electron count from DIRAC for the reference state
+n_open_shells          integer   single    optional    # NOPEN from DIRAC; supported closed-shell handoffs record zero
+electron_count          real      single    optional    # trace of the reference-restored Hermitian spinor 1-RDM
+electron_count_error    real      single    optional    # electron_count minus n_electrons_reference; never corrected
+hermiticity_residual    real      single    optional    # maximum absolute anti-Hermitian element before Hermitian projection
+amplitude_converged     integer   single    optional    # 1 when CCSD amplitudes converged in this run; otherwise 0 or unavailable
+amplitude_iterations    integer   single    optional    # number of CCSD amplitude iterations when solved in this run
+amplitude_rms           real      single    optional    # final CCSD amplitude residual RMS
+amplitude_tolerance     real      single    optional    # requested CCSD amplitude residual tolerance
+lambda_converged        integer   single    optional    # 1 when the CCSD Lambda equations converged
+lambda_iterations       integer   single    optional    # number of CCSD Lambda iterations
+lambda_rms              real      single    optional    # final CCSD Lambda residual RMS
+lambda_tolerance        real      single    optional    # requested CCSD Lambda residual tolerance
+orbital_order           string    single    optional    # each pair p is irrep-major; local index p-iorb(irrep); spinors are unbarred then barred
+rdm_re                  real      array     optional    # real part of Hermitian spinor 1-RDM, row-major (unbarred,barred per pair)
+rdm_im                  real      array     optional    # imaginary part of Hermitian spinor 1-RDM, row-major (unbarred,barred per pair)
 *end
 
 *hamiltonian
@@ -119,6 +155,36 @@ method           string    single    required    # Descriptive string of the met
 energy           real      single    required    # total MBPT energy
 e_corr           real      single    required    # correlation energy
 mobasis          composite single    optional    # recanonized natural orbitals
+mp2_density      composite single    optional    # opt-in MP2 one-particle density and SCF basis link
+*end
+
+*mp2_density
+density_mo       real      array     required    # full NMO x NMO x NZ total MP2 1-RDM in linked SCF MO basis
+n_mo             integer   single    required    # full molecular-orbital dimension of density_mo
+nz               integer   single    required    # quaternion/complex component dimension of density_mo
+n_fsym           integer   single    required    # fermion-symmetry block count for the linked SCF basis
+relcc_n_sym      integer   single    required    # number of RELCCSD parent symmetries indexing NFROZ
+basis_group      string    single    required    # checkpoint path of the original SCF or transformed X2C mobasis
+basis_mobasis_id integer   single    required    # mobasis_id of basis_group; 0 only when that id is unavailable
+basis_dimensions_verified integer single required # 1 after sum(SCF n_mo), nz, n_fsym match density_mo
+reference_density_added integer single required # 1 after ADD_TWO_FOCK adds the SCF reference to the MP2 correction
+matrix_layout    string    single    required    # row/column/component ordering used by density_mo
+density_scope    string    single    required    # full-size layout plus RELCCSD NFROZ or raw MP2-NO selector provenance
+density_kind     string    single    required    # MP2 unrelaxed or Z-vector relaxed spinor 1-RDM
+zvector_requested integer single    required    # 0 for unrelaxed density; 1 when MP2 Z-vector relaxation was requested
+mp2_energy_status integer single    required    # RELCCSD IMSTAT(5), status of the MP2 energy calculation
+convergence_status string single    required    # method-appropriate density convergence/provenance statement
+zvector_convergence_available integer single required # 0: STORE_CC_DENSITY has no MP2 Z-vector convergence flag
+density_trace    real      single    required    # trace from the scalar component diagonal in the MO basis
+trace_reference_available integer single required # 1 if an SCF electron-count reference was found
+reference_electrons real  single    optional    # electron count from twice the linked SCF Kramers-pair occupations
+trace_error      real      single    optional    # density_trace minus reference_electrons
+mp2no_active_selector integer single   required    # 1 if raw *MP2 NO .ACTIVE expressions are attached
+active_selectors_resolved integer single required # 0 when only raw selector expressions, not resolved orbital indices, are attached
+active_selectors string    array     required    # raw *MP2 NO .ACTIVE selectors per fermion irrep; resolved MO indices are not stored
+frozen_orbitals  integer   array     required    # RELCCSD NFROZ counts per parent symmetry; length relcc_n_sym
+relcc_freeze_input_mask integer single required # 1 if explicit RELCCSD frozen-orbital selectors were supplied
+correlated_selector_source string single required # path to the stored input and its RELCCSD NFROZ/IFROZ settings
 *end
 
 *rose
@@ -130,4 +196,110 @@ mobasis          composite single    optional    # Molecular orbitals
 *x2c
 method           string    single    optional    # Descriptive string of the method used, e.g. molecular X2C
 ao_matrices      composite single    optional    # AO representations of operators
+*end
+
+*krmcscf_sagasscf
+active           integer   single    optional    # 1 when KR-SA-GASSCF driver ran
+ku_mode          integer   single    optional    # 0 for KR, 1 for KU / finite magnetic field
+n_gas            integer   single    optional    # number of GAS subspaces (1..8)
+n_inactive_kp    integer   single    optional    # number of inactive Kramers pairs
+n_active_kp      integer   single    optional    # number of active Kramers pairs
+n_active_elec    integer   single    optional    # number of active electrons
+n_elec_kp        integer   single    optional    # total electronic Kramers pairs
+n_spinors        integer   single    optional    # total electronic spinors (2 * n_elec_kp)
+n_roots          integer   single    optional    # total ensemble spinor roots
+n_ktdm           integer   single    optional    # number of exported transition 1-RDM pairs
+n_si             integer   single    optional    # number of state-interaction operator entries
+has_zvec         integer   single    optional    # 1 when coupled-perturbed Z-vector 1-RDMs are present
+sa_energy        real      single    optional    # state-averaged ensemble energy
+gnorm            real      single    optional    # quaternion orbital gradient norm at the final orbitals
+converged        integer   single    optional    # 1 when the orbital optimization met the convergence threshold at the final orbitals, else 0
+convergence_status integer single    optional    # 0 converged, 1 maximum number of macro iterations reached, 2 orbitals not optimized (.MAX MACRO 0), 3 stopped because E_CI and E_DM differ
+convergence      string    single    optional    # convergence status as text (NOT CONVERGED ... when not converged)
+n_macro          integer   single    optional    # number of the last macro iteration
+gnorm_threshold  real      single    optional    # convergence threshold for the orbital gradient norm (.THRESH)
+e_ci_minus_e_dm  real      single    optional    # E_CI - E_DM at the final orbitals (CI energy minus the energy from the densities)
+mobasis          composite single    optional    # final KR-SA-GASSCF orbitals (the SCF orbitals stay in /result/wavefunctions/scf)
+x2c_mobasis      composite single    optional    # final KR-SA-GASSCF orbitals of an x2c_mobasis SCF group
+bfield           real      array     optional    # external magnetic field (Bx, By, Bz) in a.u.
+kp_to_iorb       integer   array     optional    # canonical Kramers pair to DIRAC orbital index map
+kp_igas          integer   array     optional    # GAS subspace index per canonical Kramers pair
+gas_table        integer   array     optional    # flattened (iGAS, nKP, cumMin, cumMax) table
+root_irrep       integer   array     optional    # double-group irrep index per root
+weights          real      array     optional    # normalized state-averaging weights
+energies         real      array     optional    # state total energies (Ha)
+krdm_unrel_re    real      array     optional    # unrelaxed spinor 1-RDM real blocks
+krdm_unrel_im    real      array     optional    # unrelaxed spinor 1-RDM imag blocks
+krdm_rel_re      real      array     optional    # Z-vector relaxed spinor 1-RDM real blocks
+krdm_rel_im      real      array     optional    # Z-vector relaxed spinor 1-RDM imag blocks
+ktdm_pairs       integer   array     optional    # (bra, ket) pairs for transition 1-RDMs
+ktdm_re          real      array     optional    # transition spinor 1-RDM real blocks
+ktdm_im          real      array     optional    # transition spinor 1-RDM imag blocks
+si_idx           integer   array     optional    # (bra, ket, op_id) state-interaction index triples
+si_vals          real      array     optional    # (x, y, z, frob) state-interaction matrix elements
+has_kdm2         integer   single    optional    # 1 when state-specific active-space 2-RDMs were exported (env DIRAC_PGA_EXPORT_2RDM=1)
+kdm2_n_act       integer   single    optional    # number of active spinors (2 * n_active_kp) in the exported 2-RDM
+kdm2_act_map     integer   array     optional    # canonical spinor index (1-based) of each active-space index
+kdm2_act_re      real      array     optional    # state-specific active 2-RDM P(p,q,r,s) real part, row-major, per root
+kdm2_act_im      real      array     optional    # state-specific active 2-RDM P(p,q,r,s) imaginary part, row-major, per root
+*end
+
+*krci_gascip
+active                    integer   single    optional    # 1 when all requested standalone GASCIP roots have density checkpoints
+status                    string    single    optional    # complete or incomplete checkpoint export status
+program                   string    single    optional    # CI program used for the calculation
+density_type              string    single    optional    # state-specific GASCIP 1-RDM type
+density_convention        string    single    optional    # spinor 1-RDM matrix element convention and packing order
+basis_order               string    single    optional    # canonical Kramers-pair and spinor ordering
+orbital_map_semantics     string    single    optional    # meaning of kp_to_iorb and molfdir_to_spinor
+c1_mo_index_order         string    single    optional    # exact C1 coefficient representation and its original DIRAC MO column order
+energy_convention         string    single    optional    # state_energy is total CI energy, including nuclear repulsion
+n_symmetry                integer   single    optional    # number of symmetry indices considered by the KR-CI driver
+n_states                  integer   single    optional    # number of states with actual GASCIP density matrices
+root_count_by_symmetry    integer   array     optional    # actual GASCIP root count for each symmetry index
+requested_roots_by_symmetry integer array    optional    # root count requested by the KR-CI driver after determinant-space adjustment
+state_symmetry            integer   array     optional    # symmetry index for each state in symmetry-major, root-minor order
+state_root                integer   array     optional    # root index within state_symmetry
+n_spinors                 integer   single    optional    # dimension of the full electronic spinor 1-RDM
+n_active_spinors          integer   single    optional    # dimension of the active GASCIP spinor 1-RDM
+n_inactive_kramers_pairs  integer   single    optional    # number of inactive occupied Kramers pairs
+n_active_electrons        integer   single    optional    # number of electrons in the active GASCIP space
+electron_count            integer   single    optional    # represented electron count, 2*n_inactive_kramers_pairs + n_active_electrons
+n_ao_c1                   integer   single    optional    # dimension of the C1 AO basis used for the exported CI orbitals
+n_ao_c1_large             integer   single    optional    # large-component C1 AO count in /input/aobasis/3
+n_ao_c1_small             integer   single    optional    # small-component C1 AO count in /input/aobasis/4
+n_mo_c1                   integer   single    optional    # number of original DIRAC MO columns in cmo_c1
+nzc1                      integer   single    optional    # C1 quaternion component count in the C1 orbital coefficient representation
+cmo_c1                    real      array     optional    # exact C1COEF expansion of CI input CMO, flattened AO-fastest, original MO next, C1 component outermost; large then small AO basis
+kp_to_iorb                integer   array     optional    # canonical electronic Kramers-pair to DIRAC MO index map
+kp_ifsym                  integer   array     optional    # DIRAC fermion or boson symmetry index for each canonical Kramers pair
+kp_class                  integer   array     optional    # orbital class for each canonical Kramers pair (-1 inactive, 1..N GAS, 0 secondary)
+kp_igas                   integer   array     optional    # GAS subspace index for each canonical Kramers pair (0 outside active space)
+molfdir_to_spinor         integer   array     optional    # active GASCIP spinor to canonical full-spinor index map
+symmetry_results          composite array    optional    # state-specific matrices and metadata for each CI symmetry
+*end
+
+*symmetry_results
+symmetry_index            integer   single    optional    # DIRAC fermion or boson symmetry index used for this CI sector
+n_roots                   integer   single    optional    # number of actual GASCIP roots in this symmetry sector
+state_root                integer   array     optional    # root index within this symmetry sector
+state_energy              real      array     optional    # total state energies in hartree, including nuclear repulsion
+state_converged           integer   array     optional    # per-root GASCIP residual convergence flag (1 converged, 0 not converged)
+dm1_re                    real      array     optional    # full spinor 1-RDM real part, root-major row-major, q/column fastest
+dm1_im                    real      array     optional    # full spinor 1-RDM imaginary part, root-major row-major, q/column fastest
+*end
+
+*x2c_pct
+active            integer  single    optional    # 1 when X2C picture-change checkpoint data was saved
+nfsym             integer  single    optional    # number of fermion irreps
+nz                integer  single    optional    # quaternion dimension in SO basis
+nzc1              integer  single    optional    # quaternion dimension in C1 basis
+nao_4c_c1         integer  single    optional    # total 4c (L+S) C1 AO count
+nao_l_c1          integer  single    optional    # Large-component C1 AO count
+nao_s_c1          integer  single    optional    # Small-component RKB C1 AO count
+naosh_all         integer  array     optional    # 4c AO counts per fermion irrep
+naosh_l           integer  array     optional    # Large AO counts per fermion irrep
+pct_so            real     array     optional    # X2C pctmtAO transformation matrix
+c1coef_map        real     array     optional    # exact R-linear 4c C1COEF map
+orbitals_4c_pc_C1 real     array     optional    # reconstructed 4c picture-change spinors in C1 basis
 *end

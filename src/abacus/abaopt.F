@@ -1901,6 +1901,7 @@ C
 C     Single point energy is calculated if requested.
 C
          IF (DOSPE) CALL SPNRGY(GEINFO,EXHER,EXSIR,EXABA)
+
 C
 C     Final results are printed, partially through PRI_GEOINF.
 C
@@ -7590,6 +7591,7 @@ C
 
       character(len=*),intent(in) :: group
       real(8), allocatable        :: geometry(:),nuc_charge(:)
+      real(8), allocatable        :: nuc_gaussian_exp(:)
       character*4, allocatable    :: symbols(:)
       logical                     :: tobe
 
@@ -7599,6 +7601,7 @@ C
       allocate (symbols(nucdep))
       allocate (geometry(3*nucdep))
       allocate (nuc_charge(nucdep))
+      allocate (nuc_gaussian_exp(nucdep))
       ! get these from the symmetry-unique list of atoms by applying symmetry operations
       ! we always write coordinates in Angstroms and convert them from AU using XTANG
       jcent = 0 ! counter for the dependent atoms
@@ -7613,6 +7616,11 @@ C
                jcent = jcent + 1
                symbols(jcent) = namn(icent)
                nuc_charge(jcent) = charge(icent)
+               IF (GAUNUC) THEN
+                 nuc_gaussian_exp(jcent) = gnuexp(icent)
+               ELSE
+                 nuc_gaussian_exp(jcent) = 0.0D0
+               END IF
             END IF
          END DO
       END DO
@@ -7621,6 +7629,8 @@ C
       call checkpoint_write (group//'/symbols',sarray=symbols,slen=4)
       call checkpoint_write (group//'/nuc_charge',rdata=nuc_charge)
       call checkpoint_write (group//'/geometry',rdata=geometry)
+      call checkpoint_write (group//'/nuc_gaussian_exp',
+     &                       rdata=nuc_gaussian_exp)
 
 !     Finish by writing XYZ file in plain text format if it does not exist yet.
       INQUIRE(FILE='MOLECULE.XYZ',EXIST=TOBE)
