@@ -56,7 +56,7 @@
       CHARACTER WORD*7, PROMPT*1, TABDIR(NDIR)*7, TABLE(NTABLE)*7,      &
      &          WORD1*7, WRDSRC*7
       DIMENSION WORK(LWORK)
-      LOGICAL CHGO
+      LOGICAL CHGO, SEEN_XLR
       double precision, allocatable :: GEOM(:,:),MASS(:)
       integer, allocatable :: NAT(:),ISOT(:)
 !
@@ -106,6 +106,7 @@
 !     ===================
 !
       IPRPRP       = 0
+      SEEN_XLR     = .FALSE.
       DOEXP        = .FALSE.
 !     by default disable data transfer via the hdf5 file(s), until
 !     support is stable for all functionality related to ccsd, such as
@@ -625,6 +626,8 @@
          CALL EXPINP(WORD,.FALSE.,WORK,LWORK)
          GO TO 200
     3 CONTINUE
+         IF (SEEN_XLR) CALL QUIT('Duplicate *LINEAR RESPONSE section')
+         SEEN_XLR = .TRUE.
          CALL XLRINP(WORD,.FALSE.,WORK,LWORK)
          GO TO 200
     4 CONTINUE
@@ -672,7 +675,8 @@
          GO TO 200
 
     1 CONTINUE
-      IF(DOXLR) CALL XLRINP(WORD,.TRUE.,WORK,LWORK)
+!     Clear XLRINP's saved input state even if no operator was requested.
+      IF (DOXLR .OR. SEEN_XLR) CALL XLRINP(WORD,.TRUE.,WORK,LWORK)
 !MI ... read again the input
       CALL NMRINP(WORD,.TRUE.,WORK,LWORK)
 
