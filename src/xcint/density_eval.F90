@@ -609,19 +609,18 @@ contains
        hn(3, 3) = hn(3, 3) + ddot(nr1, ao(ao_off_g2_m0(6, 0) + st1), 1, buffer(1:mat_dim, 0), 1) &
                          + ddot(nr1, ao(ao_off_g1_m0(3, 0) + st1), 1, buffer(1:mat_dim, 3), 1)
 
+!      For a Hermitian density, the two gradient-product contractions are
+!      equal. The outer factor of two below accounts for their sum.
 !      xy
        hn(1, 2) = hn(1, 2) + ddot(nr1, ao(ao_off_g2_m0(2, 0) + st1), 1, buffer(1:mat_dim, 0), 1) &
-                         + ddot(nr1, ao(ao_off_g1_m0(1, 0) + st1), 1, buffer(1:mat_dim, 2), 1) &
-                         + ddot(nr1, ao(ao_off_g1_m0(2, 0) + st1), 1, buffer(1:mat_dim, 1), 1)
+                         + ddot(nr1, ao(ao_off_g1_m0(1, 0) + st1), 1, buffer(1:mat_dim, 2), 1)
 !      xz
        hn(1, 3) = hn(1, 3) + ddot(nr1, ao(ao_off_g2_m0(3, 0) + st1), 1, buffer(1:mat_dim, 0), 1) &
-                         + ddot(nr1, ao(ao_off_g1_m0(1, 0) + st1), 1, buffer(1:mat_dim, 3), 1) &
-                         + ddot(nr1, ao(ao_off_g1_m0(3, 0) + st1), 1, buffer(1:mat_dim, 1), 1)
+                         + ddot(nr1, ao(ao_off_g1_m0(1, 0) + st1), 1, buffer(1:mat_dim, 3), 1)
 
 !      yz
        hn(2, 3) = hn(2, 3) + ddot(nr1, ao(ao_off_g2_m0(5, 0) + st1), 1, buffer(1:mat_dim, 0), 1) &
-                         + ddot(nr1, ao(ao_off_g1_m0(2, 0) + st1), 1, buffer(1:mat_dim, 3), 1) &
-                         + ddot(nr1, ao(ao_off_g1_m0(3, 0) + st1), 1, buffer(1:mat_dim, 2), 1)
+                         + ddot(nr1, ao(ao_off_g1_m0(2, 0) + st1), 1, buffer(1:mat_dim, 3), 1)
     end do
 
     gn = 2.0d0*gn

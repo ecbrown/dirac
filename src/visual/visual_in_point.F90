@@ -44,12 +44,11 @@ contains
 
     integer:: mat_dim, mat_nz, mat_irep
     real(8), pointer::mat_elements(:)
-    integer:: imat,i,j,itemp(3)
+    integer:: imat,i,lapack_status
     real(8):: a, b, c, f, t0, t1(3), t2_33(3,3)
     real(8):: temp1(1)
     real(8):: elf_chi, tau
-    real(8):: eigenvalues(3),eigenvectors(3, 3)
-    real(8):: temp(3), temp2(9), temp_33(3,3)
+    real(8):: eigenvalues(3), eigen_work(8), temp_33(3,3)
     integer:: ioff
     real(8):: rx, ry, rz
 
@@ -150,30 +149,9 @@ contains
                     dmat%elements, &
                     buffer,   &
                     ao)               
-        eigenvalues  = 0.0d0
-        eigenvectors = 1.0d0
-        temp         = 0.0d0
-        itemp        = 0
-        temp2 = reshape(t2_33, (/9/))
-
-        call jaco(temp2, eigenvectors, 3, 3, 3, temp, itemp)
-
-        temp(1)        = temp2(1)
-        temp(2)        = temp2(3)
-        temp(3)        = temp2(6)
-        eigenvalues(1) = temp2(1)
-        eigenvalues(2) = temp2(3)
-        eigenvalues(3) = temp2(6)
-        do i = 1, 3
-           do j = 1, 3
-              if (j .ne. i) then
-                 if (eigenvalues(i) .lt. eigenvalues(j)) then
-                    eigenvalues(i) = temp(j)
-                 end if  
-              end if  
-           end do
-        end do
-
+        call dsyev('N', 'U', 3, t2_33, 3, eigenvalues, eigen_work, size(eigen_work), lapack_status)
+        if (lapack_status /= 0) call quit('VISUAL: cannot diagonalize the density Hessian.')
+        grid_function_values(1:1,ipoint:ipoint) = 0.0d0
         if (eigenvalues(2) .gt. 0.0d0) then
            grid_function_values(1:1,ipoint:ipoint) = t0
         else if (eigenvalues(2) .lt. 0.0d0) then
@@ -194,14 +172,7 @@ contains
                     dmat%elements, &
                     buffer,    &
                     ao)               
-        eigenvectors = 1.0d0
-        temp         = 0.0d0
-        itemp        = 0
-        temp2 = reshape(t2_33, (/9/))
-
-        call jaco(temp2, eigenvectors, 3, 3, 3, temp, itemp)
-
-        grid_function_values(1:1,ipoint:ipoint) = temp2(1) + temp2(3) + temp2(6)
+        grid_function_values(1:1,ipoint:ipoint) = t2_33(1,1) + t2_33(2,2) + t2_33(3,3)
 
       case ('elf')
 !       elf: electron localization function
