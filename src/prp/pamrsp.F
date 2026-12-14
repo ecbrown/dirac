@@ -2662,8 +2662,16 @@ C
 C
 C     Memory allocation
 C
+      IF (N.LT.0 .OR. LDA.LT.N)
+     &  CALL QUIT('XRSLINRED: invalid reduced response dimensions')
+      IF (N.GT.0) THEN
+        IF (LDA.GT.HUGE(N)/N)
+     &    CALL QUIT('XRSLINRED: reduced response dimension overflow')
+      ENDIF
       N2A = LDA*N
       IF(DAMPFREQ.NE.D0) THEN
+        IF (N2A.GT.HUGE(N2A)/2)
+     &    CALL QUIT('XRSLINRED: damped response dimension overflow')
         CALL MEMGET2('REAL','A2-cpp',KA2,2*N2A,WORK,KFREE,LFREE)
         CALL XRSLINRE2(N,LDA,N2A,AE,AS,WORK(KA2),W,G,X,IBTYP,
      &                  NPVEC,IPRINT,WORK,KFREE,LFREE)
@@ -2725,6 +2733,7 @@ C&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&
 C/* Deck XRSLinre1 */
       SUBROUTINE XRSLINRE1(N,LDA,N2A,AE,AS,A2,W,G,X,IBTYP,
      &                  NPVEC,IPRINT,INERT,WORK,KFREE,LFREE)
+      USE, INTRINSIC :: IEEE_ARITHMETIC, ONLY: IEEE_IS_FINITE
 C***********************************************************************
 C
 C     Solve the reduced linear *real or imaginary* reponse equation
@@ -2742,6 +2751,7 @@ C***********************************************************************
 C
       DIMENSION AE(LDA,N),AS(LDA,N),A2(*),G(N),X(NEVEC),
      &          DET(2),INERT(3),IBTYP(2,*),WORK(*)
+      INTEGER IDSPPACK
 C
       CALL QENTER('XRSLINRE1')
       KFRSAV = KFREE
@@ -2766,13 +2776,20 @@ C
         CALL MEMGET2('INTE','PVT',KPVT,N,WORK,KFREE,LFREE)
         CALL DGESOL(1,N,LDA,LDA,A2,X,WORK(KPVT),INFO)
       ELSE
-        NNA = (N*(N+1))/2
+        NNA = IDSPPACK(N)
+        IF (NNA.LT.0)
+     &    CALL QUIT('XRSLINRE1: invalid reduced response dimensions')
         CALL MEMGET2('REAL','AN',KAN,NNA,WORK,KFREE,LFREE)
         CALL DAMATR(N,A2,LDA,WORK(KAN))
         CALL DSPSLI(N,1,WORK(KAN),X,A2,INFO,DET,INERT)
-C
-C       Print section
-C
+      ENDIF
+      IF (INFO.GT.0) THEN
+        WRITE(LUPRI,'(A,I8)') 'Singular reduced pivot: ',INFO
+        CALL QUIT('XRSLINRE1: singular reduced response matrix')
+      ELSE IF (INFO.EQ.-2) THEN
+        CALL QUIT('XRSLINRE1: invalid reduced response dimensions')
+      ELSE IF (INFO.NE.0 .OR. .NOT.ALL(IEEE_IS_FINITE(X(1:N)))) THEN
+        CALL QUIT('XRSLINRE1: nonfinite reduced response system')
       ENDIF
       IF(IPRINT.GE.8) THEN
         WRITE(LUPRI,'(A,F12.5,A)')
@@ -4315,6 +4332,7 @@ C&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&
 C/* Deck xrsstab */
       SUBROUTINE XRSSTAB(A,LDA,N,NEPROT,IPRINT,INERT,IBTYP,IBEVC,
      &                   WORK,KFREE,LFREE)
+      USE, INTRINSIC :: IEEE_ARITHMETIC, ONLY: IEEE_IS_FINITE
 C***********************************************************************
 C
 C     Check for instability by looking for negative eigenvalues of
@@ -4339,14 +4357,25 @@ C***********************************************************************
 #include "dcborb.h"
       DIMENSION A(LDA,N),IBTYP(*),IBEVC(*),WORK(*)
       DIMENSION INERT(3),DET(2)
+      INTEGER IDSPPACK
 C
       KFRSAV=KFREE
-      NNA = (N*(N+1))/2
+      NNA = IDSPPACK(N)
+      IF (NNA.LT.0 .OR. LDA.LT.N)
+     &  CALL QUIT('XRSSTAB: invalid reduced Hessian dimensions')
+      IF (N.GT.0) THEN
+        IF (LDA.GT.HUGE(N)/N)
+     &    CALL QUIT('XRSSTAB: reduced Hessian dimension overflow')
+      ENDIF
       CALL MEMGET2('INTE','PVT',KPVT,N,WORK,KFREE,LFREE)
       CALL MEMGET2('REAL','AN', KAN,NNA,WORK,KFREE,LFREE)
       CALL DAMATR(N,A,LDA,WORK(KAN))                                ! Row-pack lower triangle of matrix AMAT into ATR
+      IF (.NOT.ALL(IEEE_IS_FINITE(WORK(KAN:KAN+(NNA-1)))))
+     &  CALL QUIT('XRSSTAB: nonfinite reduced Hessian')
       CALL DSPFA (WORK(KAN),N,WORK(KPVT),INFO)                      ! Factorization: A = U*D*TRANS(U)
       CALL DSPDI(WORK(KAN),N,WORK(KPVT),DET,INERT,WORK(KFREE),100)  ! Calculate the inertia
+      IF (ANY(INERT.LT.0))
+     &  CALL QUIT('XRSSTAB: nonfinite reduced Hessian')
       IPAR = INERT(2) - NEPROT                                      
 !     stefan: reduce output for mcscf - FIXME: find a better solution to handle the quantity of output...
       if(nasht .le. 0)then

@@ -34,8 +34,19 @@ C
 C
       RETURN
       END
+C     Packed length representable by DSPFA/DSPSL's signed indices.
+      INTEGER FUNCTION IDSPPACK(N)
+      INTEGER N
+      IDSPPACK = -1
+      IF (N.LT.0) RETURN
+      IF (N.GT.1) THEN
+        IF (N.GT.HUGE(N)/(N-1)) RETURN
+      END IF
+      IDSPPACK = (N*(N-1))/2 + N
+      END
 C  /* Deck dspsli */
       SUBROUTINE DSPSLI (N,NSIM,AP,B,KPVT,INFO,DET,INERT)
+      USE, INTRINSIC :: IEEE_ARITHMETIC, ONLY: IEEE_IS_FINITE
 C
 C Written 24-Feb-1989 Hans Joergen Aa. Jensen, based on DSPSOL.
 C No revisions.
@@ -47,16 +58,29 @@ C     B(n,nsim) := A(n,n) inverse * B(n,nsim)
 C
 C  AP is A in packed format.
 C  KPVT is a scratch array of length N.
+C  INFO > 0 reports a singular pivot; -1 reports nonfinite data;
+C  -2 reports invalid dimensions or an unrepresentable packed index.
 C
 #include "implicit.h"
-      DIMENSION AP(*),B(N,*),KPVT(*),DET(2),INERT(3)
+      DIMENSION AP(*),B(N,*),KPVT(*),DET(2),INERT(3),DUMMY(1)
+      INTEGER NPACK,IDSPPACK
 C
+      INFO = -2
+      NPACK = IDSPPACK(N)
+      IF (NPACK.LT.0 .OR. NSIM.LT.0) RETURN
+      INFO = -1
+      IF (.NOT.ALL(IEEE_IS_FINITE(AP(1:NPACK)))) RETURN
+      IF (.NOT.ALL(IEEE_IS_FINITE(B(1:N,1:NSIM)))) RETURN
 #if !defined (VAR_SBLAS)
       CALL DSPFA (AP,N,KPVT,INFO)
 #else
       CALL SSPFA (AP,N,KPVT,INFO)
 #endif
       IF (INFO.NE.0) RETURN
+      IF (.NOT.ALL(IEEE_IS_FINITE(AP(1:NPACK)))) THEN
+        INFO = -1
+        RETURN
+      END IF
 C
 #if !defined (VAR_SBLAS)
       CALL DSPDI(AP,N,KPVT,DET,INERT,DUMMY,110)
@@ -65,6 +89,10 @@ C     CALL DSPDI(AP,N,KPVT,DET,INERT,WORK,JOB)
       CALL SSPDI(AP,N,KPVT,DET,INERT,DUMMY,110)
 C     CALL SSPDI(AP,N,KPVT,DET,INERT,WORK,JOB)
 #endif
+      IF (.NOT.IEEE_IS_FINITE(DET(1))) THEN
+        INFO = -1
+        RETURN
+      END IF
 C
       DO 100 J = 1,NSIM
 #if !defined (VAR_SBLAS)
@@ -73,6 +101,7 @@ C
         CALL SSPSL (AP,N,KPVT,B(1,J))
 #endif
   100 CONTINUE
+      IF (.NOT.ALL(IEEE_IS_FINITE(B(1:N,1:NSIM)))) INFO = -1
 C
       RETURN
       END
@@ -808,6 +837,8 @@ C
       RETURN
       END
       SUBROUTINE DSPDI(AP,N,KPVT,DET,INERT,WORK,JOB)
+      USE, INTRINSIC :: IEEE_ARITHMETIC, ONLY: IEEE_IS_FINITE,
+     &                                         IEEE_VALUE,IEEE_QUIET_NAN
       INTEGER N,JOB
       DOUBLE PRECISION AP(*),WORK(*)
       DOUBLE PRECISION DET(2)
@@ -859,6 +890,8 @@ C               THE INERTIA OF THE ORIGINAL MATRIX.
 C               INERT(1)  =  NUMBER OF POSITIVE EIGENVALUES.
 C               INERT(2)  =  NUMBER OF NEGATIVE EIGENVALUES.
 C               INERT(3)  =  NUMBER OF ZERO EIGENVALUES.
+C               A NONFINITE PIVOT RETURNS A NONFINITE DETERMINANT
+C               MANTISSA AND -1 FOR EACH COUNT, WHEN REQUESTED.
 C
 C     ERROR CONDITION
 C
@@ -917,7 +950,25 @@ C
                   IKP1 = IK + K
                   KKP1 = IKP1 + K
                   T = DABS(AP(KKP1))
-                  D = (D/T)*AP(KKP1+1) - T
+                  IF (T.EQ.0.0D0) THEN
+                     D = IEEE_VALUE(D,IEEE_QUIET_NAN)
+                     GO TO 40
+                  END IF
+C                 Divide the smaller diagonal by the off-diagonal.
+                  AK = AP(KKP1+1)
+                  IF (DABS(D).GT.DABS(AK)) THEN
+                     TEMP = AK
+                     AK = D
+                     D = TEMP
+                  END IF
+                  D = D/T
+                  IF (T.GT.HUGE(T)/4.0D0) THEN
+C                    Shift this factor by one decade before subtracting.
+                     D = D*(AK/10.0D0) - T/10.0D0
+                     IF (.NOT.NODET) DET(2) = DET(2) + 1.0D0
+                  ELSE
+                     D = D*AK - T
+                  END IF
                GO TO 40
    30          CONTINUE
                   D = T
@@ -925,6 +976,14 @@ C
    40          CONTINUE
    50       CONTINUE
 C
+            IF (.NOT.IEEE_IS_FINITE(D)) THEN
+               IF (.NOT.NOERT) INERT = -1
+               IF (.NOT.NODET) THEN
+                  DET(1) = D
+                  DET(2) = 0.0D0
+               END IF
+               RETURN
+            END IF
             IF (NOERT) GO TO 60
                IF (D .GT. 0.0D0) INERT(1) = INERT(1) + 1
                IF (D .LT. 0.0D0) INERT(2) = INERT(2) + 1
@@ -932,6 +991,10 @@ C
    60       CONTINUE
 C
             IF (NODET) GO TO 120
+            IF (DABS(D) .GE. HUGE(D)/TEN) THEN
+               D = D/TEN
+               DET(2) = DET(2) + 1.0D0
+            END IF
                DET(1) = D*DET(1)
                IF (DET(1) .EQ. 0.0D0) GO TO 110
    70             IF (DABS(DET(1)) .GE. 1.0D0) GO TO 80
