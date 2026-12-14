@@ -3,6 +3,7 @@
 import os
 import sys
 import shutil
+import subprocess
 
 sys.path.append(os.path.join(os.path.dirname(__file__), '..'))
 from runtest_dirac import Filter, TestRun
@@ -16,7 +17,12 @@ f.add(from_string = '  Magnetizabilities                     au                 
 
 
 test.run(['dc_pbe'],                       ['h2o-1.xyz'],    args='--get="numerical_grid"')
-os.system('../../../utils/fde-mag/dft_to_fde_grid_convert.py')
+# TestRun changes cwd to the out-of-source work directory. The converter
+# reads numerical_grid there, but its executable lives in the source tree.
+converter = os.path.join(test.input_dir, '..', '..', 'utils', 'fde-mag', 'dft_to_fde_grid_convert.py')
+if os.path.exists('numerical_grid.ORIG'):
+    os.unlink('numerical_grid.ORIG')  # Left by an interrupted test run.
+subprocess.check_call([sys.executable, converter])
 
 shutil.copy('numerical_grid', 'FILEEX')
 shutil.copy('numerical_grid', 'GRIDOUT')
