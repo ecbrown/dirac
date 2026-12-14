@@ -34,6 +34,7 @@
 module pga_wfx_export_mod
 
   use checkpoint
+  use dirac_cfg, only: dirac_cfg_dft_calculation, dirac_cfg_xc_functional
   use dircmo
   use basis_set_datatypes, only: basis_set_info_t, compress_unc_shell
 #ifdef ENABLE_AIM_HDF5
@@ -1224,7 +1225,7 @@ contains
 #include "dcbpsi.h"
 #include "dcbprp.h"
 #include "dcbxpr.h"
-    character(len=32), intent(out) :: ham_str, model_str
+    character(len=*), intent(out) :: ham_str, model_str
     real(8), intent(out) :: efield(3), bfield(3)
     real(8), intent(out), optional :: vec_pot(3), gauge_origin(3)
     logical, intent(out), optional :: has_gauge_origin, london_flag
@@ -1287,6 +1288,14 @@ contains
        k = index(model_str, 'KRMCSCF')
        if (k == 0) k = index(model_str, '-', back=.true.) + 1
        model_str = model_str(1:k-1)//'KR-SA-GASSCF'
+    else if (dirac_cfg_dft_calculation .and. .not. dokrmc) then
+       k = index(model_str, '-', back=.true.)
+       if (index(model_str, '4C') > 0) then
+          model_str = model_str(:k)//'DKS'
+       else
+          model_str = model_str(:k)//'KS'
+       end if
+       if (len_trim(dirac_cfg_xc_functional) > 0) model_str = trim(model_str)//'-'//trim(dirac_cfg_xc_functional)
     end if
 
     efield = 0.0d0
@@ -1355,7 +1364,8 @@ contains
     integer, allocatable :: iunique_to_all(:,:)
     real(8), allocatable :: all_coord(:,:), all_charge(:)
     character(len=8), allocatable :: all_names(:)
-    character(len=32) :: ham_str, model_str, aim_dens_str
+    character(len=32) :: ham_str, aim_dens_str
+    character(len=128) :: model_str
     real(8) :: efield(3), bfield(3), vec_pot(3), gauge_origin(3)
     logical :: has_gauge_origin, london_flag
 
@@ -1379,6 +1389,7 @@ contains
     open(newunit=lu, file='PGA_WFX_META.txt', status='replace', action='write', form='formatted')
     write(lu, '(A,1X,A)') 'HAMILTONIAN', trim(ham_str)
     write(lu, '(A,1X,A)') 'MODEL', trim(model_str)
+    if (dirac_cfg_dft_calculation) write(lu, '(A,1X,A)') 'XC_FUNCTIONAL', trim(dirac_cfg_xc_functional)
     write(lu, '(A,1X,ES24.16)') 'C_AU', cval
     write(lu, '(A,1X,ES24.16)') 'XTANG', xtang
     write(lu, '(A,1X,ES24.16)') 'TOTERG', toterg
@@ -2476,6 +2487,7 @@ contains
 #include "maxaqn.h"
 #include "dcbgen.h"
 #include "dcbham.h"
+#include "dcbpsi.h"
 #include "dcbbas.h"
 #include "dcborb.h"
 #include "dcbdhf.h"
@@ -2492,7 +2504,7 @@ contains
     integer, allocatable :: shid(:), mo_index_c1(:), mo_index_elec(:)
     real(8) :: toterg
     integer :: nao_c1, nmo_c1, nzc1_act
-    logical :: ok, has_small, occ_taken, ccsdg_act, cc_rdm_ok
+    logical :: ok, has_small, occ_taken, ccsdg_act, cc_rdm_ok, ks_reference
     character(len=200) :: cc_rdm_reason
     type(ccsdg_density_t) :: cc_rdm
 
@@ -2515,7 +2527,8 @@ contains
     integer, allocatable :: iunique_to_all(:,:), all_atomic_number(:)
     real(8), allocatable :: all_coord(:,:), all_charge(:), all_gnuexp(:)
     character(len=8), allocatable :: all_names(:)
-    character(len=32) :: ham_str, model_str
+    character(len=32) :: ham_str
+    character(len=128) :: model_str
     character(len=256) :: title_str
     real(8) :: efield(3), bfield(3), vec_pot(3), gauge_origin(3)
     logical :: has_gauge_origin, london_flag
@@ -2534,7 +2547,7 @@ contains
     character(len=16), allocatable :: spin_types_h5(:)
     integer, allocatable :: ens_idx_h5(:), ens_mult_h5(:), ens_irrep_h5(:)
     real(8), allocatable :: ens_w_h5(:), ens_e_h5(:)
-    character(len=64), allocatable :: ens_lbl_h5(:)
+    character(len=132), allocatable :: ens_lbl_h5(:)
     integer, allocatable :: ss_state_h5(:)
     character(len=32), allocatable :: ss_kind_h5(:)
     real(8), allocatable :: ss_mats_h5(:,:,:)
@@ -2570,6 +2583,7 @@ contains
     end if
     call checkpoint_query('/result/krmcscf_sagasscf/active', exist=sagas_act)
     ccsdg_act = (trim(wf) == 'CCSD')
+    ks_reference = dirac_cfg_dft_calculation .and. .not. (dokrmc .or. sagas_act .or. ccsdg_act)
     if (ccsdg_act .and. (.not. allocated(mo_index_c1))) then
        call quit('PGA_EXPORT_WFX: C1 orbital map is absent for the stored CCSDG orbitals')
     end if
@@ -2828,6 +2842,7 @@ contains
     call get_hamiltonian_and_fields(ham_str, model_str, efield, bfield, &
          vec_pot=vec_pot, gauge_origin=gauge_origin, has_gauge_origin=has_gauge_origin, london_flag=london_flag)
     ! The KR-SA-GASSCF field (PGA_DIRAC_BZ) is not an .OPERATOR field; take it as the converter does
+    if (ccsdg_act) model_str = 'CCSDG'
     if (sagas_act) then
        if (maxval(dabs(ens%bfield)) > maxval(dabs(bfield))) bfield = ens%bfield
     end if
@@ -2921,6 +2936,14 @@ contains
     write(lu, '(A)') '<Model>'
     write(lu, '(1X,A)') trim(model_str)
     write(lu, '(A)') '</Model>'
+    if (ks_reference) then
+       write(lu, '(A)') '<AIM Exchange-Correlation Functional>'
+       write(lu, '(1X,A)') trim(dirac_cfg_xc_functional)
+       write(lu, '(A)') '</AIM Exchange-Correlation Functional>'
+       write(lu, '(A)') '<AIM Pair Density Unavailable>'
+       write(lu, '(A)') ' 1'
+       write(lu, '(A)') '</AIM Pair Density Unavailable>'
+    end if
 
     write(lu, '(A)') '<Nuclear Names>'
     do i = 1, nucdep
@@ -3470,6 +3493,10 @@ contains
        call h5_put_s0(g_sys, 'title', trim(title_str))
        call h5_put_s0(g_sys, 'keywords', 'GTO')
        call h5_put_s0(g_sys, 'model', trim(model_str))
+       if (ks_reference) then
+          call h5_put_s0(g_sys, 'xc_functional', trim(dirac_cfg_xc_functional))
+          call h5_put_i0(g_sys, 'pair_density_unavailable', 1)
+       end if
        call h5_put_r0(g_sys, 'net_charge', net_chg)
        call h5_put_r0(g_sys, 'n_electrons', dble(n_elec_int))
        call h5_put_i0(g_sys, 'n_alpha_electrons', n_alpha)
@@ -3478,9 +3505,10 @@ contains
        call h5_put_i0(g_sys, 'n_perturbations', npert)
        call h5_put_r0(g_sys, 'energy_hartree', toterg)
        call h5_put_r0(g_sys, 'virial_ratio', 2.0d0)
-       call h5_put_i0(g_sys, 'is_four_component', 1)
+       call h5_put_i0(g_sys, 'is_four_component', &
+            merge(1, 0, has_small .or. index(ham_str, '4C-') == 1 .or. ham_str == 'SF-DYALL'))
        call h5_put_i0(g_sys, 'is_spinor', 1)
-       call h5_put_i0(g_sys, 'is_spin_free', 0)
+       call h5_put_i0(g_sys, 'is_spin_free', merge(1, 0, spinfr .or. levyle .or. nonrel))
        call h5_put_r0(g_sys, 'c_au', cval)
        call h5_put_s0(g_sys, 'relativistic_hamiltonian', trim(ham_str))
        call h5_put_s0(g_sys, 'kramers_symmetry_mode', &
@@ -3577,7 +3605,7 @@ contains
        call h5_put_i1(g_ens, 'irrep', size(ens_irrep_h5), ens_irrep_h5)
        call h5_put_r1(g_ens, 'weight', size(ens_w_h5), ens_w_h5)
        call h5_put_r1(g_ens, 'energy_hartree', size(ens_e_h5), ens_e_h5)
-       call h5_put_s1(g_ens, 'label', size(ens_lbl_h5), 64, ens_lbl_h5)
+       call h5_put_s1(g_ens, 'label', size(ens_lbl_h5), len(ens_lbl_h5), ens_lbl_h5)
        call mh5_close_group(g_ens)
 
        g_ss = mh5_create_group(g_rdm, 'state_specific_1rdm')
@@ -3831,7 +3859,8 @@ contains
     integer, allocatable :: iunique_to_all(:,:)
     real(8), allocatable :: all_coord(:,:), all_charge(:)
     character(len=8), allocatable :: all_names(:)
-    character(len=32) :: ham_str, model_str
+    character(len=32) :: ham_str
+    character(len=128) :: model_str
     character(len=64) :: dens_desc
     real(8) :: efield(3), bfield(3), tot_z, tot_elec, net_chg
 

@@ -267,6 +267,11 @@ name=ed id_grid=1 purpose=visualization outpri=yes export=hdf5 file_out=ed.h5
         py_wfx = wdir / "job_mol.wfx"
         ft_wfx = wdir / "fortran.wfx"
         self.assertTrue(ft_wfx.is_file())
+        with h5py.File(wdir / "fortran.aim.h5") as data:
+            system = data["system"]
+            self.assertEqual(system["model"][()].decode(), "4C-DHF")
+            self.assertEqual(system["is_four_component"][()], 1)
+            self.assertFalse("pair_density_unavailable" in system and system["pair_density_unavailable"][()])
 
         txt = py_wfx.read_text(encoding="utf-8")
         self._assert_required_tags(txt, require_small=True, require_si=True)
@@ -289,6 +294,25 @@ name=ed id_grid=1 purpose=visualization outpri=yes export=hdf5 file_out=ed.h5
             self.assertLess(np.max(np.abs(fields["psi_dag_psi"] - ed_ref)), 1e-12)
             self.assertLess(np.max(np.abs(fields["rho_core_no"] - fields["rho_large"])), 1e-12)
             self.assertTrue(np.all(fields["psi_dag_psi"] > fields["psi_bar_psi"]))
+
+    def test_helium_kohn_sham_functional_and_pair_availability(self) -> None:
+        inputs = REPO_ROOT / "test" / "dft_betasigma"
+        mol = (inputs / "he.mol").read_text()
+        for functional in ("LDA", "BLYP"):
+            with self.subTest(functional=functional):
+                inp = (inputs / (functional.lower() + "_sigma.inp")).read_text()
+                inp = inp.replace("**PROPERTIES\n", "**PROPERTIES\n.WFX\n")
+                work = self._run_pam(functional, mol, inp, "DIRAC.wfx=fortran.wfx")
+                for stem in ("fortran", "job_mol"):
+                    wfx = (work / (stem + ".wfx")).read_text()
+                    self.assertRegex(wfx, r"<Model>\s*4C-DKS-" + functional + r"\s*</Model>")
+                    self.assertIn("<AIM Pair Density Unavailable>", wfx)
+                    with h5py.File(work / (stem + ".aim.h5")) as data:
+                        system = data["system"]
+                        self.assertEqual(system["model"][()].decode(), "4C-DKS-" + functional)
+                        self.assertEqual(system["xc_functional"][()].decode(), functional)
+                        self.assertEqual(system["pair_density_unavailable"][()], 1)
+                        self.assertEqual(system["c_au"][()], 10.0)
 
     def test_02_lih_x2c_and_levy_leblond(self) -> None:
         mol = """INTGRL
@@ -323,6 +347,9 @@ FINISH
         p_ll = parse_expanded_wfx_relativistic(str(wdir_ll / "job_mol.wfx"))
         self.assertEqual(p_ll["n_prim_s"], 0)
         self.assertEqual(p_ll["hamiltonian"], "LEVY-LEBLOND")
+        with h5py.File(wdir_ll / "job_mol.aim.h5") as data:
+            self.assertEqual(data["system/is_four_component"][()], 0)
+            self.assertEqual(data["system/is_spin_free"][()], 1)
 
         inp_x2c = """**DIRAC
 .WAVE FUNCTION
@@ -358,6 +385,9 @@ name=ed id_grid=1 purpose=visualization outpri=yes export=hdf5 file_out=ed_x2c.h
         p_x2c = parse_expanded_wfx_relativistic(str(wdir_x2c / "job_mol.wfx"))
         self.assertEqual(p_x2c["n_prim_s"], 0)
         self.assertIn(p_x2c["hamiltonian"], ("X2C", "2C-X2C"))
+        with h5py.File(wdir_x2c / "job_mol.aim.h5") as data:
+            self.assertEqual(data["system/is_four_component"][()], 0)
+            self.assertEqual(data["system/is_spinor"][()], 1)
         with h5py.File(wdir_x2c / "ed_x2c.h5", "r") as vf:
             pts = np.column_stack([
                 vf["result/grid/points/coor_1"][:],
