@@ -1460,9 +1460,10 @@ contains
     integer :: nbasi, nashi, norbi, juno, icmoa, lwork_q, ierr_q
     integer :: nish_mc(2), nash_mc(2), nssh_mc(2), iash_mc(2), nasht_mc, nesht_mc
     integer :: kp_idx, g_idx, iz, n_po_tot
-    real(8) :: toterg, df0
+    real(8) :: toterg, df0, mcdens_cross_max, mcdens_scale
     real(8), allocatable :: cso(:), cso_bak(:), eig(:), occ(:), cao(:), cbuf(:), ebuf(:), obuf(:)
     real(8), allocatable :: dv_mc(:,:,:), uno_mc(:,:,:), eig_act(:), work_q(:)
+    real(8), allocatable :: dv_ir(:,:,:), uno_ir(:,:,:), eig_ir(:)
     integer, allocatable :: ibeig(:), shid(:), sbuf(:), kp_to_iorb_sa(:)
     integer, allocatable :: mo_index_c1(:)
     character(len=:), allocatable :: mobasis_grp
@@ -1590,11 +1591,48 @@ contains
              uno_mc  = 0.0d0
              eig_act = 0.0d0
              call readt(lumcd, nasht_mc * nasht_mc * nz, dv_mc)
-             if (nz == 1) then
-                uno_mc(:, :, 1) = 0.5d0 * (dv_mc(:, :, 1) + transpose(dv_mc(:, :, 1)))
-                call dsyev('V', 'U', nasht_mc, uno_mc(1, 1, 1), nasht_mc, eig_act, work_q, lwork_q, ierr_q)
+             if (nfsym == 1) then
+                if (nz == 1) then
+                   uno_mc(:, :, 1) = 0.5d0 * (dv_mc(:, :, 1) + transpose(dv_mc(:, :, 1)))
+                   call dsyev('V', 'U', nasht_mc, uno_mc(1, 1, 1), nasht_mc, eig_act, work_q, lwork_q, ierr_q)
+                else
+                   call qdiag(nz, nasht_mc, dv_mc, nasht_mc, nasht_mc, eig_act, 1, uno_mc, &
+                        nasht_mc, nasht_mc, work_q, lwork_q, ierr_q)
+                end if
+                if (ierr_q /= 0) call quit('PGA_EXPORT_WFX: active MCDENS diagonalization failed')
              else
-                call qdiag(nz, nasht_mc, dv_mc, nasht_mc, nasht_mc, eig_act, 1, uno_mc, nasht_mc, nasht_mc, work_q, lwork_q, ierr_q)
+                ! MCDENS is stored in symmetry-blocked orbital order, but a global
+                ! eigensolver sorts eigenvalues across irreps and can then move the
+                ! eigenvectors out of those blocks.  The per-irrep coefficient update
+                ! below requires the corresponding blockwise natural-orbital rotations.
+                mcdens_cross_max = 0.0d0
+                mcdens_scale = max(1.0d0, maxval(dabs(dv_mc)))
+                if (nash_mc(1) > 0 .and. nash_mc(2) > 0) then
+                   mcdens_cross_max = max( &
+                        maxval(dabs(dv_mc(1:nash_mc(1), nash_mc(1)+1:nasht_mc, 1:nz))), &
+                        maxval(dabs(dv_mc(nash_mc(1)+1:nasht_mc, 1:nash_mc(1), 1:nz))))
+                end if
+                if (mcdens_cross_max > 1.0d-10 * mcdens_scale) then
+                   call quit('PGA_EXPORT_WFX: active MCDENS couples irreps; cannot export symmetry-blocked orbitals')
+                end if
+                do ifsym = 1, nfsym
+                   nashi = nash_mc(ifsym)
+                   if (nashi <= 0) cycle
+                   juno = 1 + iash_mc(ifsym)
+                   allocate(dv_ir(nashi, nashi, nz), uno_ir(nashi, nashi, nz), eig_ir(nashi))
+                   dv_ir = dv_mc(juno:juno+nashi-1, juno:juno+nashi-1, 1:nz)
+                   if (nz == 1) then
+                      uno_ir(:, :, 1) = 0.5d0 * (dv_ir(:, :, 1) + transpose(dv_ir(:, :, 1)))
+                      call dsyev('V', 'U', nashi, uno_ir(1, 1, 1), nashi, eig_ir, work_q, lwork_q, ierr_q)
+                   else
+                      call qdiag(nz, nashi, dv_ir, nashi, nashi, eig_ir, 1, uno_ir, &
+                           nashi, nashi, work_q, lwork_q, ierr_q)
+                   end if
+                   if (ierr_q /= 0) call quit('PGA_EXPORT_WFX: active MCDENS irrep diagonalization failed')
+                   uno_mc(juno:juno+nashi-1, juno:juno+nashi-1, 1:nz) = uno_ir
+                   eig_act(iash_mc(ifsym)+1:iash_mc(ifsym)+nashi) = eig_ir
+                   deallocate(dv_ir, uno_ir, eig_ir)
+                end do
              end if
              cso_bak = cso
              do ifsym = 1, nfsym
@@ -2875,6 +2913,12 @@ contains
     write(lupri, '(A,ES24.16)')    '   Integrated Large    |psi_L|^2         : ', q_large
     write(lupri, '(A,ES24.16)')    '   Integrated Small    |psi_S|^2         : ', q_small
     write(lupri, '(A,ES16.8)')     '   Max |<psi_p|psi_q> - delta_pq|        : ', max_ortho_err
+    if (max_ortho_err > 1.0d-6) then
+       call quit('PGA_EXPORT_WFX: refusing to write nonorthonormal spinors')
+    end if
+    if (dabs(q_osmotic - tot_elec) > max(1.0d-6, 1.0d-10 * max(1.0d0, dabs(tot_elec)))) then
+       call quit('PGA_EXPORT_WFX: refusing to write a density with the wrong electron count')
+    end if
 
 #ifdef ENABLE_AIM_WFX
     open(newunit=lu, file='DIRAC.wfx', status='replace', action='write', form='formatted')

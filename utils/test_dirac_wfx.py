@@ -18,6 +18,7 @@ from __future__ import annotations
 
 import argparse
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -313,6 +314,46 @@ name=ed id_grid=1 purpose=visualization outpri=yes export=hdf5 file_out=ed.h5
                         self.assertEqual(system["xc_functional"][()].decode(), functional)
                         self.assertEqual(system["pair_density_unavailable"][()], 1)
                         self.assertEqual(system["c_au"][()], 10.0)
+
+    def test_be_krmc_active_density_rotation_preserves_irrep_blocks(self) -> None:
+        source = REPO_ROOT / "test" / "mcscf_energy"
+        mol = (source / "Be.gascip.mol").read_text(encoding="utf-8")
+        inp = (source / "Be.gascip.bss+mfsso.krmc.inp").read_text(encoding="utf-8")
+        title_line = "Testing KRMC for Be in Pierloot basis\n"
+        self.assertIn(title_line, inp)
+        inp = inp.replace(title_line, title_line + ".PROPERTIES\n", 1)
+        self.assertIn("*END OF", inp)
+        inp = inp.replace("*END OF", "**PROPERTIES\n.WFX\n*END OF", 1)
+
+        work = self._run_pam(
+            "be_krmc_active_density_irrep_blocks",
+            mol,
+            inp,
+            get_spec="DIRAC.wfx=fortran.wfx",
+        )
+        native_wfx = (work / "fortran.wfx").read_text(encoding="utf-8")
+        electron_match = re.search(r"<Number of Electrons>\s*([+\-0-9.Ee]+)", native_wfx)
+        self.assertIsNotNone(electron_match)
+        self.assertAlmostEqual(float(electron_match.group(1)), 4.0, places=8)
+
+        invariants = re.search(
+            r"<Relativistic Density Invariants Summary>\s*(.*?)\s*</Relativistic Density Invariants Summary>",
+            native_wfx,
+            re.DOTALL,
+        )
+        self.assertIsNotNone(invariants, "Native Be KR-MCSCF WFX is missing density invariants")
+        values = {
+            name: float(value)
+            for name, value in re.findall(
+                r"^\s*(Integrated_PsiDag_Psi|Max_Spinor_Orthonormality_Error)\s+([+\-0-9.Ee]+)\s*$",
+                invariants.group(1),
+                re.MULTILINE,
+            )
+        }
+        self.assertIn("Integrated_PsiDag_Psi", values)
+        self.assertIn("Max_Spinor_Orthonormality_Error", values)
+        self.assertAlmostEqual(values["Integrated_PsiDag_Psi"], 4.0, places=6)
+        self.assertLess(values["Max_Spinor_Orthonormality_Error"], 1.0e-6)
 
     def test_02_lih_x2c_and_levy_leblond(self) -> None:
         mol = """INTGRL
