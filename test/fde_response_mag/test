@@ -38,6 +38,7 @@ os.unlink('FILEEX')
 os.unlink('GRIDOUT')
 os.unlink('FROZEN')
 os.unlink('numerical_grid')
-os.unlink('numerical_grid.ORIG')
+if os.path.exists('numerical_grid.ORIG'):
+    os.unlink('numerical_grid.ORIG')
 
 sys.exit(test.return_code)
