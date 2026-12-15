@@ -1,11 +1,9 @@
-!
-! This test calculates the SCF energy of the water molecule using different choices for the Hamiltonian:
-! 	- X2C with 2e-spin-orbit-corrections from AMFI
-! 	- 4c-Dirac-Coulomb Hamiltonian
-!	- X2C with 2e-spin-orbit-corrections from AMFI (until convergence) which is followed by a 4c-Dirac-Coulomb Hamiltonian
-!	  calculation to produce a final 4c-wave function.
-!
-! NOTE: the last test is at present failing because the feature is not correctly working (yet). this will hopefully be
-!       resolved soon. The reference numbers in the result part for this test are WRONG (manually changed)!!!
-!
-!
+The x2c.inp and 4c.inp inputs run independent SCF calculations for water.
+The test compares their electronic energies against the corresponding X2C
+with AMFI and four-component Dirac-Coulomb reference outputs.
+
+The x2c-SCF_to_4c-SCF.inp input requests the unsupported transition from
+a two-component SCF calculation to a four-component calculation. The
+test checks that pam exits with status 1 and reports the diagnostic from
+the DIRAC input reader. Neither an SCF energy nor a restarted wave
+function is available for this input.

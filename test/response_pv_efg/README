@@ -5,3 +5,16 @@
 ! Note also that this property is very sensitive to numerical noise and demands good SCF,
 ! response convergence and highly depends on the nuclear model, the basis set quality
 ! and the kinetic balance prescription.
+!
+! The PV-EFG tensors below the final property heading use an SCF gradient
+! threshold of 2e-10, a two-electron screening threshold of 1e-15 and a
+! linear-response residual threshold of 1e-12. Energy-only SCF convergence
+! and the default response threshold do not resolve these small components.
+!
+! Both the electron-electron and electron-positron contributions are tested.
+! At O3, reversing the EFG and PV operators reproduces the small XZ response
+! within 8.1e-5 relative. For XX, central differences of the independent
+! SCF parity-violating energy at fields of +/-0.001 and +/-0.0005 a.u.
+! give 6.76401e-18 a.u. after extrapolation, versus 6.76398e-18 from response.
+! Inverting the molecule reverses this parity-odd tensor. It is symmetric
+! and traceless, and the separate channels sum to the total.

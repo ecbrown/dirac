@@ -219,7 +219,9 @@ def parse_pga_meta(meta_path: Optional[str]) -> Dict[str, Any]:
             if not parts:
                 continue
             key = parts[0]
-            if key in ("HAMILTONIAN", "MODEL", "AIM_DENSITY", "QTAIM_DENSITY") and len(parts) >= 2:
+            if key in ("MODEL", "XC_FUNCTIONAL") and len(parts) >= 2:
+                meta[key] = raw.strip().split(maxsplit=1)[1]
+            elif key in ("HAMILTONIAN", "AIM_DENSITY", "QTAIM_DENSITY") and len(parts) >= 2:
                 meta[key] = parts[1]
             elif key in ("C_AU", "XTANG", "TOTERG", "POTNUC") and len(parts) >= 2:
                 meta[key] = float(parts[1].replace("D", "E"))
@@ -615,13 +617,31 @@ def parse_dirac_output(out_path: Optional[str]) -> Dict[str, Any]:
     return info
 
 
+def scf_xc_functional(inp_lines: List[str]) -> Optional[str]:
+    """Read the functional specification for the electronic Hamiltonian."""
+    in_hamiltonian = False
+    read_functional = False
+    for raw in inp_lines:
+        line = raw.split("!", 1)[0].split("#", 1)[0].strip()
+        if not line:
+            continue
+        if read_functional and not line.startswith((".", "*")):
+            return line
+        keyword = line.upper()
+        if keyword.startswith("*"):
+            in_hamiltonian = keyword.startswith("**HAMIL")
+        read_functional = in_hamiltonian and keyword in (".DFT", ".DFTAUT", ".DFTAUTO")
+    return None
+
+
 def parse_inp_lines_for_ham_and_fields(inp_lines: List[str]) -> Tuple[str, str, List[float], List[float]]:
     """Fallback parser for /input/dirac_inp stored inside CHECKPOINT.h5."""
     ham = "4C-DC"
     model = "4C-DHF"
     efield = [0.0, 0.0, 0.0]
     bfield = [0.0, 0.0, 0.0]
-    clean = [ln.strip() for ln in inp_lines if not ln.strip().startswith(("!", "#"))]
+    clean = [ln.split("!", 1)[0].split("#", 1)[0].strip() for ln in inp_lines]
+    clean = [ln for ln in clean if ln]
     joined = "\n".join(clean).upper()
     if ".LEVY-L" in joined or ".NONREL" in joined:
         ham = "LEVY-LEBLOND"
@@ -2195,8 +2215,9 @@ def convert_dirac_to_expanded_wfx(
             has_zvec_sg = bool(int(sg["has_zvec"][0]) == 1)
             sa_energy_sg = float(sg["sa_energy"][0])
             tot_energy = sa_energy_sg
-            if "KRMCSCF" in model_str:
-                model_str = model_str.replace("KRMCSCF", "KR-SA-GASSCF")
+            reference = re.fullmatch(r"(.+?)-(?:KRMCSCF|DHF|RHF|SCF|D?KS(?:-.+)?)", model_str)
+            if reference:
+                model_str = reference.group(1) + "-KR-SA-GASSCF"
             bfield_sg = list(np.asarray(sg["bfield"][:], dtype=np.float64))
             if max(abs(x) for x in bfield_sg) > max(abs(x) for x in bfield):
                 bfield = bfield_sg
@@ -2262,6 +2283,23 @@ def convert_dirac_to_expanded_wfx(
                 "k2rdm": k2rdm_sg,
                 "k2rdm_map": k2rdm_map_sg,
             }
+
+    xc_functional = None
+    ks_reference = False
+    if (sagas_data is None and krmc_natural is None and krci_gascip is None
+            and mp2_unrelaxed is None and ccsdg_data is None and wf_root == "result/wavefunctions/scf"):
+        # Older native META files always named the mean-field model HF/SCF,
+        # including on DFT runs. The checkpoint input retains the functional.
+        reference = re.fullmatch(r"(.+?)-(DHF|RHF|SCF|DKS|KS)(?:-(.+))?", model_str)
+        if reference:
+            prefix, method, model_functional = reference.groups()
+            ks_reference = method in ("DKS", "KS")
+            xc_functional = (meta.get("XC_FUNCTIONAL") or (model_functional if ks_reference else None)
+                             or scf_xc_functional(inp_lines))
+            if xc_functional:
+                ks_reference = True
+                ks_method = "DKS" if method in ("DHF", "DKS") else "KS"
+                model_str = f"{prefix}-{ks_method}-{xc_functional}"
 
     # After KR-SA-GASSCF the DHF/HF/DFT pass of the property module describes the SCF wave function (the
     # driver leaves /result/wavefunctions/scf untouched; DIRAC prints a NOTE there): its dipole,
@@ -2752,6 +2790,14 @@ def convert_dirac_to_expanded_wfx(
     w("<Model>")
     w(f" {model_str}")
     w("</Model>")
+    if xc_functional:
+        w("<AIM Exchange-Correlation Functional>")
+        w(f" {xc_functional}")
+        w("</AIM Exchange-Correlation Functional>")
+    if ks_reference:
+        w("<AIM Pair Density Unavailable>")
+        w(" 1")
+        w("</AIM Pair Density Unavailable>")
 
     w("<Nuclear Names>")
     for nm in nuc_names:
@@ -4388,6 +4434,10 @@ def write_aimh5_from_wfx(
         _put_h5_str_scalar(g_sys, "title", title_str)
         _put_h5_str_scalar(g_sys, "keywords", keywords_str)
         _put_h5_str_scalar(g_sys, "model", model_str)
+        if "AIM Exchange-Correlation Functional" in block_map:
+            _put_h5_str_scalar(g_sys, "xc_functional", block_map["AIM Exchange-Correlation Functional"].strip())
+        if "AIM Pair Density Unavailable" in block_map:
+            g_sys.create_dataset("pair_density_unavailable", data=np.int32(1))
         g_sys.create_dataset("net_charge", data=np.float64(net_chg))
         g_sys.create_dataset("n_electrons", data=np.float64(n_elec))
         g_sys.create_dataset("n_alpha_electrons", data=np.int32(n_alpha))
@@ -4397,9 +4447,12 @@ def write_aimh5_from_wfx(
         if e_tot is not None:
             g_sys.create_dataset("energy_hartree", data=np.float64(e_tot))
         g_sys.create_dataset("virial_ratio", data=np.float64(virial))
-        g_sys.create_dataset("is_four_component", data=np.int32(1 if has_rel else 0))
-        g_sys.create_dataset("is_spinor", data=np.int32(1 if has_rel else 0))
-        g_sys.create_dataset("is_spin_free", data=np.int32(0))
+        four_component = n_prim_s > 0 or ham_str.startswith("4C") or ham_str == "SF-DYALL"
+        spin_free = (not has_rel or ham_str.startswith("SF-") or ham_str == "LEVY-LEBLOND"
+                     or ("Relativistic Hamiltonian" in rel_map and ham_str == "NONRELATIVISTIC"))
+        g_sys.create_dataset("is_four_component", data=np.int32(four_component))
+        g_sys.create_dataset("is_spinor", data=np.int32(has_rel))
+        g_sys.create_dataset("is_spin_free", data=np.int32(spin_free))
         g_sys.create_dataset("c_au", data=np.float64(c_au))
         if has_rel:
             _put_h5_str_scalar(g_sys, "relativistic_hamiltonian", ham_str)
@@ -4866,7 +4919,9 @@ def export_aimh5_to_wfx(
         ptyp_l = np.asarray([LMN_TO_WFX_TYPE.get((int(a), int(b), int(c)), 1) for a, b, c in zip(lx_l, ly_l, lz_l)], dtype=np.int64)
 
         mo_cnt = int(orb["mo_count"][()]) if "mo_count" in orb else 0
-        has_rel = int(sys_g["is_four_component"][()]) != 0 or "spinor_basis" in orb or "kramers_quaternion" in orb
+        has_rel = (("is_spinor" in sys_g and int(sys_g["is_spinor"][()]) != 0)
+                   or int(sys_g["is_four_component"][()]) != 0
+                   or "spinor_basis" in orb or "kramers_quaternion" in orb)
 
         w("<Title>")
         w(f" {_decode_h5_str(sys_g['title'][()])}")
@@ -4909,6 +4964,14 @@ def export_aimh5_to_wfx(
         w("<Model>")
         w(f" {_decode_h5_str(sys_g['model'][()]) if 'model' in sys_g else 'Unknown'}")
         w("</Model>")
+        if "xc_functional" in sys_g:
+            w("<AIM Exchange-Correlation Functional>")
+            w(f" {_decode_h5_str(sys_g['xc_functional'][()])}")
+            w("</AIM Exchange-Correlation Functional>")
+        if "pair_density_unavailable" in sys_g and int(sys_g["pair_density_unavailable"][()]) != 0:
+            w("<AIM Pair Density Unavailable>")
+            w(" 1")
+            w("</AIM Pair Density Unavailable>")
         w("<Nuclear Names>")
         for nm in n_names:
             w(f" {nm}")

@@ -29,6 +29,7 @@ module dirac_cfg
 
 !                    kohn-sham dft
   logical, public :: dirac_cfg_dft_calculation    = .false.
+  character(len=100), public :: dirac_cfg_xc_functional = ''
 !                    hartree-fock
   logical, public :: dirac_cfg_hf_calculation     = .false.
 !                    hf or ks

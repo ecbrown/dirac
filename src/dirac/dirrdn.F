@@ -5729,6 +5729,7 @@ C                  we get n*functional for n'th call !!!! /3-Jun-2003 hjaaj
                      call quit('failure in DFTINPUT after .DFT')
                   end if
                   call set_hf_exchange_factor(hfxfac)
+                  dirac_cfg_xc_functional = adjustl(line100)
                END IF
                dirac_cfg_dft_calculation = .true.
                SETFUN = .TRUE.
@@ -6035,6 +6036,7 @@ C    (see MRCON1 of the MOLTRA module)
           read(lucmd, '(a80)') line
           call parse_functional(line, xc_fun,
      &                          hfx_out, mu_out, beta_out, .true.)
+          dirac_cfg_xc_functional = adjustl(line)
           hfxfac = hfx_out
           hfxmu  = mu_out
           hfxatt = beta_out
