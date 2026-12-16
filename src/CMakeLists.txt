@@ -189,12 +189,14 @@ if(ENABLE_XCFUN)
         -DCMAKE_CXX_COMPILER=${CMAKE_CXX_COMPILER}
         -DCMAKE_CXX_FLAGS=${CMAKE_CXX_FLAGS}
         -DENABLE_64BIT_INTEGERS=${ENABLE_64BIT_INTEGERS} )
+    set(_xcfun_archive "${PROJECT_BINARY_DIR}/external/xcfun-build/src/libxcfun.a")
     ExternalProject_Add(xcfun
         SOURCE_DIR ${PROJECT_SOURCE_DIR}/src/xcfun
         BINARY_DIR ${PROJECT_BINARY_DIR}/external/xcfun-build
         STAMP_DIR ${PROJECT_BINARY_DIR}/external/xcfun-stamp
         TMP_DIR ${PROJECT_BINARY_DIR}/external/xcfun-tmp
         INSTALL_DIR ${PROJECT_BINARY_DIR}/external
+        BUILD_BYPRODUCTS "${_xcfun_archive}"
         CMAKE_ARGS ${ExternalProjectCMakeArgs}  )
     if (ENABLE_64BIT_INTEGERS AND ${CMAKE_SYSTEM_NAME} STREQUAL "AIX" AND CMAKE_Fortran_COMPILER_ID MATCHES XL)
         SET(CMAKE_Fortran_ARCHIVE_CREATE "<CMAKE_AR> -X64 cr <TARGET> <LINK_FLAGS> <OBJECTS>")
@@ -207,7 +209,7 @@ if(ENABLE_XCFUN)
     # Miro: how will this cope with OBJECT libraries ?
     set(EXTERNAL_LIBS
         xcfun_fortran_bindings
-        ${PROJECT_BINARY_DIR}/external/xcfun-build/src/libxcfun.a
+        "${_xcfun_archive}"
         ${EXTERNAL_LIBS} )
     add_dependencies(xcfun_fortran_bindings xcfun)
     include_directories(${PROJECT_BINARY_DIR}/external/xcfun-build/fortran)

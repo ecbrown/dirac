@@ -25,7 +25,7 @@
 #include <stdint.h>
 #include <string.h>
 
-#include "aim.h"
+#include <aim.h>
 
 #define HOST_TOL_N    5e-5 /* electrons per atom, as aim_integrate_basins* */
 #define HOST_TOL_E    3e-4 /* hartree per atom */
@@ -99,7 +99,7 @@ int32_t aim_host_integrate_basins(
         r->N = row[0]; r->q = row[1];
         r->dipole[0] = row[2]; r->dipole[1] = row[3]; r->dipole[2] = row[4];
         r->volume = row[5]; r->G = row[6]; r->K = row[7]; r->L = row[8];
-        r->E_virial = row[9]; r->V_IQA = row[10]; r->E_IQA = row[11];
+        r->reserved_energy = row[9]; r->V_IQA = row[10]; r->E_IQA = row[11];
         r->dV_surf = row[12]; r->lambda_loc = row[13];
         r->nuclear_charge = atomic_Z ? atomic_Z[a] : row[0] + row[1];
         if (atom_xyz) memcpy(r->center, &atom_xyz[3 * a], 3u * sizeof(double));

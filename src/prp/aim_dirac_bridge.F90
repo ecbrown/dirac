@@ -67,7 +67,7 @@ module aim_dirac_bridge
      real(c_double)     :: kin_g
      real(c_double)     :: kin_k
      real(c_double)     :: lag_l
-     real(c_double)     :: e_virial
+     real(c_double)     :: reserved_energy
      real(c_double)     :: v_iqa
      real(c_double)     :: e_iqa
      real(c_double)     :: dv_surf
@@ -83,6 +83,7 @@ module aim_dirac_bridge
   public :: aim_wfn_set_active_2rdm
   public :: aim_wfn_set_edf_primitives
   public :: aim_wfn_load_file
+  public :: aim_h5_run_project
   public :: aim_wfn_destroy
   public :: aim_host_integrate_basins, aim_integrate_basins
   public :: aim_find_critical_points
@@ -183,6 +184,17 @@ module aim_dirac_bridge
        integer(c_int32_t), intent(out) :: status_out
        type(c_ptr) :: wfn
      end function aim_wfn_load_file
+
+     function aim_h5_run_project( &
+          ctx, h5_path, compute_iqa, populate_integrals, n_cps_out, n_atoms_out) &
+          result(rc) bind(C, name='aim_h5_run_project')
+       import :: c_ptr, c_char, c_int32_t
+       type(c_ptr), value :: ctx
+       character(kind=c_char), intent(in) :: h5_path(*)
+       integer(c_int32_t), value :: compute_iqa, populate_integrals
+       integer(c_int32_t), intent(out) :: n_cps_out, n_atoms_out
+       integer(c_int32_t) :: rc
+     end function aim_h5_run_project
 
      subroutine aim_wfn_destroy(wfn) bind(C, name='aim_wfn_destroy')
        import :: c_ptr

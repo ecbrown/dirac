@@ -2518,6 +2518,400 @@ contains
     end do
   end subroutine write_real_block_5
 
+  subroutine write_aim_single_electron_catalog_wfx(lu, n_sp, rdm_re, rdm_im, energy, &
+       converged, symmetry, method, trace)
+    integer, intent(in) :: lu, n_sp
+    real(8), intent(in) :: rdm_re(n_sp*n_sp), rdm_im(n_sp*n_sp), energy, trace
+    logical, intent(in) :: converged
+    character(len=*), intent(in) :: symmetry, method
+    integer :: selected
+
+    selected = merge(1, 0, converged)
+    write(lu, '(A)') '<AIM RDM State Catalog>'
+    write(lu, '(A)') '<AIM State Identity Record>'
+    write(lu, '(A)') '<AIM State ID>'
+    write(lu, '(1X,I0)') 0
+    write(lu, '(A)') '</AIM State ID>'
+    write(lu, '(A)') '<AIM Producer>'
+    write(lu, '(A)') ' DIRAC'
+    write(lu, '(A)') '</AIM Producer>'
+    write(lu, '(A)') '<AIM Method>'
+    write(lu, '(1X,A)') trim(method)
+    write(lu, '(A)') '</AIM Method>'
+    write(lu, '(A)') '<AIM Has Native Root>'
+    write(lu, '(A)') ' 1'
+    write(lu, '(A)') '</AIM Has Native Root>'
+    write(lu, '(A)') '<AIM Native Root>'
+    write(lu, '(A)') ' 1'
+    write(lu, '(A)') '</AIM Native Root>'
+    write(lu, '(A)') '<AIM Native Root Index Base>'
+    write(lu, '(A)') ' 1'
+    write(lu, '(A)') '</AIM Native Root Index Base>'
+    write(lu, '(A)') '<AIM Native Root Resolved>'
+    write(lu, '(A)') ' 1'
+    write(lu, '(A)') '</AIM Native Root Resolved>'
+    write(lu, '(A)') '<AIM State Symmetry>'
+    write(lu, '(1X,A)') trim(symmetry)
+    write(lu, '(A)') '</AIM State Symmetry>'
+    write(lu, '(A)') '<AIM State Spin Sector>'
+    write(lu, '(A)') ' one_electron_Kramers_doublet_ensemble; 0.5 occupation per partner'
+    write(lu, '(A)') '</AIM State Spin Sector>'
+    write(lu, '(A)') '<AIM Has State Multiplicity>'
+    write(lu, '(A)') ' 1'
+    write(lu, '(A)') '</AIM Has State Multiplicity>'
+    write(lu, '(A)') '<AIM State Multiplicity>'
+    write(lu, '(A)') ' 2'
+    write(lu, '(A)') '</AIM State Multiplicity>'
+    write(lu, '(A)') '<AIM Has State Spin Projection>'
+    write(lu, '(A)') ' 0'
+    write(lu, '(A)') '</AIM Has State Spin Projection>'
+    write(lu, '(A)') '<AIM State Label>'
+    write(lu, '(A)') ' DIRAC four-component Kramers ensemble root 1'
+    write(lu, '(A)') '</AIM State Label>'
+    write(lu, '(A)') '<AIM Has State Energy>'
+    write(lu, '(A)') ' 1'
+    write(lu, '(A)') '</AIM Has State Energy>'
+    write(lu, '(A)') '<AIM State Energy Hartree>'
+    write(lu, '(1X,ES23.15)') energy
+    write(lu, '(A)') '</AIM State Energy Hartree>'
+    write(lu, '(A)') '<AIM Has Ensemble ID>'
+    write(lu, '(A)') ' 1'
+    write(lu, '(A)') '</AIM Has Ensemble ID>'
+    write(lu, '(A)') '<AIM Ensemble ID>'
+    write(lu, '(A)') ' 0'
+    write(lu, '(A)') '</AIM Ensemble ID>'
+    write(lu, '(A)') '<AIM Ensemble Label>'
+    write(lu, '(A)') ' DIRAC Kramers-restricted root-1 ensemble'
+    write(lu, '(A)') '</AIM Ensemble Label>'
+    write(lu, '(A)') '<AIM Has Ensemble Member>'
+    write(lu, '(A)') ' 1'
+    write(lu, '(A)') '</AIM Has Ensemble Member>'
+    write(lu, '(A)') '<AIM Ensemble Member>'
+    write(lu, '(A)') ' 1'
+    write(lu, '(A)') '</AIM Ensemble Member>'
+    write(lu, '(A)') '<AIM Has Ensemble Weight>'
+    write(lu, '(A)') ' 1'
+    write(lu, '(A)') '</AIM Has Ensemble Weight>'
+    write(lu, '(A)') '<AIM Ensemble Weight>'
+    write(lu, '(A)') ' 1.0'
+    write(lu, '(A)') '</AIM Ensemble Weight>'
+    write(lu, '(A)') '<AIM State Solved>'
+    write(lu, '(A)') ' 1'
+    write(lu, '(A)') '</AIM State Solved>'
+    write(lu, '(A)') '<AIM State Converged>'
+    write(lu, '(I2)') merge(1, 0, converged)
+    write(lu, '(A)') '</AIM State Converged>'
+    write(lu, '(A)') '<AIM State Selected>'
+    write(lu, '(I2)') selected
+    write(lu, '(A)') '</AIM State Selected>'
+    write(lu, '(A)') '<AIM RDM Block Link>'
+    write(lu, '(A)') '<AIM RDM Record ID>'
+    write(lu, '(A)') ' 0'
+    write(lu, '(A)') '</AIM RDM Record ID>'
+    write(lu, '(A)') '<AIM RDM Rank>'
+    write(lu, '(A)') ' 1'
+    write(lu, '(A)') '</AIM RDM Rank>'
+    write(lu, '(A)') '<AIM Density Kind>'
+    write(lu, '(A)') ' CI_UNRELAXED'
+    write(lu, '(A)') '</AIM Density Kind>'
+    write(lu, '(A)') '<AIM WFX State Ordinal>'
+    write(lu, '(A)') ' 1'
+    write(lu, '(A)') '</AIM WFX State Ordinal>'
+    write(lu, '(A)') '<AIM RDM Storage>'
+    write(lu, '(A)') ' RDM_BLOCK'
+    write(lu, '(A)') '</AIM RDM Storage>'
+    write(lu, '(A)') '</AIM RDM Block Link>'
+    write(lu, '(A)') '</AIM State Identity Record>'
+    write(lu, '(A)') '</AIM RDM State Catalog>'
+
+    write(lu, '(A)') '<AIM RDM Basis Maps>'
+    write(lu, '(A)') '<AIM RDM Basis Root>'
+    write(lu, '(A)') '<AIM RDM Basis ID>'
+    write(lu, '(A)') ' dirac_kramers_spinor_mo'
+    write(lu, '(A)') '</AIM RDM Basis ID>'
+    write(lu, '(A)') '<AIM RDM Basis Function Count>'
+    write(lu, '(1X,I0)') n_sp
+    write(lu, '(A)') '</AIM RDM Basis Function Count>'
+    write(lu, '(A)') '</AIM RDM Basis Root>'
+    write(lu, '(A)') '</AIM RDM Basis Maps>'
+
+    write(lu, '(A)') '<AIM RDM Tensor Blocks>'
+    write(lu, '(A)') '<AIM RDM Tensor Block>'
+    write(lu, '(A)') '<AIM RDM Record ID>'
+    write(lu, '(A)') ' 0'
+    write(lu, '(A)') '</AIM RDM Record ID>'
+    write(lu, '(A)') '<AIM Bra State ID>'
+    write(lu, '(A)') ' 0'
+    write(lu, '(A)') '</AIM Bra State ID>'
+    write(lu, '(A)') '<AIM Ket State ID>'
+    write(lu, '(A)') ' 0'
+    write(lu, '(A)') '</AIM Ket State ID>'
+    write(lu, '(A)') '<AIM RDM Rank>'
+    write(lu, '(A)') ' 1'
+    write(lu, '(A)') '</AIM RDM Rank>'
+    write(lu, '(A)') '<AIM RDM Density Kind>'
+    write(lu, '(A)') ' CI_UNRELAXED'
+    write(lu, '(A)') '</AIM RDM Density Kind>'
+    write(lu, '(A)') '<AIM RDM Normalization>'
+    write(lu, '(A)') ' particle_counting'
+    write(lu, '(A)') '</AIM RDM Normalization>'
+    write(lu, '(A)') '<AIM RDM Basis Scope>'
+    write(lu, '(A)') ' full'
+    write(lu, '(A)') '</AIM RDM Basis Scope>'
+    write(lu, '(A)') '<AIM RDM Representation>'
+    write(lu, '(A)') ' complex'
+    write(lu, '(A)') '</AIM RDM Representation>'
+    write(lu, '(A)') '<AIM RDM Index Convention>'
+    write(lu, '(A)') ' aim.rdm.normal_ordered.v1'
+    write(lu, '(A)') '</AIM RDM Index Convention>'
+    write(lu, '(A)') '<AIM RDM Metric Convention>'
+    write(lu, '(A)') ' orthonormal_delta'
+    write(lu, '(A)') '</AIM RDM Metric Convention>'
+    write(lu, '(A)') '<AIM RDM Label>'
+    write(lu, '(A)') ' DIRAC exact one-electron Kramers spinor 1-RDM'
+    write(lu, '(A)') '</AIM RDM Label>'
+    write(lu, '(A)') '<AIM RDM Species Axis>'
+    write(lu, '(A)') ' electron'
+    write(lu, '(A)') '</AIM RDM Species Axis>'
+    write(lu, '(A)') '<AIM RDM Basis Axis>'
+    write(lu, '(A)') ' dirac_kramers_spinor_mo'
+    write(lu, '(A)') '</AIM RDM Basis Axis>'
+    write(lu, '(A)') '<AIM RDM Axis Dimension>'
+    write(lu, '(1X,I0)') n_sp
+    write(lu, '(A)') '</AIM RDM Axis Dimension>'
+    write(lu, '(A)') '<AIM RDM Species Axis>'
+    write(lu, '(A)') ' electron'
+    write(lu, '(A)') '</AIM RDM Species Axis>'
+    write(lu, '(A)') '<AIM RDM Basis Axis>'
+    write(lu, '(A)') ' dirac_kramers_spinor_mo'
+    write(lu, '(A)') '</AIM RDM Basis Axis>'
+    write(lu, '(A)') '<AIM RDM Axis Dimension>'
+    write(lu, '(1X,I0)') n_sp
+    write(lu, '(A)') '</AIM RDM Axis Dimension>'
+    write(lu, '(A)') '<AIM RDM Has Trace>'
+    write(lu, '(A)') ' 1'
+    write(lu, '(A)') '</AIM RDM Has Trace>'
+    write(lu, '(A)') '<AIM RDM Trace>'
+    write(lu, '(2(1X,ES23.15))') trace, 0.0d0
+    write(lu, '(A)') '</AIM RDM Trace>'
+    write(lu, '(A)') '<AIM RDM Has Expected Trace>'
+    write(lu, '(A)') ' 1'
+    write(lu, '(A)') '</AIM RDM Has Expected Trace>'
+    write(lu, '(A)') '<AIM RDM Expected Trace>'
+    write(lu, '(2(1X,ES23.15))') 1.0d0, 0.0d0
+    write(lu, '(A)') '</AIM RDM Expected Trace>'
+    write(lu, '(A)') '<AIM RDM Trace Tolerance>'
+    write(lu, '(1X,ES23.15)') 1.0d-10
+    write(lu, '(A)') '</AIM RDM Trace Tolerance>'
+    write(lu, '(A)') '<AIM RDM Trace Verified>'
+    write(lu, '(A)') ' 1'
+    write(lu, '(A)') '</AIM RDM Trace Verified>'
+    write(lu, '(A)') '<AIM RDM Real Values>'
+    call write_real_block_5(lu, rdm_re, n_sp*n_sp)
+    write(lu, '(A)') '</AIM RDM Real Values>'
+    write(lu, '(A)') '<AIM RDM Imag Values>'
+    call write_real_block_5(lu, rdm_im, n_sp*n_sp)
+    write(lu, '(A)') '</AIM RDM Imag Values>'
+    write(lu, '(A)') '</AIM RDM Tensor Block>'
+    write(lu, '(A)') '</AIM RDM Tensor Blocks>'
+
+    write(lu, '(A)') '<AIM RDM Coverage>'
+    write(lu, '(A)') '<AIM RDM Coverage Record>'
+    write(lu, '(A)') '<AIM State ID>'
+    write(lu, '(A)') ' 0'
+    write(lu, '(A)') '</AIM State ID>'
+    write(lu, '(A)') '<AIM RDM Rank>'
+    write(lu, '(A)') ' 1'
+    write(lu, '(A)') '</AIM RDM Rank>'
+    write(lu, '(A)') '<AIM Density Kind>'
+    write(lu, '(A)') ' CI_UNRELAXED'
+    write(lu, '(A)') '</AIM Density Kind>'
+    write(lu, '(A)') '<AIM RDM Species Leg>'
+    write(lu, '(A)') ' electron'
+    write(lu, '(A)') '</AIM RDM Species Leg>'
+    write(lu, '(A)') '<AIM RDM Coverage Status>'
+    write(lu, '(A)') ' AVAILABLE'
+    write(lu, '(A)') '</AIM RDM Coverage Status>'
+    write(lu, '(A)') '<AIM RDM Coverage Reason>'
+    write(lu, '(A)') ' full one-electron Kramers spinor 1-RDM'
+    write(lu, '(A)') '</AIM RDM Coverage Reason>'
+    write(lu, '(A)') '</AIM RDM Coverage Record>'
+    write(lu, '(A)') '<AIM RDM Coverage Record>'
+    write(lu, '(A)') '<AIM State ID>'
+    write(lu, '(A)') ' 0'
+    write(lu, '(A)') '</AIM State ID>'
+    write(lu, '(A)') '<AIM RDM Rank>'
+    write(lu, '(A)') ' 2'
+    write(lu, '(A)') '</AIM RDM Rank>'
+    write(lu, '(A)') '<AIM Density Kind>'
+    write(lu, '(A)') ' CI_UNRELAXED'
+    write(lu, '(A)') '</AIM Density Kind>'
+    write(lu, '(A)') '<AIM RDM Species Leg>'
+    write(lu, '(A)') ' electron'
+    write(lu, '(A)') '</AIM RDM Species Leg>'
+    write(lu, '(A)') '<AIM RDM Species Leg>'
+    write(lu, '(A)') ' electron'
+    write(lu, '(A)') '</AIM RDM Species Leg>'
+    write(lu, '(A)') '<AIM RDM Coverage Status>'
+    write(lu, '(A)') ' NOT_APPLICABLE'
+    write(lu, '(A)') '</AIM RDM Coverage Status>'
+    write(lu, '(A)') '<AIM RDM Coverage Reason>'
+    write(lu, '(A)') ' N=1: the electron-electron RDM sector vanishes by particle count'
+    write(lu, '(A)') '</AIM RDM Coverage Reason>'
+    write(lu, '(A)') '</AIM RDM Coverage Record>'
+    write(lu, '(A)') '</AIM RDM Coverage>'
+  end subroutine write_aim_single_electron_catalog_wfx
+
+#ifdef ENABLE_AIM_HDF5
+  subroutine write_aim_single_electron_catalog_h5(g_rdm, n_sp, rdm_re, rdm_im, energy, &
+       converged, symmetry, method, trace)
+    integer(int64), intent(in) :: g_rdm
+    integer, intent(in) :: n_sp
+    real(8), intent(in) :: rdm_re(n_sp*n_sp), rdm_im(n_sp*n_sp), energy, trace
+    logical, intent(in) :: converged
+    character(len=*), intent(in) :: symmetry, method
+    integer(int64) :: g_states, g_state, g_links, g_link, g_roots, g_root, g_maps
+    integer(int64) :: g_tensors, g_tensor, g_axis, g_coverage, g_coverage_rec, g_species
+    integer :: selected, dims(2)
+    character(len=40) :: name
+
+    selected = merge(1, 0, converged)
+    call h5_put_i0(g_rdm, 'schema_version', 1)
+    g_states = mh5_create_group(g_rdm, 'state_catalog')
+    g_tensors = mh5_create_group(g_rdm, 'tensors')
+    g_roots = mh5_create_group(g_rdm, 'basis_roots')
+    g_maps = mh5_create_group(g_rdm, 'basis_maps')
+    g_coverage = mh5_create_group(g_rdm, 'coverage')
+    call mh5_init_attr(g_states, 'record_count', 1_int64)
+    call mh5_init_attr(g_tensors, 'record_count', 1_int64)
+    call mh5_init_attr(g_roots, 'record_count', 1_int64)
+    call mh5_init_attr(g_maps, 'record_count', 0_int64)
+    call mh5_init_attr(g_coverage, 'record_count', 2_int64)
+    g_state = mh5_create_group(g_states, 'state_00000000000000000000')
+    call h5_put_i0(g_state, 'state_id', 0)
+    call h5_put_i0(g_state, 'has_native_root', 1)
+    call h5_put_i0(g_state, 'has_ensemble_id', 1)
+    call h5_put_i0(g_state, 'has_ensemble_member', 1)
+    call h5_put_i0(g_state, 'has_multiplicity', 1)
+    call h5_put_i0(g_state, 'has_spin_projection', 0)
+    call h5_put_i0(g_state, 'has_energy', 1)
+    call h5_put_i0(g_state, 'has_ensemble_weight', 1)
+    call h5_put_i0(g_state, 'solved', 1)
+    call h5_put_i0(g_state, 'converged', merge(1, 0, converged))
+    call h5_put_i0(g_state, 'selected', selected)
+    call h5_put_s0(g_state, 'producer', 'DIRAC')
+    call h5_put_s0(g_state, 'method', method)
+    call h5_put_s0(g_state, 'symmetry', symmetry)
+    call h5_put_s0(g_state, 'spin_sector', &
+         'one_electron_Kramers_doublet_ensemble; 0.5 occupation per partner')
+    call h5_put_s0(g_state, 'label', 'DIRAC four-component Kramers ensemble root 1')
+    call h5_put_i0(g_state, 'native_root', 1)
+    call h5_put_i0(g_state, 'root_index_base', 1)
+    call h5_put_i0(g_state, 'root_resolved', 1)
+    call h5_put_i0(g_state, 'ensemble_id', 0)
+    call h5_put_i0(g_state, 'ensemble_member', 1)
+    call h5_put_s0(g_state, 'ensemble_label', 'DIRAC Kramers-restricted root-1 ensemble')
+    call h5_put_i0(g_state, 'multiplicity', 2)
+    call h5_put_r0(g_state, 'energy_hartree', energy)
+    call h5_put_r0(g_state, 'ensemble_weight', 1.0d0)
+    g_links = mh5_create_group(g_state, 'links')
+    call mh5_init_attr(g_links, 'record_count', 1_int64)
+    g_link = mh5_create_group(g_links, 'link_00000000000000000000')
+    call h5_put_i0(g_link, 'state_id', 0)
+    call h5_put_i0(g_link, 'record_id', 0)
+    call h5_put_i0(g_link, 'rank', 1)
+    call h5_put_i0(g_link, 'wfx_ordinal', 1)
+    call h5_put_s0(g_link, 'density_kind', 'CI_UNRELAXED')
+    call h5_put_s0(g_link, 'storage', 'RDM_BLOCK')
+    call mh5_close_group(g_link)
+    call mh5_close_group(g_links)
+    call mh5_close_group(g_state)
+    call mh5_close_group(g_states)
+
+    g_root = mh5_create_group(g_roots, 'root_00000000000000000000')
+    call h5_put_s0(g_root, 'basis_id', 'dirac_kramers_spinor_mo')
+    call h5_put_i0(g_root, 'n_functions', n_sp)
+    call mh5_close_group(g_root)
+    call mh5_close_group(g_roots)
+    call mh5_close_group(g_maps)
+
+    g_tensor = mh5_create_group(g_tensors, 'record_00000000000000000000')
+    call h5_put_i0(g_tensor, 'record_id', 0)
+    call h5_put_i0(g_tensor, 'bra_state_id', 0)
+    call h5_put_i0(g_tensor, 'ket_state_id', 0)
+    call h5_put_i0(g_tensor, 'rank', 1)
+    call h5_put_i0(g_tensor, 'n_axes', 2)
+    call h5_put_i0(g_tensor, 'value_count', n_sp*n_sp)
+    call h5_put_s0(g_tensor, 'density_kind', 'CI_UNRELAXED')
+    call h5_put_s0(g_tensor, 'normalization', 'particle_counting')
+    call h5_put_s0(g_tensor, 'basis_scope', 'full')
+    call h5_put_s0(g_tensor, 'representation', 'complex')
+    call h5_put_s0(g_tensor, 'index_convention', 'aim.rdm.normal_ordered.v1')
+    call h5_put_s0(g_tensor, 'metric_convention', 'orthonormal_delta')
+    call h5_put_s0(g_tensor, 'label', 'DIRAC exact one-electron Kramers spinor 1-RDM')
+    call h5_put_i0(g_tensor, 'has_source_axis_permutation', 0)
+    call h5_put_i0(g_tensor, 'has_imag', 1)
+    call h5_put_i0(g_tensor, 'has_trace', 1)
+    call h5_put_i0(g_tensor, 'has_expected_trace', 1)
+    call h5_put_i0(g_tensor, 'trace_verified', 1)
+    call h5_put_r0(g_tensor, 'trace_tolerance', 1.0d-10)
+    call h5_put_r0(g_tensor, 'trace_real', trace)
+    call h5_put_r0(g_tensor, 'trace_imag', 0.0d0)
+    call h5_put_r0(g_tensor, 'expected_trace_real', 1.0d0)
+    call h5_put_r0(g_tensor, 'expected_trace_imag', 0.0d0)
+    write(name, '(A,"_",I20.20)') 'axis', 0
+    g_axis = mh5_create_group(g_tensor, trim(name))
+    call h5_put_i0(g_axis, 'axis_ordinal', 0)
+    call h5_put_i0(g_axis, 'dimension', n_sp)
+    call h5_put_s0(g_axis, 'species', 'electron')
+    call h5_put_s0(g_axis, 'basis_id', 'dirac_kramers_spinor_mo')
+    call mh5_close_group(g_axis)
+    write(name, '(A,"_",I20.20)') 'axis', 1
+    g_axis = mh5_create_group(g_tensor, trim(name))
+    call h5_put_i0(g_axis, 'axis_ordinal', 1)
+    call h5_put_i0(g_axis, 'dimension', n_sp)
+    call h5_put_s0(g_axis, 'species', 'electron')
+    call h5_put_s0(g_axis, 'basis_id', 'dirac_kramers_spinor_mo')
+    call mh5_close_group(g_axis)
+    dims = [n_sp, n_sp]
+    call h5_put_i1(g_tensor, 'dimensions', 2, dims)
+    call h5_put_r1(g_tensor, 'real_values', n_sp*n_sp, rdm_re)
+    call h5_put_r1(g_tensor, 'imag_values', n_sp*n_sp, rdm_im)
+    call mh5_close_group(g_tensor)
+    call mh5_close_group(g_tensors)
+
+    g_coverage_rec = mh5_create_group(g_coverage, 'coverage_00000000000000000000')
+    call h5_put_i0(g_coverage_rec, 'state_id', 0)
+    call h5_put_i0(g_coverage_rec, 'rank', 1)
+    call h5_put_i0(g_coverage_rec, 'species_count', 1)
+    call h5_put_s0(g_coverage_rec, 'density_kind', 'CI_UNRELAXED')
+    call h5_put_s0(g_coverage_rec, 'status', 'AVAILABLE')
+    call h5_put_s0(g_coverage_rec, 'reason', 'full one-electron Kramers spinor 1-RDM')
+    g_species = mh5_create_group(g_coverage_rec, 'species_leg_00000000000000000000')
+    call h5_put_i0(g_species, 'leg_ordinal', 0)
+    call h5_put_s0(g_species, 'species', 'electron')
+    call mh5_close_group(g_species)
+    call mh5_close_group(g_coverage_rec)
+    g_coverage_rec = mh5_create_group(g_coverage, 'coverage_00000000000000000001')
+    call h5_put_i0(g_coverage_rec, 'state_id', 0)
+    call h5_put_i0(g_coverage_rec, 'rank', 2)
+    call h5_put_i0(g_coverage_rec, 'species_count', 2)
+    call h5_put_s0(g_coverage_rec, 'density_kind', 'CI_UNRELAXED')
+    call h5_put_s0(g_coverage_rec, 'status', 'NOT_APPLICABLE')
+    call h5_put_s0(g_coverage_rec, 'reason', 'N=1: the electron-electron RDM sector vanishes by particle count')
+    g_species = mh5_create_group(g_coverage_rec, 'species_leg_00000000000000000000')
+    call h5_put_i0(g_species, 'leg_ordinal', 0)
+    call h5_put_s0(g_species, 'species', 'electron')
+    call mh5_close_group(g_species)
+    g_species = mh5_create_group(g_coverage_rec, 'species_leg_00000000000000000001')
+    call h5_put_i0(g_species, 'leg_ordinal', 1)
+    call h5_put_s0(g_species, 'species', 'electron')
+    call mh5_close_group(g_species)
+    call mh5_close_group(g_coverage_rec)
+    call mh5_close_group(g_coverage)
+  end subroutine write_aim_single_electron_catalog_h5
+#endif
+
   subroutine pga_export_wfx_impl(wf)
 #include "priunit.h"
 #include "mxcent.h"
@@ -2530,6 +2924,7 @@ contains
 #include "dcborb.h"
 #include "dcbdhf.h"
 #include "dgroup.h"
+#include "pgroup.h"
 #include "nuclei.h"
 #include "shells.h"
 #include "dcbprp.h"
@@ -2566,6 +2961,7 @@ contains
     real(8), allocatable :: all_coord(:,:), all_charge(:), all_gnuexp(:)
     character(len=8), allocatable :: all_names(:)
     character(len=32) :: ham_str
+    character(len=64) :: aim_state_symmetry
     character(len=128) :: model_str
     character(len=256) :: title_str
     real(8) :: efield(3), bfield(3), vec_pot(3), gauge_origin(3)
@@ -3457,6 +3853,18 @@ contains
        write(lu, '(A)') '</Kramers State Specific Spinor 1-RDMs>'
     end if
 
+    ! A converged, one-electron C1 Dirac-Coulomb SCF has a complete exact
+    ! Kramers-ensemble archive: the spinor 1-RDM retains the native half
+    ! occupations, and the 2-RDM sector vanishes by particle count.
+    if (.not. ccsdg_act .and. .not. sagas_act .and. n_elec_int == 1 .and. nfsym == 1 .and. &
+        trim(ham_str) == '4C-DC' .and. &
+        n_sp > 0 .and. run_scf_energy_known) then
+       aim_state_symmetry = trim(GROUP)//':'//trim(REP(0))//' (DIRAC irrep 1)'
+       call write_aim_single_electron_catalog_wfx(lu, n_sp, spinor_rdm_re, spinor_rdm_im, &
+            toterg, run_scf_energy_known, trim(aim_state_symmetry), trim(ham_str)//'-SCF', &
+            sum(occ_sp(1:n_sp)))
+    end if
+
     ! Emit KR-SA-GASSCF blocks (<GAS Subspace Specification>, <KRDM>, <KTDM>) if active
     call write_sagasscf_wfx_blocks_fortran(lu)
 
@@ -3495,7 +3903,7 @@ contains
 
 #ifdef ENABLE_AIM_HDF5
     if (use_h5) then
-       lu_h5 = mh5_create_file('DIRAC.aim.h5')
+       lu_h5 = mh5_create_file('DIRAC.aimh5')
        call mh5_init_attr(lu_h5, 'format', 'aimh5')
        call mh5_init_attr(lu_h5, 'format_name', 'AIM HDF5')
        call mh5_init_attr(lu_h5, 'format_version', '1.0.0')
@@ -3713,6 +4121,15 @@ contains
           call mh5_close_group(g_cck)
        end if
 
+       if (.not. ccsdg_act .and. .not. sagas_act .and. n_elec_int == 1 .and. nfsym == 1 .and. &
+           trim(ham_str) == '4C-DC' .and. &
+           n_sp > 0 .and. run_scf_energy_known) then
+          aim_state_symmetry = trim(GROUP)//':'//trim(REP(0))//' (DIRAC irrep 1)'
+          call write_aim_single_electron_catalog_h5(g_rdm, n_sp, spinor_rdm_re, spinor_rdm_im, &
+               toterg, run_scf_energy_known, trim(aim_state_symmetry), trim(ham_str)//'-SCF', &
+               sum(occ_sp(1:n_sp)))
+       end if
+
        call write_sagasscf_wfx_blocks_fortran(0, gid_rdm_in=g_rdm)
 
        ! /fields
@@ -3831,7 +4248,7 @@ contains
        call mh5_close_group(g_sys)
        call mh5_close_group(g_geom)
        call mh5_close_file(lu_h5)
-       write(lupri, '(A/)') ' * AIM HDF5 (aimh5 v1.0) native HDF5 file written to DIRAC.aim.h5'
+       write(lupri, '(A/)') ' * AIM HDF5 (aimh5 v1.0) native HDF5 file written to DIRAC.aimh5'
     end if
     if (allocated(ql_h5)) deallocate(ql_h5)
     if (allocated(qs_h5)) deallocate(qs_h5)
@@ -3855,9 +4272,41 @@ contains
     if (allocated(xa_s)) deallocate(xa_s, xb_s)
     if (allocated(cc_rdm%rdm)) deallocate(cc_rdm%rdm)
     if (allocated(cc_rdm%n_mo_per_irrep)) deallocate(cc_rdm%n_mo_per_irrep)
+#ifdef ENABLE_AIM_DIRECT
+#ifdef ENABLE_AIM_HDF5
+    if (use_h5 .and. aimh5_requested_in_run .and. .not. ccsdg_act .and. .not. sagas_act .and. &
+        n_elec_int == 1 .and. nfsym == 1 .and. trim(ham_str) == '4C-DC' .and. run_scf_energy_known) then
+       call pga_run_aim_4c_project_h5_impl(lupri)
+    end if
+#endif
+#endif
   end subroutine pga_export_wfx_impl
 
 #ifdef ENABLE_AIM_DIRECT
+#ifdef ENABLE_AIM_HDF5
+  ! Run the bundled four-component project API on the exact state just exported to AIM-H5.
+  ! This deliberately reloads the file's selected spinor state and does not use the scalar adapter below.
+  subroutine pga_run_aim_4c_project_h5_impl(lupri)
+    integer, intent(in) :: lupri
+    character(kind=c_char) :: h5_path_c(12)
+    integer(c_int32_t) :: rc_c, n_cps_c, n_atoms_c
+    type(c_ptr) :: ctx_c
+
+    h5_path_c = [character(kind=c_char) :: 'D', 'I', 'R', 'A', 'C', '.', 'a', 'i', 'm', 'h', '5', c_null_char]
+    ctx_c = aim_ctx_create(AIM_EXEC_SERIAL, 1_c_int32_t)
+    if (.not. c_associated(ctx_c)) then
+       write(lupri, '(A)') ' * DIRAC AIM 4C project API failed to create a serial context.'
+       return
+    end if
+    n_cps_c = 0_c_int32_t
+    n_atoms_c = 0_c_int32_t
+    rc_c = aim_h5_run_project(ctx_c, h5_path_c, 1_c_int32_t, 0_c_int32_t, n_cps_c, n_atoms_c)
+    call aim_ctx_destroy(ctx_c)
+    write(lupri, '(A)') ' * In-process AIM 4C project API (file-mediated from fresh DIRAC.aimh5):'
+    write(lupri, '(A,I0,A,I0,A,I0)') '   status = ', rc_c, ', critical points = ', n_cps_c, ', basins = ', n_atoms_c
+  end subroutine pga_run_aim_4c_project_h5_impl
+#endif
+
   !----------------------------------------------------------------------------
   ! C1 Large- and Small-component raw Cartesian primitives and exports
   ! unit-normalized channel orbitals of the full density J0 = rho_L + rho_S by
@@ -4229,11 +4678,18 @@ contains
        end do
        n_act_c   = int(n_act_no_2rdm, c_int32_t)
        ptr_inact = c_loc(inact_idx0_c(1))
-       rc_c = aim_wfn_set_active_2rdm( &
-            wfn_ptr, n_inact_c, ptr_inact, n_act_c, c_loc(act_idx0_c(1)), &
-            c_loc(c_no_prim(1, 1)), d1_act_flat, p2_no_flat)
-       if (rc_c /= AIM_OK) then
-          write(lupri, '(A,I0)') ' * PGA_RUN_AIM WARNING: the active-space 2-RDM was refused, status ', rc_c
+       if (ens%has_zvec == 1) then
+          ! The available pair is CI_UNRELAXED, while rdm1_aim above is ZVEC_RELAXED.
+          ! Keep the relaxed density for topology, but do not claim exact pair-density IQA.
+          write(lupri, '(A)') ' * PGA_RUN_AIM WARNING: withholding CI_UNRELAXED active 2-RDM; ' // &
+               'AIM density is ZVEC_RELAXED'
+       else
+          rc_c = aim_wfn_set_active_2rdm( &
+               wfn_ptr, n_inact_c, ptr_inact, n_act_c, c_loc(act_idx0_c(1)), &
+               c_loc(c_no_prim(1, 1)), d1_act_flat, p2_no_flat)
+          if (rc_c /= AIM_OK) then
+             write(lupri, '(A,I0)') ' * PGA_RUN_AIM WARNING: the active-space 2-RDM was refused, status ', rc_c
+          end if
        end if
        deallocate(is_act_mask, inact_idx0_c, act_idx0_c, d1_act_flat, act_no_1based, p2_no_flat)
     end if

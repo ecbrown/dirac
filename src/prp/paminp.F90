@@ -214,6 +214,9 @@
       IF (PROMPT .EQ. '!' .OR. PROMPT .EQ. '#') THEN
          GO TO 100
       ELSE IF (PROMPT .EQ. '.') THEN
+         ! The AIM handler reads the full record for an inline density selector.
+         IF (WORD(1:4) .EQ. '.AIM' .AND.                               &
+     &       INDEX(' ' // ACHAR(9) // '!#', WORD(5:5)) .NE. 0) WORD = '.AIM'
          DO 99 I = 1, NTABLE
             IF (TABLE(I) .EQ. WORD) THEN
                GO TO (101,102,103,104,105,106,107,108,                  &
@@ -534,7 +537,7 @@
             CALL PGA_PARSE_AIM_INPUT(LUCMD, LUPRI)
             GOTO 100
   147    CONTINUE
-!&&&& .AIMH5 - AIM HDF5 wavefunction export (DIRAC.aim.h5)
+!&&&& .AIMH5 - AIM HDF5 wavefunction export (DIRAC.aimh5)
 #ifdef ENABLE_AIM_HDF5
             DOWFX   = .TRUE.
             CALL PGA_REQUEST_AIMH5()

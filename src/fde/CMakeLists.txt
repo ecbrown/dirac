@@ -58,6 +58,7 @@ add_library(
 )
 
 # add intermodule dependencies
+target_link_libraries(fde PRIVATE xcint)
 add_dependencies(fde xcint)
 add_dependencies(fde xcfun)
 add_dependencies(fde gp)

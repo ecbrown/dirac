@@ -4867,7 +4867,7 @@ def export_aimh5_to_wfx(
     wfx_path: Union[str, Path],
     mol_id: Optional[str] = None,
 ) -> None:
-    """Reconstruct a AIM-WFX-3.0 / PGA-WFX-2.0 .wfx file from an AIM HDF5 (.h5 / .aimh5) container."""
+    """Reconstruct a AIM-WFX-3.0 / PGA-WFX-2.0 .wfx file from an AIM HDF5 (.aimh5 / .h5) container."""
     lines: List[str] = []
     w = lines.append
 
@@ -5353,7 +5353,7 @@ def verify_aimh5_against_wfx(
             im_arr = gk1["im"][:]
             for idx_b, blk in enumerate(parsed["krdm_blocks"]):
                 if not np.allclose(re_arr[idx_b] + 1j * im_arr[idx_b], blk["rdm"], atol=atol, rtol=rtol):
-                    raise AssertionError(f"rdm/kramers_1rdm block {idx_b} mismatch between .wfx and .aim.h5")
+                    raise AssertionError(f"rdm/kramers_1rdm block {idx_b} mismatch between .wfx and .aimh5")
 
         if int(g_int["has_integrals"][()]) == 1 and "one_electron/overlap" in g_int:
             s_ov = g_int["one_electron/overlap"][:]
@@ -5366,11 +5366,11 @@ verify_wfx_hdf5_mirror = verify_aimh5_against_wfx
 
 def main() -> int:
     parser = argparse.ArgumentParser(
-        description="Convert DIRAC CHECKPOINT.h5 + DIRAC.OUT to PGA-WFX-2.0 Expanded .wfx and canonical AIM HDF5 (.aim.h5 / .h5)"
+        description="Convert DIRAC CHECKPOINT.h5 + DIRAC.OUT to PGA-WFX-2.0 Expanded .wfx and canonical AIM HDF5 (.aimh5 / .h5)"
     )
     parser.add_argument("--h5", required=False, default=None, help="Path to CHECKPOINT.h5 / <job>.h5")
     parser.add_argument("--wfx", required=False, default=None, help="Output (or with --to-wfx) Expanded .wfx path")
-    parser.add_argument("--aimh5", "--wfx-h5", dest="aimh5", default=None, help="Canonical AIM HDF5 container path (<job>.aim.h5 / .h5)")
+    parser.add_argument("--aimh5", "--wfx-h5", dest="aimh5", default=None, help="Canonical AIM HDF5 container path (<job>.aimh5 / .h5)")
     parser.add_argument("--molecule", default=None, help="Optional molecule ID (/molecules/<mol_id>) inside a multi-molecule AIM HDF5 file")
     parser.add_argument("--to-aimh5", "--mirror-wfx", dest="to_aimh5", default=None, help="Convert an existing .wfx file directly to --aimh5")
     parser.add_argument("--to-wfx", dest="to_wfx", default=None, help="Export an existing AIM HDF5 file (or --molecule) to --wfx")
