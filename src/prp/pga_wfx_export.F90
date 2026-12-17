@@ -4430,6 +4430,13 @@ contains
     character(kind=c_char) :: h5_path_c(12)
     integer(c_int32_t) :: rc_c, n_cps_c, n_atoms_c
     type(c_ptr) :: ctx_c
+    character(len=32) :: skip_env
+    integer :: skip_len, skip_stat
+
+    call get_environment_variable('DIRAC_AIM_SKIP_INPROC_H5', skip_env, skip_len, skip_stat)
+    if (skip_stat == 0 .and. skip_len > 0) then
+       if (trim(adjustl(skip_env(1:skip_len))) /= '0') return
+    end if
 
     h5_path_c = [character(kind=c_char) :: 'D', 'I', 'R', 'A', 'C', '.', 'a', 'i', 'm', 'h', '5', c_null_char]
     if (aim_has_openmp() /= 0_c_int32_t) then
