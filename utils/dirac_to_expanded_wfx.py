@@ -673,20 +673,18 @@ def _format_dirac_state_symmetry(
 ) -> str:
     grp = (pgroup or "C1").strip() or "C1"
     irr = max(1, int(irrep_1based))
-    if is_fermion:
+    if is_fermion and len(fermion_reps) > 1:
         if 1 <= irr <= len(fermion_reps) and fermion_reps[irr - 1].strip():
             rep = fermion_reps[irr - 1].strip()
-        elif grp == "C1" and irr == 1:
-            rep = "E1"
         else:
             rep = f"F{irr}"
+        return f"{grp}:{rep} (DIRAC fermion irrep {irr})"
+    if 1 <= irr <= len(boson_reps) and boson_reps[irr - 1].strip():
+        rep = boson_reps[irr - 1].strip()
+    elif irr == 1:
+        rep = "A"
     else:
-        if 1 <= irr <= len(boson_reps) and boson_reps[irr - 1].strip():
-            rep = boson_reps[irr - 1].strip()
-        elif grp == "C1" and irr == 1:
-            rep = "A"
-        else:
-            rep = f"IR{irr}"
+        rep = f"IR{irr}"
     return f"{grp}:{rep} (DIRAC irrep {irr})"
 
 
@@ -2113,6 +2111,10 @@ def convert_dirac_to_expanded_wfx(
             model_str = "MP2"
         else:
             tot_energy = float(f[f"{wf_root}/energy"][0])
+            if abs(tot_energy) == 0.0 and "TOTERG" in meta and float(meta["TOTERG"]) != 0.0:
+                tot_energy = float(meta["TOTERG"])
+            elif abs(tot_energy) == 0.0 and wf_root == "result/wavefunctions/scf" and "scf" in out_info["energies"]:
+                tot_energy = float(out_info["energies"]["scf"])
             if "krmcscf" in out_info["energies"] and "KRMCSCF" in model_str:
                 tot_energy = out_info["energies"]["krmcscf"]
             if krmc_natural is not None:

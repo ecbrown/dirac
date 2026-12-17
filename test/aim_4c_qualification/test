@@ -60,6 +60,7 @@ if not test.skip_run:
 
     for case in CASES:
         stem = case['stem']
+        cats_by_prefix = {}
         for prefix in ('', 'fortran_'):
             wfx_path = os.path.join(test.work_dir, prefix + stem + '.wfx')
             h5_path = os.path.join(test.work_dir, prefix + stem + '.aimh5')
@@ -84,6 +85,7 @@ if not test.skip_run:
                 if cat is None or len(cat['states']) != case['n_states']:
                     sys.stderr.write('ERROR: %s expected %d catalog states\n' % (os.path.basename(h5_path), case['n_states']))
                     sys.exit(1)
+                cats_by_prefix[prefix] = cat
                 for st in cat['states']:
                     sym = st.get('symmetry') or ''
                     if not sym.startswith(case['sym_prefix']):
@@ -91,6 +93,9 @@ if not test.skip_run:
                         sys.exit(1)
                     if int(st['converged']) != 1:
                         sys.stderr.write('ERROR: %s state %d not marked converged\n' % (os.path.basename(h5_path), st['state_id']))
+                        sys.exit(1)
+                    if not st['has_energy'] or abs(float(st['energy_hartree'])) <= 0.1:
+                        sys.stderr.write('ERROR: %s state %d invalid energy %r\n' % (os.path.basename(h5_path), st['state_id'], st.get('energy_hartree')))
                         sys.exit(1)
                     link_pairs = {(int(lk['rank']), lk['density_kind']) for lk in st['links']}
                     if not case['req_links'].issubset(link_pairs):
@@ -127,5 +132,16 @@ if not test.skip_run:
                     if abs(e_mol_4c - e_state0) >= 5.0e-5:
                         sys.stderr.write('ERROR: %s IQA energy mismatch (4c=%.8f, state0=%.8f)\n' % (os.path.basename(h5_path), e_mol_4c, e_state0))
                         sys.exit(1)
+
+        for st_py, st_ft in zip(cats_by_prefix['']['states'], cats_by_prefix['fortran_']['states']):
+            if st_py.get('symmetry') != st_ft.get('symmetry'):
+                sys.stderr.write('ERROR: %s symmetry mismatch Python=%r Fortran=%r\n' % (stem, st_py.get('symmetry'), st_ft.get('symmetry')))
+                sys.exit(1)
+            if abs(float(st_py['energy_hartree']) - float(st_ft['energy_hartree'])) >= 1.0e-10:
+                sys.stderr.write('ERROR: %s energy mismatch Python=%.12f Fortran=%.12f\n' % (stem, st_py['energy_hartree'], st_ft['energy_hartree']))
+                sys.exit(1)
+            if st_py['links'] != st_ft['links']:
+                sys.stderr.write('ERROR: %s links mismatch Python=%r Fortran=%r\n' % (stem, st_py['links'], st_ft['links']))
+                sys.exit(1)
 
 sys.exit(test.return_code)
