@@ -113,6 +113,10 @@ target_link_libraries(
 
 add_dependencies(rose rose_interest)
 add_dependencies(rose rose_auxiliaries)
+target_link_libraries(rose rose_interest)
+if(NOT CMAKE_PROJECT_NAME STREQUAL "rose")
+  target_link_libraries(rose abacus)
+endif()
 
 if(CMAKE_PROJECT_NAME STREQUAL "rose")
   target_sources(

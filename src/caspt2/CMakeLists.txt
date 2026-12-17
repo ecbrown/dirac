@@ -112,4 +112,5 @@ add_library(
 # add intermodule dependencies
 add_dependencies(caspt2 gp)
 add_dependencies(caspt2 interface_mpi)
+target_link_libraries(caspt2 PRIVATE gp interface_mpi)
 

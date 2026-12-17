@@ -43,3 +43,4 @@ target_include_directories(xcint
   )
 
 add_dependencies(xcint gp)
+target_link_libraries(xcint PRIVATE gp)

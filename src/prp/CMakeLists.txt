@@ -63,14 +63,41 @@ if(ENABLE_AIM_DIRECT)
    endif()
    if(BLAS_FOUND AND LAPACK_FOUND AND (MATH_LIBS OR MKL_FLAG) AND NOT ENABLE_BUILTIN_BLAS AND NOT ENABLE_BUILTIN_LAPACK)
       set_property(SOURCE "${AIM_AMALGAMATION_DIR}/aim.c" APPEND PROPERTY
-         COMPILE_DEFINITIONS AIM_HAVE_SYSTEM_BLAS_LAPACK=1 AIM_BLAS_LP64=1)
+         COMPILE_DEFINITIONS AIM_HAVE_SYSTEM_BLAS_LAPACK=1)
+      if(ENABLE_64BIT_INTEGERS)
+         set_property(SOURCE "${AIM_AMALGAMATION_DIR}/aim.c" APPEND PROPERTY COMPILE_DEFINITIONS AIM_BLAS_ILP64=1)
+      else()
+         set_property(SOURCE "${AIM_AMALGAMATION_DIR}/aim.c" APPEND PROPERTY COMPILE_DEFINITIONS AIM_BLAS_LP64=1)
+      endif()
       if(BLAS_TYPE STREQUAL "MKL")
          find_path(AIM_DIRAC_MKL_CBLAS_INCLUDE_DIR mkl_cblas.h
             HINTS ${BLAS_INCLUDE_DIRS} "$ENV{MKLROOT}" /opt/intel/oneapi/mkl/latest
             PATH_SUFFIXES include)
-         if(AIM_DIRAC_MKL_CBLAS_INCLUDE_DIR)
+      endif()
+      if(BLAS_TYPE STREQUAL "MKL" AND AIM_DIRAC_MKL_CBLAS_INCLUDE_DIR)
+         include(CheckCSourceCompiles)
+         include(CMakePushCheckState)
+         cmake_push_check_state(RESET)
+         set(CMAKE_REQUIRED_INCLUDES "${AIM_DIRAC_MKL_CBLAS_INCLUDE_DIR}")
+         set(CMAKE_REQUIRED_LIBRARIES ${MATH_LIBS})
+         if(ENABLE_64BIT_INTEGERS)
+            set(CMAKE_REQUIRED_DEFINITIONS -DMKL_ILP64)
+         endif()
+         unset(AIM_DIRAC_HAS_MKL_BATCH CACHE)
+         check_c_source_compiles("#include <mkl_cblas.h>
+             int main(void) {
+                 cblas_dgemm_batch(CblasRowMajor, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0);
+                 return 0;
+             }" AIM_DIRAC_HAS_MKL_BATCH)
+         cmake_pop_check_state()
+         if(AIM_DIRAC_HAS_MKL_BATCH)
             set_property(SOURCE "${AIM_AMALGAMATION_DIR}/aim.c" APPEND PROPERTY
                INCLUDE_DIRECTORIES "${AIM_DIRAC_MKL_CBLAS_INCLUDE_DIR}")
+            set_property(SOURCE "${AIM_AMALGAMATION_DIR}/aim.c" APPEND PROPERTY
+               COMPILE_DEFINITIONS AIM_HAVE_MKL=1 AIM_HAVE_CBLAS_DGEMM_BATCH=1)
+            if(ENABLE_64BIT_INTEGERS)
+               set_property(SOURCE "${AIM_AMALGAMATION_DIR}/aim.c" APPEND PROPERTY COMPILE_DEFINITIONS MKL_ILP64)
+            endif()
          endif()
       endif()
    endif()
@@ -103,17 +130,22 @@ add_library(
     ${PRP_C_SOURCES}
 )
 
-if(ENABLE_AIM_DIRECT AND ENABLE_AIM_HDF5)
-    target_link_libraries(prp PRIVATE HDF5::HDF5)
-endif()
-
 # deal with intermodule dependencies
 add_dependencies(prp  gp)
 add_dependencies(prp  dirac)
 add_dependencies(prp  dirac_main)
 add_dependencies(prp  krmc)
 add_dependencies(prp  esr)
-target_link_libraries(prp PRIVATE visual relccsd)
+target_link_libraries(prp PRIVATE visual relccsd fde gp grid krmc matrix_operations xcint)
+if(ENABLE_AIM_DIRECT AND ENABLE_AIM_HDF5)
+    target_link_libraries(prp PRIVATE HDF5::HDF5)
+endif()
+if(ENABLE_EXATENSOR)
+    target_link_libraries(prp PRIVATE exacorr)
+endif()
+if(ENABLE_PELIB)
+    target_link_libraries(prp PRIVATE pelib_interface)
+endif()
 if (ENABLE_PCMSOLVER)
     add_dependencies(prp  pcm_dirac)
 endif()

@@ -162,6 +162,7 @@ endif()
 
 # add intermodule dependencies
 add_dependencies(gp interface_mpi)
+target_link_libraries(gp PRIVATE interface_mpi)
 add_dependencies(gp pdpack)
 
 # generates git information

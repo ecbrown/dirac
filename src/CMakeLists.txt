@@ -33,9 +33,8 @@ if(ENABLE_PELIB)
 
   add_subdirectory(${PROJECT_SOURCE_DIR}/src/pelib)
 
-  # fixme: this will later be done using targets
-  add_dependencies(PElib gen1int_interface)
-  add_dependencies(pelib_interface interface_mpi)
+  target_link_libraries(PElib PRIVATE gen1int gen1int_interface)
+  target_link_libraries(pelib_interface PRIVATE interface_mpi)
 
   set(EXTERNAL_LIBS pelib_interface ${EXTERNAL_LIBS})
 endif()

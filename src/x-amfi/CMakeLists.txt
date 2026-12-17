@@ -38,3 +38,4 @@ add_library(
 #
 add_dependencies(x-amfi grid)   # module num_grid
 add_dependencies(x-amfi abacus) # module aobasis_container
+target_link_libraries(x-amfi PRIVATE abacus gp grid xcint)
