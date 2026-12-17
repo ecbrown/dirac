@@ -1,0 +1,9 @@
+INTGRL
+H2 clamped geometry at R=1.4 bohr in C2v symmetry
+4C-DC KR-SA-GASSCF qualification; coordinates in atomic units (bohr)
+C   1    2  X  Y
+        1.    2
+H1    0.000000000000    0.000000000000   -0.700000000000
+H2    0.000000000000    0.000000000000    0.700000000000
+LARGE BASIS STO-3G
+FINISH

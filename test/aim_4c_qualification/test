@@ -1,0 +1,131 @@
+#!/usr/bin/env python
+
+# Copyright (C) 2026 Eric Brown
+
+import os
+import sys
+
+here = os.path.dirname(os.path.abspath(__file__))
+sys.path.append(os.path.join(here, '..'))
+sys.path.append(os.path.join(here, '..', '..', 'utils'))
+from runtest_dirac import TestRun
+
+os.environ['DIRAC_PGA_EXPORT_2RDM'] = '1'
+
+test = TestRun(__file__, sys.argv)
+
+CASES = [
+    {
+        'stem': 'h2p_4c_r2',
+        'n_states': 1,
+        'n_elec': 1.0,
+        'sym_prefix': 'C1:',
+        'req_links': {(1, 'CI_UNRELAXED')},
+        'expect_k2': False,
+    },
+    {
+        'stem': 'h2_4c_dhf',
+        'n_states': 1,
+        'n_elec': 2.0,
+        'sym_prefix': 'D2h:',
+        'req_links': {(1, 'DHF')},
+        'expect_k2': False,
+    },
+    {
+        'stem': 'h2_4c_sagas',
+        'n_states': 2,
+        'n_elec': 2.0,
+        'sym_prefix': 'C2v:',
+        'req_links': {(1, 'CI_UNRELAXED'), (2, 'CI_UNRELAXED')},
+        'expect_k2': True,
+    },
+]
+
+for case in CASES:
+    stem = case['stem']
+    test.run(
+        [stem + '.inp'],
+        [stem + '.mol'],
+        args='--wfx --aimh5 --get="DIRAC.wfx=fortran_%s.wfx DIRAC.aimh5=fortran_%s.aimh5"' % (stem, stem),
+    )
+
+if not test.skip_run:
+    import h5py
+    import numpy as np
+    from dirac_to_expanded_wfx import (
+        _decode_h5_str,
+        _read_aim_rdm_catalog_from_hdf5,
+        verify_aimh5_against_wfx,
+    )
+
+    for case in CASES:
+        stem = case['stem']
+        for prefix in ('', 'fortran_'):
+            wfx_path = os.path.join(test.work_dir, prefix + stem + '.wfx')
+            h5_path = os.path.join(test.work_dir, prefix + stem + '.aimh5')
+            if not os.path.isfile(wfx_path):
+                sys.stderr.write('ERROR: missing %s\n' % os.path.basename(wfx_path))
+                sys.exit(1)
+            if not os.path.isfile(h5_path):
+                sys.stderr.write('ERROR: missing %s\n' % os.path.basename(h5_path))
+                sys.exit(1)
+            txt = open(wfx_path, 'r', encoding='utf-8').read()
+            if '<End of WFX File>' not in txt:
+                sys.stderr.write('ERROR: incomplete WFX %s\n' % os.path.basename(wfx_path))
+                sys.exit(1)
+            verify_aimh5_against_wfx(wfx_path, h5_path)
+
+            with h5py.File(h5_path, 'r') as hf:
+                rdm = hf['rdm']
+                if int(rdm['schema_version'][()]) != 1:
+                    sys.stderr.write('ERROR: %s unexpected schema_version\n' % os.path.basename(h5_path))
+                    sys.exit(1)
+                cat = _read_aim_rdm_catalog_from_hdf5(rdm)
+                if cat is None or len(cat['states']) != case['n_states']:
+                    sys.stderr.write('ERROR: %s expected %d catalog states\n' % (os.path.basename(h5_path), case['n_states']))
+                    sys.exit(1)
+                for st in cat['states']:
+                    sym = st.get('symmetry') or ''
+                    if not sym.startswith(case['sym_prefix']):
+                        sys.stderr.write('ERROR: %s expected symmetry prefix %r, got %r\n' % (os.path.basename(h5_path), case['sym_prefix'], sym))
+                        sys.exit(1)
+                    if int(st['converged']) != 1:
+                        sys.stderr.write('ERROR: %s state %d not marked converged\n' % (os.path.basename(h5_path), st['state_id']))
+                        sys.exit(1)
+                    link_pairs = {(int(lk['rank']), lk['density_kind']) for lk in st['links']}
+                    if not case['req_links'].issubset(link_pairs):
+                        sys.stderr.write('ERROR: %s state %d missing links %r (got %r)\n' % (os.path.basename(h5_path), st['state_id'], case['req_links'], link_pairs))
+                        sys.exit(1)
+                if case['expect_k2']:
+                    if 'kramers_active_2rdm' not in rdm or len(cat['basis_maps']) < 1:
+                        sys.stderr.write('ERROR: %s missing active 2-RDM or basis_maps\n' % os.path.basename(h5_path))
+                        sys.exit(1)
+
+                if prefix == 'fortran_':
+                    aim = hf['aim']
+                    status_str = _decode_h5_str(aim['status'][()])
+                    if (status_str != 'completed'
+                            or int(aim['has_topology'][()]) != 1
+                            or int(aim['has_basins'][()]) != 1
+                            or int(aim['has_iqa'][()]) != 1):
+                        sys.stderr.write('ERROR: %s incomplete in-process /aim results (status=%r)\n' % (os.path.basename(h5_path), status_str))
+                        sys.exit(1)
+                    nbrc = aim['topology/counts_nbrc'][:].tolist()
+                    if nbrc != [2, 1, 0, 0]:
+                        sys.stderr.write('ERROR: %s unexpected counts_nbrc %r\n' % (os.path.basename(h5_path), nbrc))
+                        sys.exit(1)
+                    pop_sum = float(np.sum(aim['basins/N'][:]))
+                    if abs(pop_sum - case['n_elec']) >= 1.0e-4:
+                        sys.stderr.write('ERROR: %s population sum %.8f != %.1f\n' % (os.path.basename(h5_path), pop_sum, case['n_elec']))
+                        sys.exit(1)
+                    iqa = aim['iqa']
+                    if int(iqa['4c_closure_verified'][()]) != 1:
+                        sys.stderr.write('ERROR: %s 4C IQA closure not verified\n' % os.path.basename(h5_path))
+                        sys.exit(1)
+                    e_mol_4c = float(iqa['4c_sum_E_coulomb'][()])
+                    e_state0 = float(cat['states'][0]['energy_hartree'])
+                    if abs(e_mol_4c - e_state0) >= 5.0e-5:
+                        sys.stderr.write('ERROR: %s IQA energy mismatch (4c=%.8f, state0=%.8f)\n' % (os.path.basename(h5_path), e_mol_4c, e_state0))
+                        sys.exit(1)
+
+sys.exit(test.return_code)

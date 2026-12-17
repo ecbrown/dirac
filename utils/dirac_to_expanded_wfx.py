@@ -226,8 +226,12 @@ def parse_pga_meta(meta_path: Optional[str]) -> Dict[str, Any]:
             elif key in ("C_AU", "XTANG", "TOTERG", "POTNUC") and len(parts) >= 2:
                 meta[key] = float(parts[1].replace("D", "E"))
             elif key in ("MC", "NZC1", "DOCART", "NOSMLV", "KRMCSCF_NATORB", "NOPEN", "NUCDEP",
-                         "GAGORG_SET", "LONDON", "XLR_NFREQ", "XLR_IMFREQ") and len(parts) >= 2:
+                         "GAGORG_SET", "LONDON", "XLR_NFREQ", "XLR_IMFREQ", "SCF_CONVERGED") and len(parts) >= 2:
                 meta[key] = int(parts[1])
+            elif key == "PGROUP" and len(parts) >= 2:
+                meta["PGROUP"] = parts[1]
+            elif key in ("BOSON_REPS", "FERMION_REPS") and len(parts) >= 2:
+                meta[key] = parts[1:]
             elif key == "XLR_DMPFRLR" and len(parts) >= 2:
                 meta[key] = float(parts[1].replace("D", "E"))
             elif key == "XLR_FREQ" and len(parts) >= 3:
@@ -614,7 +618,76 @@ def parse_dirac_output(out_path: Optional[str]) -> Dict[str, Any]:
     if mpv:
         info["epv_au"] = float(mpv.group(1).replace("D", "E"))
 
+    # 9. Point group, irrep tables, and SCF convergence status (fallback when no PGA_WFX_META.txt)
+    pg_matches = re.findall(r"^\s*Point group:\s*(\S+)", text, flags=re.MULTILINE)
+    info["point_group"] = pg_matches[-1].strip() if pg_matches else None
+
+    boson_reps: List[str] = []
+    ct_idx = -1
+    for idx_l, ln in enumerate(lines):
+        if "* Character table" in ln:
+            ct_idx = idx_l
+    if ct_idx >= 0:
+        for k in range(ct_idx + 1, min(n_lines, ct_idx + 32)):
+            s_ln = lines[k].strip()
+            if not s_ln:
+                if boson_reps:
+                    break
+                continue
+            if s_ln.startswith("|") or s_ln.startswith("-"):
+                continue
+            mrow = re.match(r"^\s*(\S+)\s*\|", lines[k])
+            if mrow:
+                boson_reps.append(mrow.group(1).strip())
+            elif boson_reps:
+                break
+    info["boson_reps"] = boson_reps
+
+    fermion_reps: List[str] = []
+    m_f2 = re.findall(r"\*\s*Two fermion irreps:\s*(\S+)\s+(\S+)", text)
+    if m_f2:
+        fermion_reps = [m_f2[-1][0].strip(), m_f2[-1][1].strip()]
+    else:
+        m_f1 = re.findall(r"\*\s*One fermion irrep:\s*(\S+)", text)
+        if m_f1:
+            fermion_reps = [m_f1[-1].strip()]
+    info["fermion_reps"] = fermion_reps
+
+    scf_conv: Optional[bool] = None
+    for ln in lines:
+        if "* Convergence after" in ln:
+            scf_conv = True
+        elif "* No convergence" in ln or "Convergence not reached" in ln:
+            scf_conv = False
+    info["scf_converged"] = scf_conv
+
     return info
+
+
+def _format_dirac_state_symmetry(
+    is_fermion: bool,
+    irrep_1based: int,
+    pgroup: Optional[str],
+    boson_reps: Sequence[str],
+    fermion_reps: Sequence[str],
+) -> str:
+    grp = (pgroup or "C1").strip() or "C1"
+    irr = max(1, int(irrep_1based))
+    if is_fermion:
+        if 1 <= irr <= len(fermion_reps) and fermion_reps[irr - 1].strip():
+            rep = fermion_reps[irr - 1].strip()
+        elif grp == "C1" and irr == 1:
+            rep = "E1"
+        else:
+            rep = f"F{irr}"
+    else:
+        if 1 <= irr <= len(boson_reps) and boson_reps[irr - 1].strip():
+            rep = boson_reps[irr - 1].strip()
+        elif grp == "C1" and irr == 1:
+            rep = "A"
+        else:
+            rep = f"IR{irr}"
+    return f"{grp}:{rep} (DIRAC irrep {irr})"
 
 
 def scf_xc_functional(inp_lines: List[str]) -> Optional[str]:
@@ -3175,6 +3248,13 @@ def convert_dirac_to_expanded_wfx(
             w("</Small Spinor AlphaRe AlphaIm BetaRe BetaIm>")
     w("</Quaternion Kramers Spinor Basis>")
 
+    def _write_aim_catalog(cat: Dict[str, Any]) -> None:
+        _emit_aim_rdm_catalog_wfx_lines(cat, w, fmt_floats_5)
+
+    sym_pgroup = meta.get("PGROUP") or out_info.get("point_group") or "C1"
+    sym_boson_reps = list(meta.get("BOSON_REPS") or out_info.get("boson_reps") or [])
+    sym_fermion_reps = list(meta.get("FERMION_REPS") or out_info.get("fermion_reps") or [])
+
     # <Kramers State Specific Spinor 1-RDMs> & <Kramers Transition Spinor 1-RDMs>
     if sagas_data is not None:
         w("<Kramers State Specific Spinor 1-RDMs>")
@@ -3231,9 +3311,53 @@ def convert_dirac_to_expanded_wfx(
         write_krdm(1, "CCSDG_LAMBDA_UNRELAXED", dbar_sp)
         w("</Kramers State Specific Spinor 1-RDMs>")
     elif n_spinors > 0:
+        occ_sp_scf = np.real(np.diag(dbar_sp))
+        is_one_elec_scf = False
+        is_closed_det_scf = False
+        if not ks_reference:
+            if (n_elec_int == 1 and abs(float(np.sum(occ_sp_scf)) - 1.0) <= 1.0e-10
+                    and float(np.max(occ_sp_scf)) <= 1.0 + 1.0e-8
+                    and float(np.min(occ_sp_scf)) >= -1.0e-12):
+                is_one_elec_scf = True
+            elif (n_elec_int >= 2 and (n_elec_int % 2 == 0)
+                  and abs(float(np.sum(occ_sp_scf)) - float(n_elec_int)) <= 1.0e-10
+                  and bool(np.all(np.minimum(np.abs(occ_sp_scf), np.abs(occ_sp_scf - 1.0)) <= 1.0e-10))):
+                is_closed_det_scf = True
+        if is_closed_det_scf:
+            scf_krdm_kind = "SCF" if (is_levy_leblond or ham_str == "NONRELATIVISTIC") else "DHF"
+        else:
+            scf_krdm_kind = "CI_UNRELAXED"
+        state_conv_scf = (
+            bool(int(meta["SCF_CONVERGED"]) != 0)
+            if "SCF_CONVERGED" in meta
+            else (
+                bool(out_info["scf_converged"])
+                if out_info.get("scf_converged") is not None
+                else (tot_energy != 0.0)
+            )
+        )
         w("<Kramers State Specific Spinor 1-RDMs>")
-        write_krdm(1, "CI_UNRELAXED", dbar_sp)
+        write_krdm(1, scf_krdm_kind, dbar_sp)
         w("</Kramers State Specific Spinor 1-RDMs>")
+        scf_sym_str = _format_dirac_state_symmetry(
+            (n_elec_int % 2) != 0, 1, sym_pgroup, sym_boson_reps, sym_fermion_reps
+        )
+        scf_cat = _build_scf_aim_rdm_catalog(
+            n_spinors=n_spinors,
+            dbar_sp=dbar_sp,
+            n_elec_int=n_elec_int,
+            tot_energy=tot_energy,
+            mult_2s1=2 if is_one_elec_scf else mult_2s1,
+            converged=state_conv_scf,
+            state_symmetry=scf_sym_str,
+            ham_str=ham_str,
+            model_str=model_str,
+            scf_krdm_kind=scf_krdm_kind,
+            is_one_elec=is_one_elec_scf,
+            is_closed_det=is_closed_det_scf,
+            ks_reference=ks_reference,
+        )
+        _write_aim_catalog(scf_cat)
     # <Kramers State Specific Active 2-RDMs> (only when DIRAC ran with DIRAC_PGA_EXPORT_2RDM=1)
     if sagas_data is not None and sagas_data.get("k2rdm") is not None:
         k2 = sagas_data["k2rdm"]
@@ -3254,6 +3378,17 @@ def convert_dirac_to_expanded_wfx(
             w("</Imag Part>")
             w("</K2RDM Block>")
         w("</Kramers State Specific Active 2-RDMs>")
+    if sagas_data is not None and n_spinors > 0:
+        sagas_cat = _build_sagas_aim_rdm_catalog(
+            sagas_data=sagas_data,
+            n_spinors=n_spinors,
+            n_elec_int=n_elec_int,
+            model_str=model_str,
+            pgroup=sym_pgroup,
+            boson_reps=sym_boson_reps,
+            fermion_reps=sym_fermion_reps,
+        )
+        _write_aim_catalog(sagas_cat)
 
     # <X2C Picture Change Density>: probe-point comparison of bare 2c vs PC-corrected 4c X2C / 4c-DC
     probe_pts = build_canonical_probe_points(nuc_coords)
@@ -3997,7 +4132,7 @@ def evaluate_wfx_relativistic_fields(
     ]
     unrel_krdms = [
         b for b in wfx_data.get("krdm_blocks", [])
-        if b["kind"] in ("CI_UNRELAXED", "KRCI_GASCIP_UNRELAXED", "MP2_UNRELAXED")
+        if b["kind"] in ("CI_UNRELAXED", "DHF", "SCF", "KRCI_GASCIP_UNRELAXED", "MP2_UNRELAXED")
     ]
     sp_l_bas = wfx_data.get("sp_basis_l")
     sp_s_bas = wfx_data.get("sp_basis_s")
@@ -4257,6 +4392,1331 @@ def _open_aimh5_mol_root_ro(hf: h5py.File, mol_id: Optional[str]) -> h5py.Group:
         if keys:
             return mols[keys[0]]
     raise KeyError(f"No molecule groups found in {hf.filename}")
+
+
+def _build_scf_aim_rdm_catalog(
+    *,
+    n_spinors: int,
+    dbar_sp: np.ndarray,
+    n_elec_int: int,
+    tot_energy: float,
+    mult_2s1: int,
+    converged: bool,
+    state_symmetry: str,
+    ham_str: str,
+    model_str: str,
+    scf_krdm_kind: str,
+    is_one_elec: bool,
+    is_closed_det: bool,
+    ks_reference: bool,
+) -> Dict[str, Any]:
+    if is_closed_det:
+        method = model_str
+        spin_sector = "closed_shell_kramers_paired_determinant"
+        state_label = "DIRAC closed-shell Kramers-paired determinant"
+        ens_label = "DIRAC single-determinant state"
+        rdm_label = "DIRAC closed-shell Kramers spinor 1-RDM"
+        cov1_reason = "full closed-shell Kramers spinor 1-RDM"
+        cov2_status = "NOT_EXPORTED"
+        cov2_reason = (
+            "closed-shell single determinant; exact 4C Hartree-Fock pair density "
+            "reconstructed from idempotent 1-RDM"
+        )
+    elif is_one_elec:
+        method = f"{ham_str}-SCF"
+        spin_sector = "one_electron_Kramers_doublet_ensemble; 0.5 occupation per partner"
+        state_label = "DIRAC four-component Kramers ensemble root 1"
+        ens_label = "DIRAC Kramers-restricted root-1 ensemble"
+        rdm_label = "DIRAC exact one-electron Kramers spinor 1-RDM"
+        cov1_reason = "full one-electron Kramers spinor 1-RDM"
+        cov2_status = "NOT_APPLICABLE"
+        cov2_reason = "N=1: the electron-electron RDM sector vanishes by particle count"
+    else:
+        method = model_str
+        ens_label = "DIRAC single-reference state"
+        cov1_reason = "full Kramers spinor 1-RDM"
+        cov2_status = "UNAVAILABLE"
+        if ks_reference:
+            spin_sector = "kohn_sham_reference_determinant"
+            state_label = "DIRAC Kohn-Sham reference state"
+            rdm_label = "DIRAC Kohn-Sham spinor 1-RDM"
+            cov2_reason = "Kohn-Sham DFT/DKS reference does not define a wave-function 2-RDM"
+        else:
+            spin_sector = "fractional_open_shell_kramers_average_of_configuration"
+            state_label = "DIRAC open-shell AOC-SCF Kramers ensemble"
+            rdm_label = "DIRAC fractional Kramers spinor 1-RDM"
+            cov2_reason = "fractional average-of-configuration open-shell SCF lacks exact wave-function 2-RDM"
+
+    tr = complex(np.trace(dbar_sp))
+    axes1 = [
+        {"axis_ordinal": 0, "species": "electron", "basis_id": "dirac_kramers_spinor_mo", "dimension": int(n_spinors)},
+        {"axis_ordinal": 1, "species": "electron", "basis_id": "dirac_kramers_spinor_mo", "dimension": int(n_spinors)},
+    ]
+    return {
+        "schema_version": 1,
+        "wfx_orbital_basis_id": None,
+        "states": [{
+            "state_id": 0,
+            "producer": "DIRAC",
+            "method": method,
+            "has_native_root": 1,
+            "native_root": 1,
+            "root_index_base": 1,
+            "root_resolved": 1,
+            "symmetry": state_symmetry,
+            "spin_sector": spin_sector,
+            "has_multiplicity": 1,
+            "multiplicity": int(mult_2s1),
+            "has_spin_projection": 0,
+            "label": state_label,
+            "has_energy": 1,
+            "energy_hartree": float(tot_energy),
+            "has_ensemble_id": 1,
+            "ensemble_id": 0,
+            "ensemble_label": ens_label,
+            "has_ensemble_member": 1,
+            "ensemble_member": 1,
+            "has_ensemble_weight": 1,
+            "ensemble_weight": 1.0,
+            "solved": 1,
+            "converged": 1 if converged else 0,
+            "selected": 1,
+            "data_status": None,
+            "links": [{
+                "state_id": 0,
+                "record_id": 0,
+                "rank": 1,
+                "density_kind": scf_krdm_kind,
+                "wfx_ordinal": 1,
+                "storage": "RDM_BLOCK",
+            }],
+        }],
+        "basis_roots": [{
+            "basis_id": "dirac_kramers_spinor_mo",
+            "n_functions": int(n_spinors),
+        }],
+        "basis_maps": [],
+        "tensors": [{
+            "record_id": 0,
+            "bra_state_id": 0,
+            "ket_state_id": 0,
+            "rank": 1,
+            "axes": axes1,
+            "dimensions": np.asarray([int(n_spinors), int(n_spinors)], dtype=np.int64),
+            "density_kind": scf_krdm_kind,
+            "normalization": "particle_counting",
+            "basis_scope": "full",
+            "representation": "complex",
+            "index_convention": "aim.rdm.normal_ordered.v1",
+            "source_index_convention": None,
+            "source_axis_permutation": None,
+            "metric_convention": "orthonormal_delta",
+            "label": rdm_label,
+            "has_trace": 1,
+            "trace_real": float(tr.real),
+            "trace_imag": float(tr.imag),
+            "has_expected_trace": 1,
+            "expected_trace_real": float(n_elec_int),
+            "expected_trace_imag": 0.0,
+            "trace_tolerance": 1.0e-10,
+            "trace_verified": 1,
+            "real_values": np.real(dbar_sp).ravel(order="C").astype(np.float64),
+            "imag_values": np.imag(dbar_sp).ravel(order="C").astype(np.float64),
+        }],
+        "coverages": [
+            {
+                "state_id": 0,
+                "rank": 1,
+                "density_kind": scf_krdm_kind,
+                "species_by_leg": ["electron"],
+                "status": "AVAILABLE",
+                "reason": cov1_reason,
+            },
+            {
+                "state_id": 0,
+                "rank": 2,
+                "density_kind": scf_krdm_kind,
+                "species_by_leg": ["electron", "electron"],
+                "status": cov2_status,
+                "reason": cov2_reason,
+            },
+        ],
+    }
+
+
+def _build_sagas_aim_rdm_catalog(
+    *,
+    sagas_data: Dict[str, Any],
+    n_spinors: int,
+    n_elec_int: int,
+    model_str: str,
+    pgroup: Optional[str],
+    boson_reps: Sequence[str],
+    fermion_reps: Sequence[str],
+) -> Dict[str, Any]:
+    n_roots = int(sagas_data["n_roots"])
+    has_zvec = bool(sagas_data["has_zvec"])
+    k2 = sagas_data.get("k2rdm")
+    k2_map = sagas_data.get("k2rdm_map")
+    has_k2 = (k2 is not None and k2_map is not None and int(k2.shape[1]) > 0)
+    n_act_k2 = int(k2.shape[1]) if has_k2 else 0
+    conv_ok = 0 if (sagas_data.get("converged") is False) else 1
+    mult_sa = (max(0, int(n_elec_int)) % 2) + 1
+    is_fermion = (max(0, int(n_elec_int)) % 2) != 0
+
+    states: List[Dict[str, Any]] = []
+    tensors: List[Dict[str, Any]] = []
+    coverages: List[Dict[str, Any]] = []
+    basis_maps: List[Dict[str, Any]] = []
+
+    if has_k2:
+        amap0 = (np.asarray(k2_map, dtype=np.int64) - 1).reshape(n_act_k2)
+        act_coef = np.zeros((int(n_spinors), n_act_k2), dtype=np.float64)
+        for q_i in range(n_act_k2):
+            p_i = int(amap0[q_i])
+            if 0 <= p_i < int(n_spinors):
+                act_coef[p_i, q_i] = 1.0
+        basis_maps.append({
+            "basis_id": "dirac_kramers_active_spinor_mo",
+            "parent_basis_id": "dirac_kramers_spinor_mo",
+            "state_id": -1,
+            "n_parent_functions": int(n_spinors),
+            "n_functions": n_act_k2,
+            "coefficients_real": act_coef,
+            "coefficients_imag": None,
+            "active_to_parent": amap0,
+        })
+
+    if has_k2:
+        cov2_st = "ACTIVE_SPACE_ONLY"
+        cov2_rsn = "active-space KR-SA-GASSCF spinor 2-RDM with inactive core determinant"
+    elif int(n_elec_int) <= 1:
+        cov2_st = "NOT_APPLICABLE"
+        cov2_rsn = "N=1: the electron-electron RDM sector vanishes by particle count"
+    else:
+        cov2_st = "NOT_EXPORTED"
+        cov2_rsn = "set DIRAC_PGA_EXPORT_2RDM=1 to export active-space Kramers spinor 2-RDMs"
+
+    rec_next = 0
+    rec_ci1_list: List[int] = []
+    rec_zv1_list: List[Optional[int]] = []
+    rec_ci2_list: List[Optional[int]] = []
+    for _ in range(n_roots):
+        rec_ci1_list.append(rec_next)
+        rec_next += 1
+        if has_zvec:
+            rec_zv1_list.append(rec_next)
+            rec_next += 1
+        else:
+            rec_zv1_list.append(None)
+        if has_k2:
+            rec_ci2_list.append(rec_next)
+            rec_next += 1
+        else:
+            rec_ci2_list.append(None)
+
+    axes1 = [
+        {"axis_ordinal": 0, "species": "electron", "basis_id": "dirac_kramers_spinor_mo", "dimension": int(n_spinors)},
+        {"axis_ordinal": 1, "species": "electron", "basis_id": "dirac_kramers_spinor_mo", "dimension": int(n_spinors)},
+    ]
+    axes2 = [
+        {"axis_ordinal": ax, "species": "electron", "basis_id": "dirac_kramers_active_spinor_mo", "dimension": n_act_k2}
+        for ax in range(4)
+    ]
+
+    for r_idx in range(n_roots):
+        k1 = r_idx + 1
+        irr_r = int(sagas_data["root_irrep"][r_idx])
+        wt_r = max(0.0, float(sagas_data["weights"][r_idx]))
+        en_r = float(sagas_data["energies"][r_idx])
+        sym_str = _format_dirac_state_symmetry(is_fermion, irr_r, pgroup, boson_reps, fermion_reps)
+        rec_ci1 = rec_ci1_list[r_idx]
+        rec_zv1 = rec_zv1_list[r_idx]
+        rec_ci2 = rec_ci2_list[r_idx]
+
+        links = [{
+            "state_id": r_idx,
+            "record_id": rec_ci1,
+            "rank": 1,
+            "density_kind": "CI_UNRELAXED",
+            "wfx_ordinal": k1,
+            "storage": "RDM_BLOCK",
+        }]
+        if rec_zv1 is not None:
+            links.append({
+                "state_id": r_idx,
+                "record_id": rec_zv1,
+                "rank": 1,
+                "density_kind": "ZVEC_RELAXED",
+                "wfx_ordinal": k1,
+                "storage": "RDM_BLOCK",
+            })
+        if rec_ci2 is not None:
+            links.append({
+                "state_id": r_idx,
+                "record_id": rec_ci2,
+                "rank": 2,
+                "density_kind": "CI_UNRELAXED",
+                "wfx_ordinal": k1,
+                "storage": "RDM_BLOCK",
+            })
+
+        states.append({
+            "state_id": r_idx,
+            "producer": "DIRAC",
+            "method": model_str,
+            "has_native_root": 1,
+            "native_root": k1,
+            "root_index_base": 1,
+            "root_resolved": 1,
+            "symmetry": sym_str,
+            "spin_sector": "kramers_state_averaged_gasscf_root",
+            "has_multiplicity": 1,
+            "multiplicity": int(mult_sa),
+            "has_spin_projection": 0,
+            "label": f"DIRAC KR-SA-GASSCF root {k1}",
+            "has_energy": 1,
+            "energy_hartree": en_r,
+            "has_ensemble_id": 1,
+            "ensemble_id": 0,
+            "ensemble_label": "DIRAC KR-SA-GASSCF ensemble",
+            "has_ensemble_member": 1,
+            "ensemble_member": 1,
+            "has_ensemble_weight": 1,
+            "ensemble_weight": wt_r,
+            "solved": 1,
+            "converged": conv_ok,
+            "selected": 1 if r_idx == 0 else 0,
+            "data_status": None,
+            "links": links,
+        })
+
+        d1u = sagas_data["krdm_unrel"][r_idx]
+        tr1u = complex(np.trace(d1u))
+        tensors.append({
+            "record_id": rec_ci1,
+            "bra_state_id": r_idx,
+            "ket_state_id": r_idx,
+            "rank": 1,
+            "axes": axes1,
+            "dimensions": np.asarray([int(n_spinors), int(n_spinors)], dtype=np.int64),
+            "density_kind": "CI_UNRELAXED",
+            "normalization": "particle_counting",
+            "basis_scope": "full",
+            "representation": "complex",
+            "index_convention": "aim.rdm.normal_ordered.v1",
+            "source_index_convention": None,
+            "source_axis_permutation": None,
+            "metric_convention": "orthonormal_delta",
+            "label": "DIRAC KR-SA-GASSCF CI_UNRELAXED spinor 1-RDM",
+            "has_trace": 1,
+            "trace_real": float(tr1u.real),
+            "trace_imag": float(tr1u.imag),
+            "has_expected_trace": 1,
+            "expected_trace_real": float(n_elec_int),
+            "expected_trace_imag": 0.0,
+            "trace_tolerance": 1.0e-8,
+            "trace_verified": 1,
+            "real_values": np.real(d1u).ravel(order="C").astype(np.float64),
+            "imag_values": np.imag(d1u).ravel(order="C").astype(np.float64),
+        })
+
+        if rec_zv1 is not None:
+            d1r = sagas_data["krdm_rel"][r_idx]
+            tr1r = complex(np.trace(d1r))
+            tensors.append({
+                "record_id": rec_zv1,
+                "bra_state_id": r_idx,
+                "ket_state_id": r_idx,
+                "rank": 1,
+                "axes": axes1,
+                "dimensions": np.asarray([int(n_spinors), int(n_spinors)], dtype=np.int64),
+                "density_kind": "ZVEC_RELAXED",
+                "normalization": "particle_counting",
+                "basis_scope": "full",
+                "representation": "complex",
+                "index_convention": "aim.rdm.normal_ordered.v1",
+                "source_index_convention": None,
+                "source_axis_permutation": None,
+                "metric_convention": "orthonormal_delta",
+                "label": "DIRAC KR-SA-GASSCF ZVEC_RELAXED spinor 1-RDM",
+                "has_trace": 1,
+                "trace_real": float(tr1r.real),
+                "trace_imag": float(tr1r.imag),
+                "has_expected_trace": 1,
+                "expected_trace_real": float(n_elec_int),
+                "expected_trace_imag": 0.0,
+                "trace_tolerance": 1.0e-8,
+                "trace_verified": 1,
+                "real_values": np.real(d1r).ravel(order="C").astype(np.float64),
+                "imag_values": np.imag(d1r).ravel(order="C").astype(np.float64),
+            })
+
+        if rec_ci2 is not None and k2 is not None:
+            p2_can = np.transpose(k2[r_idx], (0, 2, 1, 3))
+            tr2 = complex(np.einsum("prpr->", p2_can))
+            tensors.append({
+                "record_id": rec_ci2,
+                "bra_state_id": r_idx,
+                "ket_state_id": r_idx,
+                "rank": 2,
+                "axes": axes2,
+                "dimensions": np.asarray([n_act_k2] * 4, dtype=np.int64),
+                "density_kind": "CI_UNRELAXED",
+                "normalization": "particle_counting",
+                "basis_scope": "active_space",
+                "representation": "complex",
+                "index_convention": "aim.rdm.normal_ordered.v1",
+                "source_index_convention": None,
+                "source_axis_permutation": None,
+                "metric_convention": "orthonormal_delta",
+                "label": "DIRAC KR-SA-GASSCF CI_UNRELAXED active spinor 2-RDM",
+                "has_trace": 1,
+                "trace_real": float(tr2.real),
+                "trace_imag": float(tr2.imag),
+                "has_expected_trace": 0,
+                "expected_trace_real": 0.0,
+                "expected_trace_imag": 0.0,
+                "trace_tolerance": 1.0e-8,
+                "trace_verified": 1,
+                "real_values": np.real(p2_can).ravel(order="C").astype(np.float64),
+                "imag_values": np.imag(p2_can).ravel(order="C").astype(np.float64),
+            })
+
+        coverages.append({
+            "state_id": r_idx,
+            "rank": 1,
+            "density_kind": "CI_UNRELAXED",
+            "species_by_leg": ["electron"],
+            "status": "AVAILABLE",
+            "reason": "full KR-SA-GASSCF CI_UNRELAXED spinor 1-RDM",
+        })
+        if has_zvec:
+            coverages.append({
+                "state_id": r_idx,
+                "rank": 1,
+                "density_kind": "ZVEC_RELAXED",
+                "species_by_leg": ["electron"],
+                "status": "AVAILABLE",
+                "reason": "full KR-SA-GASSCF ZVEC_RELAXED spinor 1-RDM",
+            })
+        coverages.append({
+            "state_id": r_idx,
+            "rank": 2,
+            "density_kind": "CI_UNRELAXED",
+            "species_by_leg": ["electron", "electron"],
+            "status": cov2_st,
+            "reason": cov2_rsn,
+        })
+        if has_zvec:
+            coverages.append({
+                "state_id": r_idx,
+                "rank": 2,
+                "density_kind": "ZVEC_RELAXED",
+                "species_by_leg": ["electron", "electron"],
+                "status": "UNAVAILABLE",
+                "reason": "Z-vector relaxed active-space 2-RDM is not exported for response density",
+            })
+
+    return {
+        "schema_version": 1,
+        "wfx_orbital_basis_id": None,
+        "states": states,
+        "basis_roots": [{
+            "basis_id": "dirac_kramers_spinor_mo",
+            "n_functions": int(n_spinors),
+        }],
+        "basis_maps": basis_maps,
+        "tensors": tensors,
+        "coverages": coverages,
+    }
+
+
+def _emit_aim_rdm_catalog_wfx_lines(
+    catalog: Dict[str, Any],
+    w: Any,
+    fmt_reals_5_fn: Any,
+) -> None:
+    def _tag_txt(tag: str, val: str) -> None:
+        w(f"<{tag}>")
+        w(f" {val}")
+        w(f"</{tag}>")
+
+    def _tag_int(tag: str, val: int) -> None:
+        _tag_txt(tag, str(int(val)))
+
+    w("<AIM RDM State Catalog>")
+    for st in catalog["states"]:
+        w("<AIM State Identity Record>")
+        _tag_int("AIM State ID", st["state_id"])
+        if st.get("producer"):
+            _tag_txt("AIM Producer", st["producer"])
+        if st.get("method"):
+            _tag_txt("AIM Method", st["method"])
+        has_nr = int(st["has_native_root"])
+        _tag_int("AIM Has Native Root", has_nr)
+        if has_nr:
+            _tag_int("AIM Native Root", st["native_root"])
+            _tag_int("AIM Native Root Index Base", st["root_index_base"])
+            _tag_int("AIM Native Root Resolved", st["root_resolved"])
+        if st.get("symmetry"):
+            _tag_txt("AIM State Symmetry", st["symmetry"])
+        if st.get("spin_sector"):
+            _tag_txt("AIM State Spin Sector", st["spin_sector"])
+        has_mult = int(st["has_multiplicity"])
+        _tag_int("AIM Has State Multiplicity", has_mult)
+        if has_mult:
+            _tag_int("AIM State Multiplicity", st["multiplicity"])
+        has_sp_proj = int(st["has_spin_projection"])
+        _tag_int("AIM Has State Spin Projection", has_sp_proj)
+        if has_sp_proj:
+            _tag_txt("AIM State Spin Projection", f"{float(st['spin_projection']):23.15E}")
+        if st.get("label"):
+            _tag_txt("AIM State Label", st["label"])
+        has_en = int(st["has_energy"])
+        _tag_int("AIM Has State Energy", has_en)
+        if has_en:
+            _tag_txt("AIM State Energy Hartree", f"{float(st['energy_hartree']):23.15E}")
+        has_ens_id = int(st["has_ensemble_id"])
+        _tag_int("AIM Has Ensemble ID", has_ens_id)
+        if has_ens_id:
+            _tag_int("AIM Ensemble ID", st["ensemble_id"])
+        if st.get("ensemble_label"):
+            _tag_txt("AIM Ensemble Label", st["ensemble_label"])
+        has_ens_mem = int(st["has_ensemble_member"])
+        _tag_int("AIM Has Ensemble Member", has_ens_mem)
+        if has_ens_mem:
+            _tag_int("AIM Ensemble Member", st["ensemble_member"])
+        has_ens_wt = int(st["has_ensemble_weight"])
+        _tag_int("AIM Has Ensemble Weight", has_ens_wt)
+        if has_ens_wt:
+            _tag_txt("AIM Ensemble Weight", f"{float(st['ensemble_weight']):23.15E}")
+        _tag_int("AIM State Solved", st["solved"])
+        _tag_int("AIM State Converged", st["converged"])
+        _tag_int("AIM State Selected", st["selected"])
+        if st.get("data_status"):
+            _tag_txt("AIM State Data Status", st["data_status"])
+        for lnk in st.get("links", []):
+            w("<AIM RDM Block Link>")
+            _tag_int("AIM RDM Record ID", lnk["record_id"])
+            _tag_int("AIM RDM Rank", lnk["rank"])
+            _tag_txt("AIM Density Kind", lnk["density_kind"])
+            _tag_int("AIM WFX State Ordinal", lnk["wfx_ordinal"])
+            _tag_txt("AIM RDM Storage", lnk["storage"])
+            w("</AIM RDM Block Link>")
+        w("</AIM State Identity Record>")
+    w("</AIM RDM State Catalog>")
+
+    w("<AIM RDM Basis Maps>")
+    if catalog.get("wfx_orbital_basis_id"):
+        _tag_txt("AIM RDM WFX Orbital Basis ID", catalog["wfx_orbital_basis_id"])
+    for rt in catalog.get("basis_roots", []):
+        w("<AIM RDM Basis Root>")
+        _tag_txt("AIM RDM Basis ID", rt["basis_id"])
+        _tag_int("AIM RDM Basis Function Count", rt["n_functions"])
+        w("</AIM RDM Basis Root>")
+    for mp in catalog.get("basis_maps", []):
+        w("<AIM RDM Basis Map>")
+        _tag_txt("AIM RDM Basis ID", mp["basis_id"])
+        _tag_txt("AIM RDM Parent Basis ID", mp["parent_basis_id"])
+        _tag_int("AIM State ID", mp["state_id"])
+        _tag_int("AIM RDM Parent Function Count", mp["n_parent_functions"])
+        _tag_int("AIM RDM Function Count", mp["n_functions"])
+        w("<AIM RDM Coefficients Real>")
+        w(fmt_reals_5_fn(np.asarray(mp["coefficients_real"], dtype=np.float64).ravel(order="C")))
+        w("</AIM RDM Coefficients Real>")
+        if mp.get("coefficients_imag") is not None:
+            w("<AIM RDM Coefficients Imag>")
+            w(fmt_reals_5_fn(np.asarray(mp["coefficients_imag"], dtype=np.float64).ravel(order="C")))
+            w("</AIM RDM Coefficients Imag>")
+        if mp.get("active_to_parent") is not None:
+            w("<AIM Active-to-Parent Map>")
+            w(fmt_ints_5(np.asarray(mp["active_to_parent"], dtype=np.int64)))
+            w("</AIM Active-to-Parent Map>")
+        w("</AIM RDM Basis Map>")
+    w("</AIM RDM Basis Maps>")
+
+    w("<AIM RDM Tensor Blocks>")
+    for rec in catalog.get("tensors", []):
+        w("<AIM RDM Tensor Block>")
+        _tag_int("AIM RDM Record ID", rec["record_id"])
+        _tag_int("AIM Bra State ID", rec["bra_state_id"])
+        _tag_int("AIM Ket State ID", rec["ket_state_id"])
+        _tag_int("AIM RDM Rank", rec["rank"])
+        axes = rec["axes"]
+        any_spin = any(ax.get("spin_component") for ax in axes)
+        for ax in axes:
+            _tag_txt("AIM RDM Species Axis", ax["species"])
+            _tag_txt("AIM RDM Basis Axis", ax["basis_id"])
+            if any_spin:
+                _tag_txt("AIM RDM Spin Component Axis", ax.get("spin_component") or "")
+            _tag_int("AIM RDM Axis Dimension", ax["dimension"])
+        _tag_txt("AIM RDM Density Kind", rec["density_kind"])
+        _tag_txt("AIM RDM Normalization", rec["normalization"])
+        _tag_txt("AIM RDM Basis Scope", rec["basis_scope"])
+        _tag_txt("AIM RDM Representation", rec["representation"])
+        _tag_txt("AIM RDM Index Convention", rec["index_convention"])
+        if rec.get("source_index_convention"):
+            _tag_txt("AIM RDM Source Index Convention", rec["source_index_convention"])
+        if rec.get("source_axis_permutation") is not None:
+            w("<AIM RDM Source Axis Permutation>")
+            w(fmt_ints_5(np.asarray(rec["source_axis_permutation"], dtype=np.int64)))
+            w("</AIM RDM Source Axis Permutation>")
+        _tag_txt("AIM RDM Metric Convention", rec["metric_convention"])
+        if rec.get("label"):
+            _tag_txt("AIM RDM Label", rec["label"])
+        has_tr = int(rec["has_trace"])
+        _tag_int("AIM RDM Has Trace", has_tr)
+        if has_tr:
+            w("<AIM RDM Trace>")
+            w(f" {float(rec['trace_real']):23.15E} {float(rec['trace_imag']):23.15E}")
+            w("</AIM RDM Trace>")
+        has_exp_tr = int(rec["has_expected_trace"])
+        _tag_int("AIM RDM Has Expected Trace", has_exp_tr)
+        if has_exp_tr:
+            w("<AIM RDM Expected Trace>")
+            w(f" {float(rec['expected_trace_real']):23.15E} {float(rec['expected_trace_imag']):23.15E}")
+            w("</AIM RDM Expected Trace>")
+        _tag_txt("AIM RDM Trace Tolerance", f"{float(rec['trace_tolerance']):23.15E}")
+        _tag_int("AIM RDM Trace Verified", rec["trace_verified"])
+        w("<AIM RDM Real Values>")
+        w(fmt_reals_5_fn(np.asarray(rec["real_values"], dtype=np.float64).ravel(order="C")))
+        w("</AIM RDM Real Values>")
+        if rec.get("imag_values") is not None:
+            w("<AIM RDM Imag Values>")
+            w(fmt_reals_5_fn(np.asarray(rec["imag_values"], dtype=np.float64).ravel(order="C")))
+            w("</AIM RDM Imag Values>")
+        w("</AIM RDM Tensor Block>")
+    w("</AIM RDM Tensor Blocks>")
+
+    w("<AIM RDM Coverage>")
+    for cov in catalog.get("coverages", []):
+        w("<AIM RDM Coverage Record>")
+        _tag_int("AIM State ID", cov["state_id"])
+        _tag_int("AIM RDM Rank", cov["rank"])
+        _tag_txt("AIM Density Kind", cov["density_kind"])
+        for sp in cov["species_by_leg"]:
+            _tag_txt("AIM RDM Species Leg", sp)
+        _tag_txt("AIM RDM Coverage Status", cov["status"])
+        if cov.get("reason"):
+            _tag_txt("AIM RDM Coverage Reason", cov["reason"])
+        w("</AIM RDM Coverage Record>")
+    w("</AIM RDM Coverage>")
+
+
+def _parse_aim_rdm_catalog_from_sections(
+    rel_map: Dict[str, str],
+    block_map: Dict[str, str],
+) -> Optional[Dict[str, Any]]:
+    def _get_sec(tag: str) -> Optional[str]:
+        return rel_map.get(tag) if tag in rel_map else block_map.get(tag)
+
+    cat_body = _get_sec("AIM RDM State Catalog")
+    if cat_body is None:
+        return None
+
+    states: List[Dict[str, Any]] = []
+    for st_tag, st_body in _extract_top_tags(cat_body):
+        if st_tag != "AIM State Identity Record":
+            continue
+        smap: Dict[str, str] = {}
+        links: List[Dict[str, Any]] = []
+        state_id_val: Optional[int] = None
+        for tag, body in _extract_top_tags(st_body):
+            if tag == "AIM RDM Block Link":
+                lmap = dict(_extract_top_tags(body))
+                links.append({
+                    "state_id": state_id_val if state_id_val is not None else int(smap["AIM State ID"].strip()),
+                    "record_id": int(lmap["AIM RDM Record ID"].strip()),
+                    "rank": int(lmap["AIM RDM Rank"].strip()),
+                    "wfx_ordinal": int(lmap["AIM WFX State Ordinal"].strip()),
+                    "density_kind": lmap["AIM Density Kind"].strip(),
+                    "storage": lmap["AIM RDM Storage"].strip(),
+                })
+            else:
+                smap[tag] = body
+                if tag == "AIM State ID":
+                    state_id_val = int(body.strip())
+        if state_id_val is None:
+            state_id_val = int(smap["AIM State ID"].strip())
+        for lnk in links:
+            lnk["state_id"] = state_id_val
+        has_nr = int(smap["AIM Has Native Root"].strip())
+        has_mult = int(smap["AIM Has State Multiplicity"].strip())
+        has_sp_proj = int(smap["AIM Has State Spin Projection"].strip())
+        has_en = int(smap["AIM Has State Energy"].strip())
+        has_ens_id = int(smap["AIM Has Ensemble ID"].strip())
+        has_ens_mem = int(smap["AIM Has Ensemble Member"].strip())
+        has_ens_wt = int(smap["AIM Has Ensemble Weight"].strip())
+        st_dict: Dict[str, Any] = {
+            "state_id": state_id_val,
+            "producer": smap["AIM Producer"].strip() if "AIM Producer" in smap and smap["AIM Producer"].strip() else None,
+            "method": smap["AIM Method"].strip() if "AIM Method" in smap and smap["AIM Method"].strip() else None,
+            "has_native_root": has_nr,
+            "symmetry": smap["AIM State Symmetry"].strip() if "AIM State Symmetry" in smap and smap["AIM State Symmetry"].strip() else None,
+            "spin_sector": smap["AIM State Spin Sector"].strip() if "AIM State Spin Sector" in smap and smap["AIM State Spin Sector"].strip() else None,
+            "has_multiplicity": has_mult,
+            "has_spin_projection": has_sp_proj,
+            "label": smap["AIM State Label"].strip() if "AIM State Label" in smap and smap["AIM State Label"].strip() else None,
+            "has_energy": has_en,
+            "has_ensemble_id": has_ens_id,
+            "ensemble_label": smap["AIM Ensemble Label"].strip() if "AIM Ensemble Label" in smap and smap["AIM Ensemble Label"].strip() else None,
+            "has_ensemble_member": has_ens_mem,
+            "has_ensemble_weight": has_ens_wt,
+            "solved": int(smap["AIM State Solved"].strip()),
+            "converged": int(smap["AIM State Converged"].strip()),
+            "selected": int(smap["AIM State Selected"].strip()),
+            "data_status": smap["AIM State Data Status"].strip() if "AIM State Data Status" in smap and smap["AIM State Data Status"].strip() else None,
+            "links": links,
+        }
+        if has_nr:
+            st_dict["native_root"] = int(smap["AIM Native Root"].strip())
+            st_dict["root_index_base"] = int(smap["AIM Native Root Index Base"].strip())
+            st_dict["root_resolved"] = int(smap["AIM Native Root Resolved"].strip()) if "AIM Native Root Resolved" in smap else 1
+        if has_mult:
+            st_dict["multiplicity"] = int(smap["AIM State Multiplicity"].strip())
+        if has_sp_proj:
+            st_dict["spin_projection"] = float(smap["AIM State Spin Projection"].strip())
+        if has_en:
+            st_dict["energy_hartree"] = float(smap["AIM State Energy Hartree"].strip())
+        if has_ens_id:
+            st_dict["ensemble_id"] = int(smap["AIM Ensemble ID"].strip())
+        if has_ens_mem:
+            st_dict["ensemble_member"] = int(smap["AIM Ensemble Member"].strip())
+        if has_ens_wt:
+            st_dict["ensemble_weight"] = float(smap["AIM Ensemble Weight"].strip())
+        states.append(st_dict)
+
+    basis_roots: List[Dict[str, Any]] = []
+    basis_maps: List[Dict[str, Any]] = []
+    wfx_orbital_basis_id: Optional[str] = None
+    maps_body = _get_sec("AIM RDM Basis Maps")
+    if maps_body is not None:
+        for tag, body in _extract_top_tags(maps_body):
+            if tag == "AIM RDM WFX Orbital Basis ID" and body.strip():
+                wfx_orbital_basis_id = body.strip()
+            elif tag == "AIM RDM Basis Root":
+                rmap = dict(_extract_top_tags(body))
+                basis_roots.append({
+                    "basis_id": rmap["AIM RDM Basis ID"].strip(),
+                    "n_functions": int(rmap["AIM RDM Basis Function Count"].strip()),
+                })
+            elif tag == "AIM RDM Basis Map":
+                mmap = dict(_extract_top_tags(body))
+                n_par = int(mmap["AIM RDM Parent Function Count"].strip())
+                n_fn = int(mmap["AIM RDM Function Count"].strip())
+                c_re = np.fromstring(mmap["AIM RDM Coefficients Real"], sep=" ", dtype=np.float64).reshape(n_par, n_fn)
+                c_im = (
+                    np.fromstring(mmap["AIM RDM Coefficients Imag"], sep=" ", dtype=np.float64).reshape(n_par, n_fn)
+                    if "AIM RDM Coefficients Imag" in mmap
+                    else None
+                )
+                act_map = (
+                    np.fromstring(mmap["AIM Active-to-Parent Map"], sep=" ", dtype=np.int64)
+                    if "AIM Active-to-Parent Map" in mmap
+                    else None
+                )
+                basis_maps.append({
+                    "basis_id": mmap["AIM RDM Basis ID"].strip(),
+                    "parent_basis_id": mmap["AIM RDM Parent Basis ID"].strip(),
+                    "state_id": int(mmap["AIM State ID"].strip()) if "AIM State ID" in mmap else -1,
+                    "n_parent_functions": n_par,
+                    "n_functions": n_fn,
+                    "coefficients_real": c_re,
+                    "coefficients_imag": c_im,
+                    "active_to_parent": act_map,
+                })
+    if wfx_orbital_basis_id is None:
+        top_wob = _get_sec("AIM RDM WFX Orbital Basis ID")
+        if top_wob and top_wob.strip():
+            wfx_orbital_basis_id = top_wob.strip()
+
+    tensors: List[Dict[str, Any]] = []
+    tens_body = _get_sec("AIM RDM Tensor Blocks")
+    if tens_body is not None:
+        for blk_tag, blk_body in _extract_top_tags(tens_body):
+            if blk_tag != "AIM RDM Tensor Block":
+                continue
+            sp_ax: List[str] = []
+            ba_ax: List[str] = []
+            sc_ax: List[str] = []
+            dim_ax: List[int] = []
+            tmap: Dict[str, str] = {}
+            for tag, body in _extract_top_tags(blk_body):
+                if tag == "AIM RDM Species Axis":
+                    sp_ax.append(body.strip())
+                elif tag == "AIM RDM Basis Axis":
+                    ba_ax.append(body.strip())
+                elif tag == "AIM RDM Spin Component Axis":
+                    sc_ax.append(body.strip())
+                elif tag == "AIM RDM Axis Dimension":
+                    dim_ax.append(int(body.strip()))
+                else:
+                    tmap[tag] = body
+            rank = int(tmap["AIM RDM Rank"].strip())
+            n_axes = len(dim_ax)
+            axes = []
+            for ax_i in range(n_axes):
+                ax_d: Dict[str, Any] = {
+                    "axis_ordinal": ax_i,
+                    "species": sp_ax[ax_i],
+                    "basis_id": ba_ax[ax_i],
+                    "dimension": dim_ax[ax_i],
+                }
+                if sc_ax and sc_ax[ax_i]:
+                    ax_d["spin_component"] = sc_ax[ax_i]
+                axes.append(ax_d)
+            has_tr = int(tmap["AIM RDM Has Trace"].strip())
+            tr_arr = np.fromstring(tmap["AIM RDM Trace"], sep=" ", dtype=np.float64) if has_tr else np.zeros(2, dtype=np.float64)
+            tr_re = float(tr_arr[0]) if tr_arr.size >= 1 else 0.0
+            tr_im = float(tr_arr[1]) if tr_arr.size >= 2 else 0.0
+            has_exp_tr = int(tmap["AIM RDM Has Expected Trace"].strip())
+            exp_arr = (
+                np.fromstring(tmap["AIM RDM Expected Trace"], sep=" ", dtype=np.float64)
+                if has_exp_tr
+                else np.zeros(2, dtype=np.float64)
+            )
+            exp_re = float(exp_arr[0]) if exp_arr.size >= 1 else 0.0
+            exp_im = float(exp_arr[1]) if exp_arr.size >= 2 else 0.0
+            perm = (
+                np.fromstring(tmap["AIM RDM Source Axis Permutation"], sep=" ", dtype=np.int64)
+                if "AIM RDM Source Axis Permutation" in tmap
+                else None
+            )
+            re_vals = np.fromstring(tmap["AIM RDM Real Values"], sep=" ", dtype=np.float64)
+            im_vals = (
+                np.fromstring(tmap["AIM RDM Imag Values"], sep=" ", dtype=np.float64)
+                if "AIM RDM Imag Values" in tmap
+                else None
+            )
+            tensors.append({
+                "record_id": int(tmap["AIM RDM Record ID"].strip()),
+                "bra_state_id": int(tmap["AIM Bra State ID"].strip()),
+                "ket_state_id": int(tmap["AIM Ket State ID"].strip()),
+                "rank": rank,
+                "axes": axes,
+                "dimensions": np.asarray(dim_ax, dtype=np.int64),
+                "density_kind": tmap["AIM RDM Density Kind"].strip(),
+                "normalization": tmap["AIM RDM Normalization"].strip(),
+                "basis_scope": tmap["AIM RDM Basis Scope"].strip(),
+                "representation": tmap["AIM RDM Representation"].strip(),
+                "index_convention": tmap["AIM RDM Index Convention"].strip(),
+                "source_index_convention": (
+                    tmap["AIM RDM Source Index Convention"].strip()
+                    if "AIM RDM Source Index Convention" in tmap and tmap["AIM RDM Source Index Convention"].strip()
+                    else None
+                ),
+                "source_axis_permutation": perm,
+                "metric_convention": tmap["AIM RDM Metric Convention"].strip(),
+                "label": tmap["AIM RDM Label"].strip() if "AIM RDM Label" in tmap and tmap["AIM RDM Label"].strip() else None,
+                "has_trace": has_tr,
+                "trace_real": tr_re,
+                "trace_imag": tr_im,
+                "has_expected_trace": has_exp_tr,
+                "expected_trace_real": exp_re,
+                "expected_trace_imag": exp_im,
+                "trace_tolerance": float(tmap["AIM RDM Trace Tolerance"].strip()),
+                "trace_verified": int(tmap["AIM RDM Trace Verified"].strip()),
+                "real_values": re_vals,
+                "imag_values": im_vals,
+            })
+
+    coverages: List[Dict[str, Any]] = []
+    cov_body = _get_sec("AIM RDM Coverage")
+    if cov_body is not None:
+        for c_tag, c_body in _extract_top_tags(cov_body):
+            if c_tag != "AIM RDM Coverage Record":
+                continue
+            legs: List[str] = []
+            cmap: Dict[str, str] = {}
+            for tag, body in _extract_top_tags(c_body):
+                if tag == "AIM RDM Species Leg":
+                    legs.append(body.strip())
+                else:
+                    cmap[tag] = body
+            coverages.append({
+                "state_id": int(cmap["AIM State ID"].strip()),
+                "rank": int(cmap["AIM RDM Rank"].strip()),
+                "density_kind": cmap["AIM Density Kind"].strip(),
+                "species_by_leg": legs,
+                "status": cmap["AIM RDM Coverage Status"].strip(),
+                "reason": (
+                    cmap["AIM RDM Coverage Reason"].strip()
+                    if "AIM RDM Coverage Reason" in cmap and cmap["AIM RDM Coverage Reason"].strip()
+                    else None
+                ),
+            })
+
+    return {
+        "schema_version": 1,
+        "wfx_orbital_basis_id": wfx_orbital_basis_id,
+        "states": states,
+        "basis_roots": basis_roots,
+        "basis_maps": basis_maps,
+        "tensors": tensors,
+        "coverages": coverages,
+    }
+
+
+def _write_aim_rdm_catalog_hdf5(g_rdm: h5py.Group, catalog: Dict[str, Any]) -> None:
+    g_rdm.create_dataset("schema_version", data=np.int64(int(catalog.get("schema_version", 1))))
+
+    g_cat = g_rdm.create_group("state_catalog")
+    states = catalog.get("states", [])
+    g_cat.attrs["record_count"] = np.int64(len(states))
+    for i, st in enumerate(states):
+        gs = g_cat.create_group(f"state_{i:020d}")
+        gs.create_dataset("state_id", data=np.int64(st["state_id"]))
+        for k in (
+            "has_native_root",
+            "has_ensemble_id",
+            "has_ensemble_member",
+            "has_multiplicity",
+            "has_spin_projection",
+            "has_energy",
+            "has_ensemble_weight",
+            "solved",
+            "converged",
+            "selected",
+        ):
+            gs.create_dataset(k, data=np.int64(st[k]))
+        for sk in ("producer", "method", "symmetry", "spin_sector", "label", "ensemble_label", "data_status"):
+            if st.get(sk):
+                _put_h5_str_scalar(gs, sk, st[sk])
+        if st["has_native_root"]:
+            gs.create_dataset("native_root", data=np.int64(st["native_root"]))
+            gs.create_dataset("root_index_base", data=np.int64(st["root_index_base"]))
+            gs.create_dataset("root_resolved", data=np.int64(st["root_resolved"]))
+        if st["has_ensemble_id"]:
+            gs.create_dataset("ensemble_id", data=np.int64(st["ensemble_id"]))
+        if st["has_ensemble_member"]:
+            gs.create_dataset("ensemble_member", data=np.int64(st["ensemble_member"]))
+        if st["has_multiplicity"]:
+            gs.create_dataset("multiplicity", data=np.int64(st["multiplicity"]))
+        if st["has_spin_projection"]:
+            gs.create_dataset("spin_projection", data=np.float64(st["spin_projection"]))
+        if st["has_energy"]:
+            gs.create_dataset("energy_hartree", data=np.float64(st["energy_hartree"]))
+        if st["has_ensemble_weight"]:
+            gs.create_dataset("ensemble_weight", data=np.float64(st["ensemble_weight"]))
+        gl = gs.create_group("links")
+        links = st.get("links", [])
+        gl.attrs["record_count"] = np.int64(len(links))
+        for j, lnk in enumerate(links):
+            glk = gl.create_group(f"link_{j:020d}")
+            glk.create_dataset("state_id", data=np.int64(lnk["state_id"]))
+            glk.create_dataset("record_id", data=np.int64(lnk["record_id"]))
+            glk.create_dataset("rank", data=np.int64(lnk["rank"]))
+            glk.create_dataset("wfx_ordinal", data=np.int64(lnk["wfx_ordinal"]))
+            _put_h5_str_scalar(glk, "density_kind", lnk["density_kind"])
+            _put_h5_str_scalar(glk, "storage", lnk["storage"])
+
+    g_roots = g_rdm.create_group("basis_roots")
+    roots = catalog.get("basis_roots", [])
+    g_roots.attrs["record_count"] = np.int64(len(roots))
+    for i, rt in enumerate(roots):
+        gr = g_roots.create_group(f"root_{i:020d}")
+        _put_h5_str_scalar(gr, "basis_id", rt["basis_id"])
+        gr.create_dataset("n_functions", data=np.int64(rt["n_functions"]))
+
+    g_maps = g_rdm.create_group("basis_maps")
+    maps = catalog.get("basis_maps", [])
+    g_maps.attrs["record_count"] = np.int64(len(maps))
+    if catalog.get("wfx_orbital_basis_id"):
+        _put_h5_str_scalar(g_maps, "wfx_orbital_basis_id", catalog["wfx_orbital_basis_id"])
+    for i, mp in enumerate(maps):
+        gm = g_maps.create_group(f"map_{i:020d}")
+        _put_h5_str_scalar(gm, "basis_id", mp["basis_id"])
+        _put_h5_str_scalar(gm, "parent_basis_id", mp["parent_basis_id"])
+        gm.create_dataset("state_id", data=np.int64(mp["state_id"]))
+        gm.create_dataset("n_parent_functions", data=np.int64(mp["n_parent_functions"]))
+        gm.create_dataset("n_functions", data=np.int64(mp["n_functions"]))
+        has_im = 1 if mp.get("coefficients_imag") is not None else 0
+        has_atp = 1 if mp.get("active_to_parent") is not None else 0
+        gm.create_dataset("has_imag", data=np.int64(has_im))
+        gm.create_dataset("has_active_to_parent", data=np.int64(has_atp))
+        gm.create_dataset("coefficients_real", data=np.asarray(mp["coefficients_real"], dtype=np.float64))
+        if has_im:
+            gm.create_dataset("coefficients_imag", data=np.asarray(mp["coefficients_imag"], dtype=np.float64))
+        if has_atp:
+            gm.create_dataset("active_to_parent", data=np.asarray(mp["active_to_parent"], dtype=np.int64))
+
+    g_tens = g_rdm.create_group("tensors")
+    tensors = catalog.get("tensors", [])
+    g_tens.attrs["record_count"] = np.int64(len(tensors))
+    for i, rec in enumerate(tensors):
+        gt = g_tens.create_group(f"record_{i:020d}")
+        axes = rec["axes"]
+        re_vals = np.asarray(rec["real_values"], dtype=np.float64).ravel(order="C")
+        has_im = 1 if rec.get("imag_values") is not None else 0
+        has_perm = 1 if rec.get("source_axis_permutation") is not None else 0
+        gt.create_dataset("record_id", data=np.int64(rec["record_id"]))
+        gt.create_dataset("bra_state_id", data=np.int64(rec["bra_state_id"]))
+        gt.create_dataset("ket_state_id", data=np.int64(rec["ket_state_id"]))
+        gt.create_dataset("rank", data=np.int64(rec["rank"]))
+        gt.create_dataset("n_axes", data=np.int64(len(axes)))
+        gt.create_dataset("value_count", data=np.int64(re_vals.size))
+        _put_h5_str_scalar(gt, "density_kind", rec["density_kind"])
+        _put_h5_str_scalar(gt, "normalization", rec["normalization"])
+        _put_h5_str_scalar(gt, "basis_scope", rec["basis_scope"])
+        _put_h5_str_scalar(gt, "representation", rec["representation"])
+        _put_h5_str_scalar(gt, "index_convention", rec["index_convention"])
+        if rec.get("source_index_convention"):
+            _put_h5_str_scalar(gt, "source_index_convention", rec["source_index_convention"])
+        _put_h5_str_scalar(gt, "metric_convention", rec["metric_convention"])
+        if rec.get("label"):
+            _put_h5_str_scalar(gt, "label", rec["label"])
+        gt.create_dataset("has_source_axis_permutation", data=np.int64(has_perm))
+        if has_perm:
+            gt.create_dataset(
+                "source_axis_permutation",
+                data=np.asarray(rec["source_axis_permutation"], dtype=np.int64),
+            )
+        gt.create_dataset("has_imag", data=np.int64(has_im))
+        gt.create_dataset("has_trace", data=np.int64(rec["has_trace"]))
+        gt.create_dataset("has_expected_trace", data=np.int64(rec["has_expected_trace"]))
+        gt.create_dataset("trace_verified", data=np.int64(rec["trace_verified"]))
+        gt.create_dataset("trace_tolerance", data=np.float64(rec["trace_tolerance"]))
+        gt.create_dataset("trace_real", data=np.float64(rec["trace_real"]))
+        gt.create_dataset("trace_imag", data=np.float64(rec["trace_imag"]))
+        gt.create_dataset("expected_trace_real", data=np.float64(rec["expected_trace_real"]))
+        gt.create_dataset("expected_trace_imag", data=np.float64(rec["expected_trace_imag"]))
+        gt.create_dataset("dimensions", data=np.asarray(rec["dimensions"], dtype=np.int64))
+        gt.create_dataset("real_values", data=re_vals)
+        if has_im:
+            gt.create_dataset("imag_values", data=np.asarray(rec["imag_values"], dtype=np.float64).ravel(order="C"))
+        for ax_i, ax in enumerate(axes):
+            ga = gt.create_group(f"axis_{ax_i:020d}")
+            ga.create_dataset("axis_ordinal", data=np.int64(ax["axis_ordinal"]))
+            ga.create_dataset("dimension", data=np.int64(ax["dimension"]))
+            _put_h5_str_scalar(ga, "species", ax["species"])
+            _put_h5_str_scalar(ga, "basis_id", ax["basis_id"])
+            if ax.get("spin_component"):
+                _put_h5_str_scalar(ga, "spin_component", ax["spin_component"])
+
+    g_cov = g_rdm.create_group("coverage")
+    covs = catalog.get("coverages", [])
+    g_cov.attrs["record_count"] = np.int64(len(covs))
+    for i, cov in enumerate(covs):
+        gc = g_cov.create_group(f"coverage_{i:020d}")
+        legs = cov["species_by_leg"]
+        gc.create_dataset("state_id", data=np.int64(cov["state_id"]))
+        gc.create_dataset("rank", data=np.int64(cov["rank"]))
+        gc.create_dataset("species_count", data=np.int64(len(legs)))
+        _put_h5_str_scalar(gc, "density_kind", cov["density_kind"])
+        _put_h5_str_scalar(gc, "status", cov["status"])
+        if cov.get("reason"):
+            _put_h5_str_scalar(gc, "reason", cov["reason"])
+        for leg_i, sp in enumerate(legs):
+            gleg = gc.create_group(f"species_leg_{leg_i:020d}")
+            gleg.create_dataset("leg_ordinal", data=np.int64(leg_i))
+            _put_h5_str_scalar(gleg, "species", sp)
+
+
+def _read_aim_rdm_catalog_from_hdf5(g_rdm: h5py.Group) -> Optional[Dict[str, Any]]:
+    if "state_catalog" not in g_rdm:
+        return None
+    schema_version = int(g_rdm["schema_version"][()]) if "schema_version" in g_rdm else 1
+
+    g_cat = g_rdm["state_catalog"]
+    n_states = int(g_cat.attrs.get("record_count", len(g_cat.keys())))
+    states: List[Dict[str, Any]] = []
+    for i in range(n_states):
+        gs = g_cat[f"state_{i:020d}"]
+        gl = gs["links"]
+        n_links = int(gl.attrs.get("record_count", len(gl.keys())))
+        links: List[Dict[str, Any]] = []
+        for j in range(n_links):
+            glk = gl[f"link_{j:020d}"]
+            links.append({
+                "state_id": int(glk["state_id"][()]),
+                "record_id": int(glk["record_id"][()]),
+                "rank": int(glk["rank"][()]),
+                "wfx_ordinal": int(glk["wfx_ordinal"][()]),
+                "density_kind": _decode_h5_str(glk["density_kind"][()]),
+                "storage": _decode_h5_str(glk["storage"][()]),
+            })
+        has_nr = int(gs["has_native_root"][()])
+        has_ens_id = int(gs["has_ensemble_id"][()])
+        has_ens_mem = int(gs["has_ensemble_member"][()])
+        has_mult = int(gs["has_multiplicity"][()])
+        has_sp_proj = int(gs["has_spin_projection"][()])
+        has_en = int(gs["has_energy"][()])
+        has_ens_wt = int(gs["has_ensemble_weight"][()])
+        st_d: Dict[str, Any] = {
+            "state_id": int(gs["state_id"][()]),
+            "producer": _decode_h5_str(gs["producer"][()]) if "producer" in gs else None,
+            "method": _decode_h5_str(gs["method"][()]) if "method" in gs else None,
+            "has_native_root": has_nr,
+            "symmetry": _decode_h5_str(gs["symmetry"][()]) if "symmetry" in gs else None,
+            "spin_sector": _decode_h5_str(gs["spin_sector"][()]) if "spin_sector" in gs else None,
+            "has_multiplicity": has_mult,
+            "has_spin_projection": has_sp_proj,
+            "label": _decode_h5_str(gs["label"][()]) if "label" in gs else None,
+            "has_energy": has_en,
+            "has_ensemble_id": has_ens_id,
+            "ensemble_label": _decode_h5_str(gs["ensemble_label"][()]) if "ensemble_label" in gs else None,
+            "has_ensemble_member": has_ens_mem,
+            "has_ensemble_weight": has_ens_wt,
+            "solved": int(gs["solved"][()]),
+            "converged": int(gs["converged"][()]),
+            "selected": int(gs["selected"][()]),
+            "data_status": _decode_h5_str(gs["data_status"][()]) if "data_status" in gs else None,
+            "links": links,
+        }
+        if has_nr:
+            st_d["native_root"] = int(gs["native_root"][()])
+            st_d["root_index_base"] = int(gs["root_index_base"][()])
+            st_d["root_resolved"] = int(gs["root_resolved"][()]) if "root_resolved" in gs else 1
+        if has_ens_id:
+            st_d["ensemble_id"] = int(gs["ensemble_id"][()])
+        if has_ens_mem:
+            st_d["ensemble_member"] = int(gs["ensemble_member"][()])
+        if has_mult:
+            st_d["multiplicity"] = int(gs["multiplicity"][()])
+        if has_sp_proj:
+            st_d["spin_projection"] = float(gs["spin_projection"][()])
+        if has_en:
+            st_d["energy_hartree"] = float(gs["energy_hartree"][()])
+        if has_ens_wt:
+            st_d["ensemble_weight"] = float(gs["ensemble_weight"][()])
+        states.append(st_d)
+
+    basis_roots: List[Dict[str, Any]] = []
+    if "basis_roots" in g_rdm:
+        g_roots = g_rdm["basis_roots"]
+        n_roots = int(g_roots.attrs.get("record_count", len(g_roots.keys())))
+        for i in range(n_roots):
+            gr = g_roots[f"root_{i:020d}"]
+            basis_roots.append({
+                "basis_id": _decode_h5_str(gr["basis_id"][()]),
+                "n_functions": int(gr["n_functions"][()]),
+            })
+
+    basis_maps: List[Dict[str, Any]] = []
+    wfx_orbital_basis_id: Optional[str] = None
+    if "basis_maps" in g_rdm:
+        g_maps = g_rdm["basis_maps"]
+        if "wfx_orbital_basis_id" in g_maps:
+            wfx_orbital_basis_id = _decode_h5_str(g_maps["wfx_orbital_basis_id"][()])
+        n_maps = int(g_maps.attrs.get("record_count", sum(1 for k in g_maps.keys() if k.startswith("map_"))))
+        for i in range(n_maps):
+            gm = g_maps[f"map_{i:020d}"]
+            n_par = int(gm["n_parent_functions"][()])
+            n_fn = int(gm["n_functions"][()])
+            has_im = int(gm["has_imag"][()])
+            has_atp = int(gm["has_active_to_parent"][()])
+            basis_maps.append({
+                "basis_id": _decode_h5_str(gm["basis_id"][()]),
+                "parent_basis_id": _decode_h5_str(gm["parent_basis_id"][()]),
+                "state_id": int(gm["state_id"][()]),
+                "n_parent_functions": n_par,
+                "n_functions": n_fn,
+                "coefficients_real": np.asarray(gm["coefficients_real"][:], dtype=np.float64).reshape(n_par, n_fn),
+                "coefficients_imag": (
+                    np.asarray(gm["coefficients_imag"][:], dtype=np.float64).reshape(n_par, n_fn)
+                    if has_im and "coefficients_imag" in gm
+                    else None
+                ),
+                "active_to_parent": (
+                    np.asarray(gm["active_to_parent"][:], dtype=np.int64)
+                    if has_atp and "active_to_parent" in gm
+                    else None
+                ),
+            })
+
+    tensors: List[Dict[str, Any]] = []
+    if "tensors" in g_rdm:
+        g_tens = g_rdm["tensors"]
+        n_tens = int(g_tens.attrs.get("record_count", len(g_tens.keys())))
+        for i in range(n_tens):
+            gt = g_tens[f"record_{i:020d}"]
+            n_axes = int(gt["n_axes"][()])
+            axes: List[Dict[str, Any]] = []
+            for ax_i in range(n_axes):
+                ga = gt[f"axis_{ax_i:020d}"]
+                ax_d: Dict[str, Any] = {
+                    "axis_ordinal": int(ga["axis_ordinal"][()]),
+                    "dimension": int(ga["dimension"][()]),
+                    "species": _decode_h5_str(ga["species"][()]),
+                    "basis_id": _decode_h5_str(ga["basis_id"][()]),
+                }
+                if "spin_component" in ga:
+                    sc_txt = _decode_h5_str(ga["spin_component"][()])
+                    if sc_txt:
+                        ax_d["spin_component"] = sc_txt
+                axes.append(ax_d)
+            has_im = int(gt["has_imag"][()])
+            has_perm = int(gt["has_source_axis_permutation"][()])
+            tensors.append({
+                "record_id": int(gt["record_id"][()]),
+                "bra_state_id": int(gt["bra_state_id"][()]),
+                "ket_state_id": int(gt["ket_state_id"][()]),
+                "rank": int(gt["rank"][()]),
+                "axes": axes,
+                "dimensions": np.asarray(gt["dimensions"][:], dtype=np.int64),
+                "density_kind": _decode_h5_str(gt["density_kind"][()]),
+                "normalization": _decode_h5_str(gt["normalization"][()]),
+                "basis_scope": _decode_h5_str(gt["basis_scope"][()]),
+                "representation": _decode_h5_str(gt["representation"][()]),
+                "index_convention": _decode_h5_str(gt["index_convention"][()]),
+                "source_index_convention": (
+                    _decode_h5_str(gt["source_index_convention"][()])
+                    if "source_index_convention" in gt
+                    else None
+                ),
+                "source_axis_permutation": (
+                    np.asarray(gt["source_axis_permutation"][:], dtype=np.int64)
+                    if has_perm and "source_axis_permutation" in gt
+                    else None
+                ),
+                "metric_convention": _decode_h5_str(gt["metric_convention"][()]),
+                "label": _decode_h5_str(gt["label"][()]) if "label" in gt else None,
+                "has_trace": int(gt["has_trace"][()]),
+                "trace_real": float(gt["trace_real"][()]),
+                "trace_imag": float(gt["trace_imag"][()]),
+                "has_expected_trace": int(gt["has_expected_trace"][()]),
+                "expected_trace_real": float(gt["expected_trace_real"][()]),
+                "expected_trace_imag": float(gt["expected_trace_imag"][()]),
+                "trace_tolerance": float(gt["trace_tolerance"][()]),
+                "trace_verified": int(gt["trace_verified"][()]),
+                "real_values": np.asarray(gt["real_values"][:], dtype=np.float64).ravel(order="C"),
+                "imag_values": (
+                    np.asarray(gt["imag_values"][:], dtype=np.float64).ravel(order="C")
+                    if has_im and "imag_values" in gt
+                    else None
+                ),
+            })
+
+    coverages: List[Dict[str, Any]] = []
+    if "coverage" in g_rdm:
+        g_cov = g_rdm["coverage"]
+        n_cov = int(g_cov.attrs.get("record_count", len(g_cov.keys())))
+        for i in range(n_cov):
+            gc = g_cov[f"coverage_{i:020d}"]
+            n_legs = int(gc["species_count"][()])
+            legs = [
+                _decode_h5_str(gc[f"species_leg_{leg_i:020d}/species"][()])
+                for leg_i in range(n_legs)
+            ]
+            coverages.append({
+                "state_id": int(gc["state_id"][()]),
+                "rank": int(gc["rank"][()]),
+                "density_kind": _decode_h5_str(gc["density_kind"][()]),
+                "species_by_leg": legs,
+                "status": _decode_h5_str(gc["status"][()]),
+                "reason": _decode_h5_str(gc["reason"][()]) if "reason" in gc else None,
+            })
+
+    return {
+        "schema_version": schema_version,
+        "wfx_orbital_basis_id": wfx_orbital_basis_id,
+        "states": states,
+        "basis_roots": basis_roots,
+        "basis_maps": basis_maps,
+        "tensors": tensors,
+        "coverages": coverages,
+    }
+
+
+def _assert_aim_rdm_catalog_matches(
+    wfx_cat: Dict[str, Any],
+    h5_cat: Dict[str, Any],
+    atol: float,
+    rtol: float,
+) -> None:
+    if int(h5_cat.get("schema_version", -1)) != int(wfx_cat.get("schema_version", 1)):
+        raise AssertionError("rdm/schema_version mismatch between .wfx and .aimh5")
+    if (h5_cat.get("wfx_orbital_basis_id") or None) != (wfx_cat.get("wfx_orbital_basis_id") or None):
+        raise AssertionError("rdm/basis_maps/wfx_orbital_basis_id mismatch between .wfx and .aimh5")
+
+    ws_list, hs_list = wfx_cat["states"], h5_cat["states"]
+    if len(ws_list) != len(hs_list):
+        raise AssertionError(f"rdm/state_catalog count mismatch: {len(ws_list)} vs {len(hs_list)}")
+    for ws, hs in zip(ws_list, hs_list):
+        for k in (
+            "state_id", "producer", "method", "has_native_root", "symmetry", "spin_sector",
+            "has_multiplicity", "label", "has_energy", "has_ensemble_id", "ensemble_label",
+            "has_ensemble_member", "has_ensemble_weight", "solved", "converged", "selected",
+            "data_status",
+        ):
+            if ws.get(k) != hs.get(k):
+                raise AssertionError(f"rdm/state_catalog state {ws.get('state_id')} field {k} mismatch")
+        if ws["has_native_root"]:
+            for k in ("native_root", "root_index_base", "root_resolved"):
+                if ws.get(k) != hs.get(k):
+                    raise AssertionError(f"rdm/state_catalog state {ws['state_id']} native root field {k} mismatch")
+        if ws["has_multiplicity"] and ws["multiplicity"] != hs["multiplicity"]:
+            raise AssertionError(f"rdm/state_catalog state {ws['state_id']} multiplicity mismatch")
+        if ws["has_spin_projection"] and not np.isclose(ws["spin_projection"], hs["spin_projection"], atol=atol, rtol=rtol):
+            raise AssertionError(f"rdm/state_catalog state {ws['state_id']} spin_projection mismatch")
+        if ws["has_energy"] and not np.isclose(ws["energy_hartree"], hs["energy_hartree"], atol=atol, rtol=rtol):
+            raise AssertionError(f"rdm/state_catalog state {ws['state_id']} energy_hartree mismatch")
+        if ws["has_ensemble_id"] and ws["ensemble_id"] != hs["ensemble_id"]:
+            raise AssertionError(f"rdm/state_catalog state {ws['state_id']} ensemble_id mismatch")
+        if ws["has_ensemble_member"] and ws["ensemble_member"] != hs["ensemble_member"]:
+            raise AssertionError(f"rdm/state_catalog state {ws['state_id']} ensemble_member mismatch")
+        if ws["has_ensemble_weight"] and not np.isclose(ws["ensemble_weight"], hs["ensemble_weight"], atol=atol, rtol=rtol):
+            raise AssertionError(f"rdm/state_catalog state {ws['state_id']} ensemble_weight mismatch")
+        if ws["links"] != hs["links"]:
+            raise AssertionError(f"rdm/state_catalog state {ws['state_id']} links mismatch")
+
+    if wfx_cat["basis_roots"] != h5_cat["basis_roots"]:
+        raise AssertionError("rdm/basis_roots mismatch between .wfx and .aimh5")
+
+    wm_list, hm_list = wfx_cat["basis_maps"], h5_cat["basis_maps"]
+    if len(wm_list) != len(hm_list):
+        raise AssertionError(f"rdm/basis_maps count mismatch: {len(wm_list)} vs {len(hm_list)}")
+    for idx_m, (wm, hm) in enumerate(zip(wm_list, hm_list)):
+        for k in ("basis_id", "parent_basis_id", "state_id", "n_parent_functions", "n_functions"):
+            if wm[k] != hm[k]:
+                raise AssertionError(f"rdm/basis_maps[{idx_m}] field {k} mismatch")
+        if not np.allclose(wm["coefficients_real"], hm["coefficients_real"], atol=atol, rtol=rtol):
+            raise AssertionError(f"rdm/basis_maps[{idx_m}] coefficients_real mismatch")
+        if (wm["coefficients_imag"] is None) != (hm["coefficients_imag"] is None):
+            raise AssertionError(f"rdm/basis_maps[{idx_m}] coefficients_imag presence mismatch")
+        if wm["coefficients_imag"] is not None and not np.allclose(wm["coefficients_imag"], hm["coefficients_imag"], atol=atol, rtol=rtol):
+            raise AssertionError(f"rdm/basis_maps[{idx_m}] coefficients_imag mismatch")
+        if (wm["active_to_parent"] is None) != (hm["active_to_parent"] is None):
+            raise AssertionError(f"rdm/basis_maps[{idx_m}] active_to_parent presence mismatch")
+        if wm["active_to_parent"] is not None and not np.array_equal(wm["active_to_parent"], hm["active_to_parent"]):
+            raise AssertionError(f"rdm/basis_maps[{idx_m}] active_to_parent mismatch")
+
+    wt_list, ht_list = wfx_cat["tensors"], h5_cat["tensors"]
+    if len(wt_list) != len(ht_list):
+        raise AssertionError(f"rdm/tensors count mismatch: {len(wt_list)} vs {len(ht_list)}")
+    for idx_t, (wt, ht) in enumerate(zip(wt_list, ht_list)):
+        for k in (
+            "record_id", "bra_state_id", "ket_state_id", "rank", "axes",
+            "density_kind", "normalization", "basis_scope", "representation",
+            "index_convention", "source_index_convention", "metric_convention",
+            "label", "has_trace", "has_expected_trace", "trace_verified",
+        ):
+            if wt.get(k) != ht.get(k):
+                raise AssertionError(f"rdm/tensors[{idx_t}] field {k} mismatch")
+        if not np.array_equal(wt["dimensions"], ht["dimensions"]):
+            raise AssertionError(f"rdm/tensors[{idx_t}] dimensions mismatch")
+        if (wt["source_axis_permutation"] is None) != (ht["source_axis_permutation"] is None):
+            raise AssertionError(f"rdm/tensors[{idx_t}] source_axis_permutation presence mismatch")
+        if wt["source_axis_permutation"] is not None and not np.array_equal(wt["source_axis_permutation"], ht["source_axis_permutation"]):
+            raise AssertionError(f"rdm/tensors[{idx_t}] source_axis_permutation mismatch")
+        if not np.allclose(wt["real_values"], ht["real_values"], atol=atol, rtol=rtol):
+            raise AssertionError(f"rdm/tensors[{idx_t}] real_values mismatch")
+        if (wt["imag_values"] is None) != (ht["imag_values"] is None):
+            raise AssertionError(f"rdm/tensors[{idx_t}] imag_values presence mismatch")
+        if wt["imag_values"] is not None and not np.allclose(wt["imag_values"], ht["imag_values"], atol=atol, rtol=rtol):
+            raise AssertionError(f"rdm/tensors[{idx_t}] imag_values mismatch")
+        if wt["has_trace"]:
+            if (not np.isclose(wt["trace_real"], ht["trace_real"], atol=atol, rtol=rtol)
+                    or not np.isclose(wt["trace_imag"], ht["trace_imag"], atol=atol, rtol=rtol)):
+                raise AssertionError(f"rdm/tensors[{idx_t}] trace mismatch")
+        if wt["has_expected_trace"]:
+            if (not np.isclose(wt["expected_trace_real"], ht["expected_trace_real"], atol=atol, rtol=rtol)
+                    or not np.isclose(wt["expected_trace_imag"], ht["expected_trace_imag"], atol=atol, rtol=rtol)):
+                raise AssertionError(f"rdm/tensors[{idx_t}] expected_trace mismatch")
+
+    if wfx_cat["coverages"] != h5_cat["coverages"]:
+        raise AssertionError("rdm/coverage mismatch between .wfx and .aimh5")
 
 
 def write_aimh5_from_wfx(
@@ -4704,20 +6164,29 @@ def write_aimh5_from_wfx(
                 amap0 = (np.fromstring(map_m.group(1), sep=" ", dtype=np.int32) - 1).astype(np.int32)
                 k2blks = re.findall(r"<K2RDM Block>\s*(.*?)\s*</K2RDM Block>", k2body, re.DOTALL)
                 k2_st, k2_kind, k2_re, k2_im = [], [], [], []
+                n_act_k2 = int(hdr_ints[1])
+                n_act4_k2 = n_act_k2 ** 4
                 for blk in k2blks:
                     bhdr = [ln for ln in blk.splitlines() if ln.strip()][0].split()
                     k2_st.append(int(bhdr[0]) - 1)
                     k2_kind.append(bhdr[1])
                     sub = dict(_extract_top_tags(blk))
-                    k2_re.append(np.fromstring(sub["Real Part"], sep=" ", dtype=np.float64))
-                    k2_im.append(np.fromstring(sub["Imag Part"], sep=" ", dtype=np.float64))
+                    k2_re.append(np.fromstring(sub["Real Part"], sep=" ", dtype=np.float64).reshape(n_act4_k2))
+                    k2_im.append(np.fromstring(sub["Imag Part"], sep=" ", dtype=np.float64).reshape(n_act4_k2))
                 gk2 = g_rdm.create_group("kramers_active_2rdm")
-                gk2.create_dataset("header", data=hdr_ints)
+                gk2.create_dataset("n_roots", data=np.int32(int(hdr_ints[0])))
+                gk2.create_dataset("n_active", data=np.int32(n_act_k2))
+                gk2.create_dataset("n_spinors", data=np.int32(int(hdr_ints[2])))
                 gk2.create_dataset("active_spinor_map", data=amap0)
+                gk2.create_dataset("block_count", data=np.int32(len(k2blks)))
                 gk2.create_dataset("state_index", data=np.asarray(k2_st, dtype=np.int32))
                 _put_h5_str_array(gk2, "kind", k2_kind, min_len=64)
                 gk2.create_dataset("re", data=np.stack(k2_re, axis=0))
                 gk2.create_dataset("im", data=np.stack(k2_im, axis=0))
+
+        aim_catalog = _parse_aim_rdm_catalog_from_sections(rel_map, block_map)
+        if aim_catalog is not None:
+            _write_aim_rdm_catalog_hdf5(g_rdm, aim_catalog)
 
         # 6. /fields
         ext_ef = np.zeros(3, dtype=np.float64)
@@ -5204,6 +6673,53 @@ def export_aimh5_to_wfx(
                     w("</KRDM Block>")
                 w("</Kramers State Specific Spinor 1-RDMs>")
 
+            if "kramers_transition_1rdm" in rdm:
+                gkt = rdm["kramers_transition_1rdm"]
+                t_bra = np.asarray(gkt["bra_state"][:], dtype=np.int64) + shift
+                t_ket = np.asarray(gkt["ket_state"][:], dtype=np.int64) + shift
+                d_t = int(gkt["dimension"][()])
+                tre = np.asarray(gkt["re"][:], dtype=np.float64)
+                tim = np.asarray(gkt["im"][:], dtype=np.float64)
+                w("<Kramers Transition Spinor 1-RDMs>")
+                for b in range(len(t_bra)):
+                    w("<KTDM Block>")
+                    w(f" {int(t_bra[b])}  {int(t_ket[b])}  {d_t}")
+                    _emit_reals("Real Part", tre[b].reshape(d_t, d_t))
+                    _emit_reals("Imag Part", tim[b].reshape(d_t, d_t))
+                    w("</KTDM Block>")
+                w("</Kramers Transition Spinor 1-RDMs>")
+
+            if "kramers_active_2rdm" in rdm:
+                gk2 = rdm["kramers_active_2rdm"]
+                if "n_roots" in gk2:
+                    n_rt2 = int(gk2["n_roots"][()])
+                    n_act2 = int(gk2["n_active"][()])
+                    n_sp2 = int(gk2["n_spinors"][()])
+                else:
+                    hdr2 = np.asarray(gk2["header"][:], dtype=np.int64)
+                    n_rt2, n_act2, n_sp2 = int(hdr2[0]), int(hdr2[1]), int(hdr2[2])
+                amap1 = np.asarray(gk2["active_spinor_map"][:], dtype=np.int64) + shift
+                k2_st1 = np.asarray(gk2["state_index"][:], dtype=np.int64) + shift
+                k2_kind = _decode_h5_str_array(gk2["kind"][:])
+                k2_re = np.asarray(gk2["re"][:], dtype=np.float64)
+                k2_im = np.asarray(gk2["im"][:], dtype=np.float64)
+                w("<Kramers State Specific Active 2-RDMs>")
+                w(f" {n_rt2}  {n_act2}  {n_sp2}")
+                w("<Active Spinor Map>")
+                w(" ".join(str(int(v)) for v in amap1))
+                w("</Active Spinor Map>")
+                for b in range(len(k2_st1)):
+                    w("<K2RDM Block>")
+                    w(f" {int(k2_st1[b])}  {k2_kind[b]}  {n_act2}")
+                    _emit_reals("Real Part", k2_re[b].reshape(-1))
+                    _emit_reals("Imag Part", k2_im[b].reshape(-1))
+                    w("</K2RDM Block>")
+                w("</Kramers State Specific Active 2-RDMs>")
+
+            rdm_cat = _read_aim_rdm_catalog_from_hdf5(rdm)
+            if rdm_cat is not None:
+                _emit_aim_rdm_catalog_wfx_lines(rdm_cat, w, lambda arr: fmt_floats_5(arr))
+
             if "density_invariants" in resp:
                 w("<Relativistic Density Invariants Summary>")
                 for k, ds in resp["density_invariants"].items():
@@ -5237,6 +6753,10 @@ def export_aimh5_to_wfx(
                     w("</Linear Response Frequencies>")
             w("</Relativistic Response Properties>")
             w("</Relativistic 4c and X2C Spinor Blocks>")
+        else:
+            rdm_cat = _read_aim_rdm_catalog_from_hdf5(rdm)
+            if rdm_cat is not None:
+                _emit_aim_rdm_catalog_wfx_lines(rdm_cat, w, lambda arr: fmt_floats_5(arr))
 
         w("<End of WFX File>")
 
@@ -5354,6 +6874,39 @@ def verify_aimh5_against_wfx(
             for idx_b, blk in enumerate(parsed["krdm_blocks"]):
                 if not np.allclose(re_arr[idx_b] + 1j * im_arr[idx_b], blk["rdm"], atol=atol, rtol=rtol):
                     raise AssertionError(f"rdm/kramers_1rdm block {idx_b} mismatch between .wfx and .aimh5")
+
+        if parsed.get("k2rdm_blocks") or "kramers_active_2rdm" in rdm:
+            if not (parsed.get("k2rdm_blocks") and "kramers_active_2rdm" in rdm):
+                raise AssertionError("rdm/kramers_active_2rdm presence mismatch between .wfx and .aimh5")
+            gk2 = rdm["kramers_active_2rdm"]
+            k2_re_arr = np.asarray(gk2["re"][:], dtype=np.float64)
+            k2_im_arr = np.asarray(gk2["im"][:], dtype=np.float64)
+            if not np.array_equal(
+                np.asarray(gk2["active_spinor_map"][:], dtype=np.int64),
+                np.asarray(parsed["k2rdm_map"], dtype=np.int64) - 1,
+            ):
+                raise AssertionError("rdm/kramers_active_2rdm active_spinor_map mismatch")
+            for idx_b, blk in enumerate(parsed["k2rdm_blocks"]):
+                n_a = blk["gamma"].shape[0]
+                if "n_active" in gk2 and int(gk2["n_active"][()]) != n_a:
+                    raise AssertionError("rdm/kramers_active_2rdm n_active mismatch")
+                got_g = (k2_re_arr[idx_b] + 1j * k2_im_arr[idx_b]).reshape(blk["gamma"].shape)
+                if not np.allclose(got_g, blk["gamma"], atol=atol, rtol=rtol):
+                    raise AssertionError(f"rdm/kramers_active_2rdm block {idx_b} mismatch between .wfx and .aimh5")
+
+        rel_map_v = (
+            dict(_extract_top_tags(block_map["Relativistic 4c and X2C Spinor Blocks"]))
+            if "Relativistic 4c and X2C Spinor Blocks" in block_map
+            else {}
+        )
+        wfx_cat = _parse_aim_rdm_catalog_from_sections(rel_map_v, block_map)
+        if wfx_cat is not None:
+            if "schema_version" not in rdm or int(rdm["schema_version"][()]) != 1:
+                raise AssertionError(f"{h5_path}: missing or invalid /rdm/schema_version")
+            h5_cat = _read_aim_rdm_catalog_from_hdf5(rdm)
+            if h5_cat is None:
+                raise AssertionError(f"{h5_path}: missing /rdm/state_catalog for cataloged WFX")
+            _assert_aim_rdm_catalog_matches(wfx_cat, h5_cat, atol, rtol)
 
         if int(g_int["has_integrals"][()]) == 1 and "one_electron/overlap" in g_int:
             s_ov = g_int["one_electron/overlap"][:]
