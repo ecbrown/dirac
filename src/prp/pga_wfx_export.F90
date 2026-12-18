@@ -4518,7 +4518,7 @@ contains
     real(8), allocatable :: p2_no_flat(:), d1_act_flat(:)
 
     integer(c_int32_t) :: n_atoms_c, n_prims_c, n_mo_c, check_unit_c, perm_rep_c, status_c, rc_c
-    integer(c_int32_t) :: n_theta_c, n_phi_c, n_rad_c, max_cps_c, n_cps_c, euler_c, counts_nbrc(4)
+    integer(c_int32_t) :: max_cps_c, n_cps_c, euler_c, counts_nbrc(4)
     integer(c_int32_t) :: n_inact_c, n_act_c
     integer(c_int32_t), allocatable :: ctr0_c(:), ptype_c(:)
     integer(c_int32_t), allocatable, target :: lxyz_c(:), inact_idx0_c(:), act_idx0_c(:)
@@ -4529,8 +4529,7 @@ contains
     type(c_ptr) :: ctx_ptr, wfn_ptr, ptr_lxyz, ptr_inact, ptr_rdm1
     type(aim_atom_result_c), allocatable :: atoms_c(:)
     type(aim_cp_c), allocatable :: cps_c(:)
-    character(len=32) :: env_buf
-    integer :: env_len, env_stat, tmp_grid, max_l_use
+    integer :: max_l_use
     character(len=8) :: cp_label
 
     if (trim(wf) == 'CCSD') then
@@ -4853,25 +4852,6 @@ contains
        ctx_ptr = aim_ctx_create(AIM_EXEC_OSTHREAD, 0_c_int32_t)
     end if
 
-    n_theta_c = 24_c_int32_t
-    n_phi_c   = 48_c_int32_t
-    n_rad_c   = 64_c_int32_t
-    call get_environment_variable('DIRAC_AIM_NTHETA', env_buf, env_len, env_stat)
-    if (env_stat == 0 .and. env_len > 0) then
-       read(env_buf(1:env_len), *, iostat=env_stat) tmp_grid
-       if (env_stat == 0 .and. tmp_grid >= 6) n_theta_c = int(tmp_grid, c_int32_t)
-    end if
-    call get_environment_variable('DIRAC_AIM_NPHI', env_buf, env_len, env_stat)
-    if (env_stat == 0 .and. env_len > 0) then
-       read(env_buf(1:env_len), *, iostat=env_stat) tmp_grid
-       if (env_stat == 0 .and. tmp_grid >= 8) n_phi_c = int(tmp_grid, c_int32_t)
-    end if
-    call get_environment_variable('DIRAC_AIM_NRAD', env_buf, env_len, env_stat)
-    if (env_stat == 0 .and. env_len > 0) then
-       read(env_buf(1:env_len), *, iostat=env_stat) tmp_grid
-       if (env_stat == 0 .and. tmp_grid >= 12) n_rad_c = int(tmp_grid, c_int32_t)
-    end if
-
     max_cps_c = int(max(64, 16 * nucdep * nucdep), c_int32_t)
     allocate(cps_c(max_cps_c), atoms_c(nucdep))
     counts_nbrc = 0_c_int32_t
@@ -4883,8 +4863,7 @@ contains
        write(lupri, '(A)') ' * PGA_RUN_AIM WARNING: Poincare-Hopf sum is not 1: critical points are missing'
     end if
     allocate(report_c(9, nucdep))
-    ! every atom is integrated by itself (no symmetry reuse), to tol_E = 3e-4 hartree, keeping each report
-    rc_c        = aim_host_integrate_basins(ctx_ptr, wfn_ptr, all_charge, all_coord, n_theta_c, n_phi_c, n_rad_c, &
+    rc_c        = aim_host_integrate_basins(ctx_ptr, wfn_ptr, all_charge, all_coord, &
          1_c_int32_t, AIM_SYM_MAXIMAL, 1_c_int32_t, atoms_c, n_unique_c, c_null_ptr, summary_c, report_c, n_unconv_c)
 
     write(lupri, '(/A)') ' * Direct In-Memory AIM & 3D Punctured-Maxwell IQA Summary (ISO C17 Bridge):'
@@ -4901,8 +4880,8 @@ contains
        write(lupri, '(A,I0,A,I0,A,ES14.6,A)') '   Raw Cartesian Primitives / Channels  : ', &
             n_prims_c, ' / ', n_mo_c, '   (|Tr(D S) - N_e| = ', ortho_err_c, ')'
     end if
-    write(lupri, '(A,I0,A,I0,A,I0,A,I0)') '   Basin Grid (N_theta, N_phi, N_rad)   : (', &
-         n_theta_c, ', ', n_phi_c, ', ', n_rad_c, ')   Threads = ', aim_ctx_num_threads(ctx_ptr)
+    write(lupri, '(A,I0,A,I0,A,I0)') '   Adaptive Quadrature / Orbits         : Unique Orbits = ', &
+         n_unique_c, ' / ', nucdep, '   Threads = ', aim_ctx_num_threads(ctx_ptr)
     write(lupri, '(A,I0,A,I0,A,I0,A,I0,A,I0)') &
          '   Poincare-Hopf Topology (n-b+r-c=chi) : ', &
          counts_nbrc(1), ' - ', counts_nbrc(2), ' + ', counts_nbrc(3), ' - ', counts_nbrc(4), ' = ', euler_c
