@@ -1097,6 +1097,71 @@ GASCIP
         self.assertIn("Cannot read .SADENSE", out_bad)
 
 
+    def test_06_two_sectors_with_three_mk_blocks(self) -> None:
+        """Every CI sector needs its own determinant-block tables (IMK2/NMK2 of /DCI_GASCIP/, left there by the sector
+        that GASCIP_GENDET generated last). OH (6-31G), 7 electrons in 6 Kramers pairs, sectors 1 and 2 of 396
+        determinants with three MK blocks each, in mirrored order: with the tables of the last sector the density
+        matrices of the first one were wrong, E_CI - E_DM was 9.8E-6 hartree and the run stopped at the first
+        iteration (CI and Z-vector only, no orbital step)."""
+        mol_oh = """INTGRL
+OH R=1.8324 Bohr C2v (9e-), 6-31G
+Exact Bohr coordinates
+C   2    2  X  Y
+        8.    1
+O       0.0000000000000000   0.0000000000000000   0.0000000000000000
+LARGE BASIS 6-31G
+        1.    1
+H       0.0000000000000000   0.0000000000000000   1.8324000000000000
+LARGE BASIS 6-31G
+FINISH
+"""
+        inp_oh = """**DIRAC
+.WAVE FUNCTION
+.PROPERTIES
+**INTEGRALS
+.NUCMOD
+1
+**HAMILTONIAN
+.LVCORR
+**WAVE FUNCTIONS
+.SCF
+.KRMCSCF
+*SCF
+.CLOSED SHELL
+8
+.OPEN SHELL
+1
+1/2
+.EVCCNV
+1.0D-9  1.0D-8
+*KRMCSCF
+.CI PROGRAM
+GASCIP
+.INACTIVE
+1
+.GAS SHELLS
+1
+7 7 / 6
+.CIROOTS
+1 2
+.CIROOTS
+2 2
+.MAX MACRO
+0
+**PROPERTIES
+.WFX
+*END OF
+"""
+        _, h5, _, out = self._run_job("oh_two_sectors_3mk", mol_oh, inp_oh, expect_converged=False)
+        self.assertRegex(out, r"Sector\s+1 \(sym=\s+1\): NDET =\s+396")
+        self.assertRegex(out, r"Sector\s+2 \(sym=\s+2\): NDET =\s+396")
+        with h5py.File(h5, "r") as f:
+            g = f["/result/krmcscf_sagasscf"]
+            self.assertEqual(int(g["convergence_status"][0]), 2)     # orbitals not optimized, not "densities inconsistent"
+            self.assertLess(abs(float(g["e_ci_minus_e_dm"][0])), 1e-11)
+            self.assertEqual(int(g["has_zvec"][0]), 1)
+
+
 if __name__ == "__main__":
     import argparse
     _p = argparse.ArgumentParser(add_help=False)

@@ -35,6 +35,12 @@ module krmc_sagasscf_mod
      ! otherwise by the original RSJACO (real) or QDIAG (complex) with the original loops
      logical :: lapack = .false.
      integer(8), allocatable :: idet(:,:)
+     ! The determinant-block tables (IEL_STR, NEL_STR, NEL_STR_T, IMK2, NMK2 of /DCI_GASCIP/) that GASCIP_GENDET
+     ! leaves in the common block for the sector it generated last. GASCIP_SETUP does not restore them, and the
+     ! pair loops of GASCIP_CI / GASCIP_CISIG_SCREEN (densities, sigma vectors) walk the determinants block by
+     ! block with them, so every sector keeps its own copy (sa_save_sector_tables, sa_gascip_setup).
+     integer :: nel_str_t = 0
+     integer, allocatable :: iel_str(:), nel_str(:), imk2(:,:), nmk2(:,:)
      real(8), allocatable :: cvecs(:,:)     ! (ndet*nz_ci, nroots)
      real(8), allocatable :: evals(:)       ! (nroots) total energy = ECORE + E_act
      real(8), allocatable :: full_evals(:)  ! (ndet) active+core eigenvalues when full_diag
@@ -761,6 +767,37 @@ contains
   end subroutine build_prp_spinor_mo
 
   !----------------------------------------------------------------------------
+  ! Copy the determinant-block tables that GASCIP_GENDET has just left in /DCI_GASCIP/ into the sector
+  ! (call right after GASCIP_GENDET), and make a sector current again: GASCIP_SETUP and then those tables.
+  !----------------------------------------------------------------------------
+  subroutine sa_save_sector_tables(sec)
+#include "dcbgascip.h"
+    type(ci_sector_t), intent(inout) :: sec
+    sec%nel_str_t = nel_str_t
+    if (allocated(sec%iel_str)) deallocate(sec%iel_str, sec%nel_str, sec%imk2, sec%nmk2)
+    allocate(sec%iel_str(0:maxash_gascip), sec%nel_str(0:maxash_gascip))
+    allocate(sec%imk2(-maxash_gascip:maxash_gascip, 3), sec%nmk2(-maxash_gascip:maxash_gascip, 3))
+    sec%iel_str = iel_str
+    sec%nel_str = nel_str
+    sec%imk2    = imk2
+    sec%nmk2    = nmk2
+  end subroutine sa_save_sector_tables
+
+  subroutine sa_gascip_setup(ucibos, sec)
+#include "dcbgascip.h"
+    logical, intent(in) :: ucibos
+    type(ci_sector_t), intent(in) :: sec
+    call gascip_setup(ucibos, sec%isym, 0)
+    if (allocated(sec%imk2)) then
+       nel_str_t = sec%nel_str_t
+       iel_str   = sec%iel_str
+       nel_str   = sec%nel_str
+       imk2      = sec%imk2
+       nmk2      = sec%nmk2
+    end if
+  end subroutine sa_gascip_setup
+
+  !----------------------------------------------------------------------------
   ! Wall-clock seconds, and timed calls of the GASCIP sigma-vector and density-matrix routines
   ! (the arguments are those of GASCIP_SVC and GASCIP_RMAKDM).
   !----------------------------------------------------------------------------
@@ -1140,7 +1177,7 @@ dvmolf_states, dvmolf_avg, pvmolf_avg, pvmolf_states, zeeman_act_re, zeeman_act_
        nrt  = sectors(isec)%nroots
        if (nrt <= 0) cycle
 
-       call gascip_setup(opt_ucibos, sectors(isec)%isym, 0)
+       call sa_gascip_setup(opt_ucibos, sectors(isec))
 
        sectors(isec)%full_diag = .true.
        if (.not. allocated(sectors(isec)%full_evals)) then
@@ -1223,7 +1260,7 @@ dvmolf_states, dvmolf_avg, pvmolf_avg, pvmolf_states, zeeman_act_re, zeeman_act_
        ndet = sectors(isec)%ndet
        e_states(ir) = sectors(isec)%evals(l)
 
-       call gascip_setup(opt_ucibos, sectors(isec)%isym, 0)
+       call sa_gascip_setup(opt_ucibos, sectors(isec))
        dv_tmp = 0.0d0
        pv_tmp = 0.0d0
        call sa_rmakdm(.true., (weights(ir) > 0.0d0 .or. pga_export_2rdm), ndet, sectors(isec)%idet, &
@@ -1566,7 +1603,7 @@ dvmolf_states, dvmolf_avg, pvmolf_avg, pvmolf_states, zeeman_act_re, zeeman_act_
                 isec = root_sec(ir)
                 l_rt = root_loc(ir)
                 ndet = sectors(isec)%ndet
-                call gascip_setup(ucibos_in, sectors(isec)%isym, 0)
+                call sa_gascip_setup(ucibos_in, sectors(isec))
                 call sa_svc(.false., dummy_r, sig_loc(1, idx_col, ir), ndet, &
                      sectors(isec)%idet, sectors(isec)%cvecs(:, l_rt), molffcx, muuuux, 0)
              end do
@@ -1658,7 +1695,7 @@ dvmolf_states, dvmolf_avg, pvmolf_avg, pvmolf_states, zeeman_act_re, zeeman_act_
                 isec = root_sec(ir)
                 l_rt = root_loc(ir)
                 ndet = sectors(isec)%ndet
-                call gascip_setup(ucibos_in, sectors(isec)%isym, 0)
+                call sa_gascip_setup(ucibos_in, sectors(isec))
                 call sa_svc(.false., dummy_r, sig_loc(1, idx_col, ir), ndet, &
                      sectors(isec)%idet, sectors(isec)%cvecs(:, l_rt), molffcx, muuuux, 0)
              end do
@@ -1981,7 +2018,7 @@ dvmolf_states, dvmolf_avg, pvmolf_avg, pvmolf_states, zeeman_act_re, zeeman_act_
                    ndet = sectors(isec)%ndet
                    allocate(eta_vec(ndet * nz_ci))
                    eta_vec = 0.0d0
-                   call gascip_setup(ucibos_in, sectors(isec)%isym, 0)
+                   call sa_gascip_setup(ucibos_in, sectors(isec))
                    call sa_svc(.false., dummy_r, eta_vec, ndet, &
                         sectors(isec)%idet, sectors(isec)%cvecs(:, l_rt), molffcx, muuuux, 0)
                    sig_b(1:ndet*nz_ci, idx_col, ir) = sig_b(1:ndet*nz_ci, idx_col, ir) + eta_vec
@@ -2062,7 +2099,7 @@ dvmolf_states, dvmolf_avg, pvmolf_avg, pvmolf_states, zeeman_act_re, zeeman_act_
                    ndet = sectors(isec)%ndet
                    allocate(eta_vec(ndet * nz_ci))
                    eta_vec = 0.0d0
-                   call gascip_setup(ucibos_in, sectors(isec)%isym, 0)
+                   call sa_gascip_setup(ucibos_in, sectors(isec))
                    call sa_svc(.false., dummy_r, eta_vec, ndet, &
                         sectors(isec)%idet, sectors(isec)%cvecs(:, l_rt), molffcx, muuuux, 0)
                    sig_b(1:ndet*nz_ci, idx_col, ir) = sig_b(1:ndet*nz_ci, idx_col, ir) + eta_vec
@@ -2114,7 +2151,7 @@ dvmolf_states, dvmolf_avg, pvmolf_avg, pvmolf_states, zeeman_act_re, zeeman_act_
                 call solve_ci_resolvent_sector(sectors(isec), l_rt, nz_ci, &
                      sig_b(1:ndet*nz_ci, idx_col, ir), eta_vec)
                 delta_c = -eta_vec
-                call gascip_setup(ucibos_in, sectors(isec)%isym, 0)
+                call sa_gascip_setup(ucibos_in, sectors(isec))
                 tdm1 = 0.0d0
                 tdm2 = 0.0d0
                 call sa_rmakdm(.true., need_p2, ndet, sectors(isec)%idet, &
@@ -2538,6 +2575,7 @@ dvmolf_states, dvmolf_avg, pvmolf_avg, pvmolf_states, zeeman_act_re, zeeman_act_
        jstr_tmp = 0_8
        call gascip_gendet(sectors(isec)%ndet, idet_tmp, jstr_tmp, max_det, max_str, &
             opt_ucibos, sectors(isec)%isym, 0)
+       call sa_save_sector_tables(sectors(isec))
        if (sectors(isec)%ndet <= 0) then
           call quit('*** ERROR in KR-SA-GASSCF: zero determinants in GAS sector ***')
        end if
@@ -2772,21 +2810,12 @@ dvmolf_states, dvmolf_avg, pvmolf_avg, pvmolf_states, zeeman_act_re, zeeman_act_
        ! matrices and the orbital gradient) must agree; if they do not, the gradient is not the
        ! gradient of the CI energy and further steps are meaningless.
        edm_thr = max(1.0d-8, 1.0d-12 * dabs(e_sa_ci))
-       ! DIRAC_SA_EDM_TOL (hartree): allow a larger difference (default: the value above)
-       env_val = ' '
-       call get_environment_variable('DIRAC_SA_EDM_TOL', env_val, env_len, env_stat)
-       if (env_stat == 0 .and. env_len >= 1) then
-          read(env_val, *, iostat=ios_env) val_re
-          if (ios_env == 0 .and. val_re > edm_thr) edm_thr = val_re
-       end if
        if (dabs(e_ci_dm) > edm_thr) then
           ! where the difference sits: the inactive energy of the CI step (RGETFC, inactive density only)
           ! against that of RFCKMAT (inactive and active densities), or the active energy
           write(lupri, '(A,ES12.4,A,ES12.4)') '  [KR-SA-GASSCF] E_CI - E_DM: inactive energy part ', &
                (ecore_cur - potnuc - e_lvcorr_mc) - emcmy, ', active energy part ', &
                e_ci_dm - ((ecore_cur - potnuc - e_lvcorr_mc) - emcmy)
-          write(lupri, '(A,ES9.2,A)') '  [KR-SA-GASSCF] The run stops because the difference exceeds ', edm_thr, &
-               ' hartree; DIRAC_SA_EDM_TOL=<hartree> in the environment raises that limit.'
           conv_status = 3
           exit
        end if
@@ -3120,7 +3149,7 @@ dvmolf_states, dvmolf_avg, pvmolf_avg, pvmolf_states, zeeman_act_re, zeeman_act_
           end if
           isec = root_sec(ir)
           l_rt = root_loc(ir)
-          call gascip_setup(opt_ucibos, sectors(isec)%isym, 0)
+          call sa_gascip_setup(opt_ucibos, sectors(isec))
           pvmolf_avg = 0.0d0
           call sa_rmakdm(.true., .true., sectors(isec)%ndet, sectors(isec)%idet, &
                sectors(isec)%cvecs(:, l_rt), sectors(isec)%cvecs(:, l_rt), &
@@ -3219,7 +3248,7 @@ dvmolf_states, dvmolf_avg, pvmolf_avg, pvmolf_states, zeeman_act_re, zeeman_act_
              end if
              call solve_ci_resolvent_sector(sectors(isec), l_rt, nz_ci, sig_z, lambda_ij)
 
-             call gascip_setup(opt_ucibos, sectors(isec)%isym, 0)
+             call sa_gascip_setup(opt_ucibos, sectors(isec))
              tdm_act = 0.0d0
              call sa_rmakdm(.true., .false., sectors(isec)%ndet, sectors(isec)%idet, &
                   lambda_ij, sectors(isec)%cvecs(:, l_rt), tdm_act, pvmolf_avg, 0)
@@ -3285,7 +3314,7 @@ dvmolf_states, dvmolf_avg, pvmolf_avg, pvmolf_states, zeeman_act_re, zeeman_act_
           ktdm_pairs(1, ipair) = ir
           ktdm_pairs(2, ipair) = k
           isec = root_sec(ir)
-          call gascip_setup(opt_ucibos, sectors(isec)%isym, 0)
+          call sa_gascip_setup(opt_ucibos, sectors(isec))
           tdm_act = 0.0d0
           call sa_rmakdm(.true., .false., sectors(isec)%ndet, sectors(isec)%idet, &
                sectors(isec)%cvecs(:, root_loc(ir)), sectors(isec)%cvecs(:, root_loc(k)), &

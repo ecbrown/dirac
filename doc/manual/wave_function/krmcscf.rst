@@ -471,19 +471,6 @@ The variables are read by ``dirac.x``; export them in the shell that runs ``pam`
    Meant for tests of the LAPACK path; the energies agree with those of the original routines to
    rounding errors. *default*: not set.
 
-``DIRAC_SA_EDM_TOL``
-   Largest accepted difference, in hartree, between the CI energy of the state average and the energy that
-   its density matrices give. The driver stops as not converged when the difference is larger, because then the
-   gradient is not the gradient of the CI energy, and the output says whether the difference sits in the
-   inactive or in the active energy. *default*: the larger of :math:`10^{-8}` and :math:`10^{-12}|E|`
-   hartree, which the molecules of the test suite meet to :math:`10^{-13}`, OH with a sector of 3432
-   determinants to :math:`10^{-14}`, and Hg (D2h and C2h) exactly. For a Pr atom (open 4f shell, 13 active
-   Kramers pairs, C2h, sectors of 3822 determinants) the difference is 6.5E-6 hartree at the SCF orbitals,
-   all of it in the active energy; the cause is not known, and the variable lets such a run continue.
-   *Example*::
-
-     $ export DIRAC_SA_EDM_TOL=1.0D-4
-
 ``DIRAC_PGA_EXPORT_2RDM``
    If the value starts with ``1``, the state-specific active-space two-particle density matrices
    of all roots are stored on CHECKPOINT.h5 (see :ref:`krsagasscf_checkpoint`) and written to

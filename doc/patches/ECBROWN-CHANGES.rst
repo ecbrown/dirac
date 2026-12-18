@@ -15,8 +15,8 @@ The ``ecbrown`` branch adds two commits, ``e4f7db81d`` and ``a5177026d``, on top
   - New \*KRMCSCF keywords :ref:`KRMCSCF_.SAMCSCF`, :ref:`KRMCSCF_.CIROOTS`, :ref:`KRMCSCF_.WSTATE`,
     :ref:`KRMCSCF_.KUMODE`, :ref:`KRMCSCF_.ZVECTOR`, :ref:`KRMCSCF_.NOZVEC`, :ref:`KRMCSCF_.CVSROT` and
     :ref:`KRMCSCF_.SADENSE`.
-  - Environment variables ``DIRAC_PGA_EXPORT_2RDM``, ``PGA_KRYLOV_THRESH``, ``PGA_DIRAC_BZ``, ``DIRAC_SADENSE``,
-    ``DIRAC_SADENSE_SOLVER`` and ``DIRAC_SA_EDM_TOL``.
+  - Environment variables ``DIRAC_PGA_EXPORT_2RDM``, ``PGA_KRYLOV_THRESH``, ``PGA_DIRAC_BZ``, ``DIRAC_SADENSE`` and
+    ``DIRAC_SADENSE_SOLVER``.
   - Results in ``/result/krmcscf_sagasscf`` on CHECKPOINT.h5, including the final orbitals (``mobasis``) and
     the convergence status, see :ref:`krsagasscf_checkpoint`; the SCF group ``/result/wavefunctions/scf`` is
     not changed (since the fixes of 2026-11-29).
@@ -111,9 +111,14 @@ Dense CI sectors (2026-12-18)
   (``src/krmc/krmc_sadense.F90``). With 32-bit LAPACK integers the largest sector is 32766 determinants.
   ``DIRAC_SADENSE_SOLVER=LAPACK`` uses LAPACK for every sector (tests). The iterative CI branch that
   crashed (wrong argument lists of ``GASCIP_STARTVEC`` and ``GASCIP_RCISTD``) is removed.
-- When the energy of the density matrices differs from the CI energy by more than the limit, the output says
-  whether the difference sits in the inactive or the active energy, and ``DIRAC_SA_EDM_TOL`` (hartree) raises
-  the limit (see :doc:`../manual/wave_function/krmcscf`).
+- Several CI sectors (``.CIROOTS`` with more than one symmetry) each keep the determinant-block tables
+  (``IMK2``, ``NMK2``, ``IEL_STR``, ``NEL_STR``) that ``GASCIP_GENDET`` leaves in ``/DCI_GASCIP/``;
+  ``GASCIP_SETUP`` does not restore them, so the density matrices and sigma vectors of every sector but the last
+  were walked with the block boundaries of the last one. That is harmless while every sector has at most two
+  ``MK`` blocks (all pairs are visited anyway: all tests of the branch), but a Pr atom in C2h (three blocks per
+  sector, mirrored in the Kramers partner sector) gave a density-matrix energy 6.5E-6 hartree above the CI energy,
+  and the run stopped at the first iteration. When the two energies differ by more than the limit, the output now
+  says whether the difference sits in the inactive or in the active energy.
 - The determinant buffer of the driver holds every determinant of the active space (at most 30 000 000), so
   a sector that is too large is reported with its size instead of ``ERROR in GASCIP_GENDET``.
 - ``utils/test_dirac_krgasscf.py``: new ``test_05`` (limits, refusal messages, LAPACK against Jacobi/QDIAG in
