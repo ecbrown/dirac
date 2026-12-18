@@ -26,12 +26,13 @@
 !
 !***********************************************************************
       use symmetry_setup_krci
+      use krmc_sadense_mod, only: krmc_sadense_parse
 #include "implicit.h"
 #include "priunit.h"
 #include "dummy.h"
 #include "maxash.h"
 !
-      PARAMETER (NTABLE = 43)
+      PARAMETER (NTABLE = 44)
       PARAMETER (RTOL = 1.0D-15,D1 = 1.0D0,D0=0.0D0,D2=2.0D00)
 !
       LOGICAL SET, NEWDEF, LBIT, RESET
@@ -80,7 +81,7 @@ C
      &            '.CI PRO','.INACTI','.CASSCF','.GAS SH','.SYMMET',
      &            '.NO1pDE','.MEMFAC','.NOCKJZ','.SVRONO','.WITHEP',
      &            '.MVOFAC','.SAMCSC','.CIROOT','.WSTATE','.KUMODE',
-     &            '.ZVECTO','.NOZVEC','.CVSROT'/
+     &            '.ZVECTO','.NOZVEC','.CVSROT','.SADENS'/
       DATA SET/.FALSE./
 C
 C
@@ -123,6 +124,8 @@ C
       LKRMC_WSTATE_SET    = .false.
       NKRMC_SAMC_TOTROOTS = 0
       IKRMC_CVSGAS        = 0
+      DKRMC_SADENSE_BYTES = 0.0D0
+      DKRMC_SADENSE_DET   = 0.0D0
       DO I = 1, MXSAMC_SYMS
          NKRMC_CIROOTS(I) = 0
       END DO
@@ -223,7 +226,7 @@ C
      &                    11,12,13,14,15,16,17,18,19,20,
      &                    21,22,23,24,25,26,27,28,29,30,
      &                    31,32,33,34,35,36,37,38,39,40,
-     &                    41,42,43), I
+     &                    41,42,43,44), I
                  END IF
   200         CONTINUE
               IF (WORD .EQ. '.OPTION') THEN
@@ -673,6 +676,28 @@ C&&&  .NOZVEC  -- skip coupled-perturbed Z-vector solver
 C&&&  .CVSROT  -- core-valence separation for GAS subspace 1..IKRMC_CVSGAS
                   READ(LUCMD,*) IKRMC_CVSGAS
                   LKRMC_SAMCSCF = .TRUE.
+               GO TO 100
+ 44            CONTINUE
+C&&&  .SADENSE -- limit of the dense CI sectors of the KR-SA-GASSCF
+C                 driver: "<n> GB" (memory budget, units B KB MB GB TB,
+C                 powers of 1024) or "<n>" / "<n> DET" (largest number of
+C                 determinants of a sector); 0 or AUTO: automatic budget.
+C                 Does not switch on the KR-SA-GASSCF driver.
+                  READ(LUCMD,'(A)') input_line
+                  CALL KRMC_SADENSE_PARSE(input_line,
+     &                 DKRMC_SADENSE_BYTES,DKRMC_SADENSE_DET,ios)
+                  IF (ios .NE. 0) THEN
+                     WRITE(LUPRI,'(/A,A,A)') ' *** ERROR in *KRMCSCF ',
+     &               '*** Cannot read .SADENSE: ',
+     &               TRIM(ADJUSTL(input_line))
+                     WRITE(LUPRI,'(A)') '     Use "<n> GB" (memory ' //
+     &               'budget; units B KB MB GB TB, powers of 1024),'
+                     WRITE(LUPRI,'(A)') '     "<n>" or "<n> DET" (' //
+     &               'largest number of determinants of a sector), ' //
+     &               'or AUTO.'
+                     CALL QUIT('*** ERROR in *KRMCSCF *** ' //
+     &                 'Illegal value of .SADENSE')
+                  END IF
                GO TO 100
             ELSE IF (PROMPT .EQ. '*') THEN
                GO TO 300

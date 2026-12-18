@@ -19,6 +19,7 @@ module krmc_sagasscf_mod
        get_orbital_rotation_indices_pp, &
        get_orbital_rotation_indices_pn, &
        update_orbital_rotation_indices
+  use krmc_sadense_mod
 
   implicit none
   private
@@ -30,12 +31,23 @@ module krmc_sagasscf_mod
      integer :: nroots = 0
      integer :: ndet = 0
      logical :: full_diag = .false.
+     ! diagonalized by LAPACK (DSYEVD/ZHEEVD) and resolved with BLAS 3 (see setup_dense_sectors);
+     ! otherwise by the original RSJACO (real) or QDIAG (complex) with the original loops
+     logical :: lapack = .false.
      integer(8), allocatable :: idet(:,:)
      real(8), allocatable :: cvecs(:,:)     ! (ndet*nz_ci, nroots)
      real(8), allocatable :: evals(:)       ! (nroots) total energy = ECORE + E_act
      real(8), allocatable :: full_evals(:)  ! (ndet) active+core eigenvalues when full_diag
      real(8), allocatable :: full_evecs(:,:)! (ndet*nz_ci, ndet) when full_diag
   end type ci_sector_t
+
+  ! eigenvalue distance below which a state counts as degenerate with the root in the resolvent
+  real(8), parameter :: sa_deg_thr = 1.0d-7
+  ! full diagonalizations of CI sectors in this run and their wall time (seconds); calls and wall
+  ! time of the CI sigma vectors (GASCIP_SVC), of the density matrices (GASCIP_RMAKDM) and of the
+  ! spectral resolvent, reported at the end of the run
+  integer, save :: sa_n_diag = 0, sa_n_svc = 0, sa_n_rdm = 0, sa_n_res = 0
+  real(8), save :: sa_t_diag = 0.0d0, sa_t_svc = 0.0d0, sa_t_rdm = 0.0d0, sa_t_res = 0.0d0
 
   ! Set once per run from the environment: DIRAC_PGA_EXPORT_2RDM=1 stores the state-specific
   ! ACTIVE-space 2-RDM (DIRAC P = <CL|x+_{pq,rs}|CR>) for every root and exports it to PGA-WFX-2.0.
@@ -749,6 +761,317 @@ contains
   end subroutine build_prp_spinor_mo
 
   !----------------------------------------------------------------------------
+  ! Wall-clock seconds, and timed calls of the GASCIP sigma-vector and density-matrix routines
+  ! (the arguments are those of GASCIP_SVC and GASCIP_RMAKDM).
+  !----------------------------------------------------------------------------
+  real(8) function sa_now()
+    integer(8) :: c, r
+    call system_clock(c, r)
+    sa_now = dble(c) / dble(r)
+  end function sa_now
+
+  subroutine sa_svc(savdia, diag, svec, ndet, idet, bvec, hcore, vmuuuu, iprint)
+    logical, intent(in) :: savdia
+    integer, intent(in) :: ndet, iprint
+    real(8) :: diag(*), svec(*), bvec(*), hcore(*), vmuuuu(*)
+    integer(8) :: idet(2, *)
+    real(8) :: t0
+    t0 = sa_now()
+    call gascip_svc(savdia, diag, svec, ndet, idet, bvec, hcore, vmuuuu, iprint)
+    sa_t_svc = sa_t_svc + (sa_now() - t0)
+    sa_n_svc = sa_n_svc + 1
+  end subroutine sa_svc
+
+  subroutine sa_rmakdm(calcdv, calcpv, ndet, idet, cl, cr, dv, pv, iprint)
+    logical, intent(in) :: calcdv, calcpv
+    integer, intent(in) :: ndet, iprint
+    integer(8) :: idet(2, *)
+    real(8) :: cl(*), cr(*), dv(*), pv(*)
+    real(8) :: t0
+    t0 = sa_now()
+    call gascip_rmakdm(calcdv, calcpv, ndet, idet, cl, cr, dv, pv, iprint)
+    sa_t_rdm = sa_t_rdm + (sa_now() - t0)
+    sa_n_rdm = sa_n_rdm + 1
+  end subroutine sa_rmakdm
+
+  !----------------------------------------------------------------------------
+  ! Upper bound of the number of determinants with nel electrons in nspinor spinors, i.e. the
+  ! binomial coefficient C(nspinor, nel), limited to cap (computed in floating point).
+  !----------------------------------------------------------------------------
+  pure function sa_det_bound(nspinor, nel, cap) result(nb)
+    integer, intent(in) :: nspinor, nel, cap
+    integer :: nb
+    real(8) :: c
+    integer :: i, k
+    k = min(nel, nspinor - nel)
+    if (k < 0) k = 0
+    c = 1.0d0
+    do i = 1, k
+       c = c * dble(nspinor - k + i) / dble(i)
+       if (c > dble(cap)) exit
+    end do
+    nb = int(min(c, dble(cap)))
+  end function sa_det_bound
+
+  !----------------------------------------------------------------------------
+  ! Number of orbital rotations above which the Hessian is not built explicitly but solved with
+  ! the Krylov solver (default 200, environment variable PGA_KRYLOV_THRESH).
+  !----------------------------------------------------------------------------
+  integer function sa_krylov_thresh()
+    character(len=64) :: env_kry
+    integer :: ios_env
+    sa_krylov_thresh = 200
+    env_kry = ' '
+    call get_environment_variable('PGA_KRYLOV_THRESH', env_kry)
+    if (len_trim(env_kry) > 0) then
+       read(env_kry, *, iostat=ios_env) sa_krylov_thresh
+       if (ios_env /= 0) sa_krylov_thresh = 200
+    end if
+  end function sa_krylov_thresh
+
+  !----------------------------------------------------------------------------
+  ! A LAPACK diagonalization of a sector failed.
+  !----------------------------------------------------------------------------
+  subroutine sa_dense_diag_failure(isec, ndet, nz_ci, ierr)
+#include "priunit.h"
+    integer, intent(in) :: isec, ndet, nz_ci, ierr
+    write(lupri, '(/A,I0,A,I0,A,I0)') ' *** ERROR in KR-SA-GASSCF: the LAPACK diagonalization of sector ', &
+         isec, ' (NDET = ', ndet, ') failed, code ', ierr
+    if (ierr == -9001) then
+       write(lupri, '(A/A)') &
+            '     The workspace lengths exceed the default integer of this build (32 bits with LP64 LAPACK).', &
+            '     Use an ILP64 build of DIRAC and MKL, or reduce the sector.'
+    else if (ierr == -9002) then
+       write(lupri, '(A,A,A)') '     The workspace could not be allocated (about ', &
+            trim(krmc_sadense_fmt_bytes(krmc_sadense_diag_bytes(ndet, nz_ci, .true.))), &
+            '): the memory of the node is exhausted by other processes.'
+    else if (ierr > 0) then
+       write(lupri, '(A)') '     The divide-and-conquer eigenvalue algorithm did not converge.'
+    end if
+    call quit('KR-SA-GASSCF: LAPACK diagonalization of a CI sector failed')
+  end subroutine sa_dense_diag_failure
+
+  !----------------------------------------------------------------------------
+  ! Called once per run, after the determinants of all sectors are known. Chooses the solver of
+  ! each sector, compares the memory that the dense treatment needs with the budget, prints the
+  ! plan, and stops with a precise message if a sector does not fit.
+  !
+  ! Every sector is diagonalized completely (the exact CI coupling of the orbital Hessian and the
+  ! CI part of the relaxed densities need all eigenpairs); the memory is therefore dominated by
+  ! the eigenvectors, 8*nz_ci*NDET**2 bytes per sector, which stay allocated for the whole run:
+  !   eigenvectors of all sectors
+  !   + the larger of  the diagonalization workspace of one sector (Hamiltonian and LAPACK
+  !                    workspace, see krmc_sadense_diag_bytes)  and  the arrays of the orbital-CI
+  !                    coupling (CI sigma vectors of all roots for every orbital rotation, the
+  !                    explicit Hessian path, or for every Krylov vector), which are never
+  !                    allocated at the same time.
+  ! The budget is, in this order: the keyword .SADENSE, the environment variable DIRAC_SADENSE,
+  ! 70% of the available memory of the node (never less than 1 GiB). The keyword and the
+  ! variable take "<n> GB" (a memory budget) or "<n>" / "<n> DET" (a limit of NDET). Runs with a
+  ! magnetic field are never refused (they were never limited), the plan only warns.
+  ! DIRAC_SADENSE_SOLVER=LAPACK uses LAPACK also for small sectors (testing).
+  !----------------------------------------------------------------------------
+  subroutine setup_dense_sectors(n_sectors, sectors, nz_ci, n_roots_tot, n_tot, has_zeeman, &
+       do_hessian, do_zvec, kw_bytes, kw_det)
+#include "priunit.h"
+    integer, intent(in) :: n_sectors, nz_ci, n_roots_tot, n_tot
+    type(ci_sector_t), intent(inout) :: sectors(n_sectors)
+    logical, intent(in) :: has_zeeman, do_hessian, do_zvec
+    real(8), intent(in) :: kw_bytes, kw_det
+
+    character(len=64) :: env_buf, lim_src, avail_src
+    character(len=16) :: solver_txt, sgb
+    integer :: isec, env_len, env_stat, ierr, krylov_thresh, m_max_1, m_max_z
+    integer(8) :: nmax_int, maxq
+    logical :: force_lapack, over, hard
+    real(8) :: lim_bytes, lim_det, avail, auto_budget, budget
+    real(8) :: sum_persist, max_diag, coupling, total, c_hess, c_kry, nz_hess, rr, qq, tt
+    real(8), allocatable :: persist(:), diag_b(:)
+
+    ! ---- solver ----
+    force_lapack = .false.
+    env_buf = ' '
+    call get_environment_variable('DIRAC_SADENSE_SOLVER', env_buf, env_len, env_stat)
+    if (env_stat == 0 .and. env_len >= 6) then
+       if (env_buf(1:6) == 'LAPACK' .or. env_buf(1:6) == 'lapack') force_lapack = .true.
+    end if
+    do isec = 1, n_sectors
+       sectors(isec)%lapack = force_lapack .or. (sectors(isec)%ndet > krmc_sadense_legacy_ndet)
+    end do
+
+    ! ---- limit: keyword, environment, automatic ----
+    lim_bytes = 0.0d0
+    lim_det   = 0.0d0
+    lim_src   = 'automatic'
+    if (kw_bytes > 0.0d0 .or. kw_det > 0.0d0) then
+       lim_bytes = kw_bytes
+       lim_det   = kw_det
+       lim_src   = 'keyword .SADENSE'
+    else
+       env_buf = ' '
+       call get_environment_variable('DIRAC_SADENSE', env_buf, env_len, env_stat)
+       if (env_stat == 0 .and. env_len >= 1) then
+          call krmc_sadense_parse(env_buf(1:env_len), lim_bytes, lim_det, ierr)
+          if (ierr /= 0) then
+             write(lupri, '(/A,A,A)') ' *** ERROR in KR-SA-GASSCF: cannot read DIRAC_SADENSE="', &
+                  env_buf(1:env_len), '"'
+             write(lupri, '(A)') '     Use "<number> GB" (memory budget, units B KB MB GB TB, powers of 1024), ' // &
+                  '"<number>" or "<number> DET" (largest number of determinants of a sector), or AUTO.'
+             call quit('KR-SA-GASSCF: invalid DIRAC_SADENSE')
+          end if
+          if (lim_bytes > 0.0d0 .or. lim_det > 0.0d0) lim_src = 'environment DIRAC_SADENSE'
+       end if
+    end if
+    avail = krmc_sadense_avail_bytes(avail_src)
+    if (avail >= 0.0d0) then
+       auto_budget = max(krmc_sadense_auto_fraction * avail, krmc_sadense_floor_bytes)
+    else
+       auto_budget = krmc_sadense_fallback_bytes
+    end if
+    if (lim_bytes > 0.0d0) then
+       budget = lim_bytes
+    else
+       budget = auto_budget
+    end if
+
+    ! ---- memory model ----
+    allocate(persist(n_sectors), diag_b(n_sectors))
+    maxq = 1
+    do isec = 1, n_sectors
+       persist(isec) = krmc_sadense_persist_bytes(sectors(isec)%ndet, nz_ci)
+       diag_b(isec)  = krmc_sadense_diag_bytes(sectors(isec)%ndet, nz_ci, sectors(isec)%lapack)
+       maxq = max(maxq, int(sectors(isec)%ndet, 8) * nz_ci)
+    end do
+    sum_persist = sum(persist)
+    max_diag    = maxval(diag_b)
+
+    coupling = 0.0d0
+    if ((do_hessian .or. do_zvec) .and. n_tot > 0) then
+       qq = dble(maxq)
+       rr = dble(n_roots_tot)
+       tt = dble(n_tot)
+       krylov_thresh = sa_krylov_thresh()
+       if (n_tot > krylov_thresh) then
+          ! Krylov solver: sig_v(maxq, m_max, roots), plus the copy of its section made for the Hessian
+          ! product, plus sig_z_krylov(maxq, roots, roots) in the Z-vector pass
+          m_max_1 = min(n_tot, 64)
+          m_max_z = min(n_tot, max(64, 18 * n_roots_tot))
+          c_kry = 0.0d0
+          if (do_hessian) c_kry = 2.0d0 * 8.0d0 * qq * dble(m_max_1) * rr
+          if (do_zvec) c_kry = max(c_kry, 2.0d0 * 8.0d0 * qq * dble(m_max_z) * rr + 8.0d0 * qq * rr * rr)
+          coupling = c_kry
+       else
+          ! explicit Hessian: sig_loc(maxq, n_tot, roots), copied to sig_ci_all for the Z-vector pass;
+          ! BLAS-3 resolvent of all columns of one root at a time (maxq x n_tot)
+          nz_hess = 1.0d0
+          if (do_zvec) nz_hess = 2.0d0
+          c_hess = nz_hess * 8.0d0 * qq * tt * rr + 8.0d0 * qq * tt
+          coupling = c_hess
+       end if
+    end if
+    total = sum_persist + max(max_diag, coupling)
+
+    ! ---- print the plan ----
+    write(lupri, '(/A)') '  * Dense CI sectors: every sector is diagonalized completely (all eigenpairs are kept)'
+    write(lupri, '(A,I0,A)') '    solver: Jacobi (real) / QDIAG (complex) up to ', krmc_sadense_legacy_ndet, &
+         ' determinants, LAPACK DSYEVD / ZHEEVD above (DIRAC_SADENSE_SOLVER=LAPACK: always)'
+    if (lim_det > 0.0d0) then
+       write(lupri, '(A,I0,A,A,A)') '    limit : ', nint(lim_det, 8), ' determinants per sector (', &
+            trim(lim_src), ')'
+    else if (lim_bytes > 0.0d0) then
+       write(lupri, '(A,A,A,A,A)') '    limit : ', trim(krmc_sadense_fmt_bytes(budget)), ' of memory (', &
+            trim(lim_src), ')'
+    else if (avail >= 0.0d0) then
+       write(lupri, '(A,A,A,A,A,A,A)') '    limit : ', trim(krmc_sadense_fmt_bytes(budget)), &
+            ' of memory (automatic: 70% of the ', trim(krmc_sadense_fmt_bytes(avail)), ' available [', &
+            trim(avail_src), '], at least 1 GiB)'
+    else
+       write(lupri, '(A,A,A)') '    limit : ', trim(krmc_sadense_fmt_bytes(budget)), &
+            ' of memory (automatic: the available memory of the node is unknown)'
+    end if
+    write(lupri, '(A)') '    sector      NDET  solver   eigenvectors    diagonalization workspace'
+    do isec = 1, n_sectors
+       if (sectors(isec)%lapack) then
+          solver_txt = 'LAPACK'
+       else if (nz_ci == 1) then
+          solver_txt = 'Jacobi'
+       else
+          solver_txt = 'QDIAG'
+       end if
+       write(lupri, '(4X,I6,I10,2X,A8,2X,A14,4X,A)') isec, sectors(isec)%ndet, trim(solver_txt), &
+            trim(krmc_sadense_fmt_bytes(persist(isec))), trim(krmc_sadense_fmt_bytes(diag_b(isec)))
+    end do
+    write(lupri, '(A,A,A,A,A,A,A,A)') '    memory: eigenvectors ', trim(krmc_sadense_fmt_bytes(sum_persist)), &
+         ' + max( diagonalization ', trim(krmc_sadense_fmt_bytes(max_diag)), ', orbital-CI coupling ', &
+         trim(krmc_sadense_fmt_bytes(coupling)), ' ) = ', trim(krmc_sadense_fmt_bytes(total))
+
+    ! ---- the limit of LAPACK with default integers (no budget can lift it), then the budget ----
+    nmax_int = krmc_sadense_lapack_ndet_max()
+    hard = .false.
+    do isec = 1, n_sectors
+       if (sectors(isec)%lapack .and. int(sectors(isec)%ndet, 8) > nmax_int) then
+          hard = .true.
+          write(lupri, '(/A,I0,A,I0,A)') ' *** ERROR in KR-SA-GASSCF: sector ', isec, ' has ', &
+               sectors(isec)%ndet, ' determinants.'
+          write(lupri, '(A,I0,A)') '     The LAPACK workspace of a complete diagonalization of more than ', nmax_int, &
+               ' determinants does not fit the default integer of this build (32-bit, LP64 LAPACK).'
+          write(lupri, '(A)') '     Use an ILP64 build of DIRAC and MKL, or reduce the GAS spaces or the active ' // &
+               'electrons/orbitals.'
+       end if
+    end do
+    if (hard) call quit('KR-SA-GASSCF: CI sector too large for the LAPACK integer range')
+
+    over = .false.
+    if (lim_det > 0.0d0) then
+       do isec = 1, n_sectors
+          if (dble(sectors(isec)%ndet) > lim_det) then
+             over = .true.
+             write(lupri, '(/A,I0,A,I0,A,I0,A,A,A)') ' *** ERROR in KR-SA-GASSCF: sector ', isec, ' has ', &
+                  sectors(isec)%ndet, ' determinants, more than the limit of ', nint(lim_det, 8), ' (', &
+                  trim(lim_src), ').'
+          end if
+       end do
+       if (over) then
+          write(lupri, '(A)') '     Raise the limit with .SADENSE under *KRMCSCF (a number of determinants, or a ' // &
+               'memory budget such as "16 GB"),'
+          write(lupri, '(A)') '     or with DIRAC_SADENSE in the environment; or reduce the GAS spaces or the ' // &
+               'number of active electrons/orbitals.'
+       end if
+    else if (total > budget .and. (lim_bytes > 0.0d0 .or. any(sectors(:)%lapack))) then
+       ! (with the automatic budget the sectors that were always accepted, up to 1500 determinants, are
+       ! never refused: nothing that ran before must stop because other jobs fill the node)
+       over = .true.
+       isec = maxloc(persist, 1)
+       write(sgb, '(I0)') int(total / 1024.0d0**3) + 1
+       write(lupri, '(/A)') ' *** ERROR in KR-SA-GASSCF: the dense CI sectors need more memory than allowed.'
+       write(lupri, '(A,I0,A,I0,A,A,A,A,A)') '     Largest sector ', isec, ': NDET = ', sectors(isec)%ndet, &
+            ', eigenvectors ', trim(krmc_sadense_fmt_bytes(persist(isec))), ', diagonalization workspace ', &
+            trim(krmc_sadense_fmt_bytes(diag_b(isec))), '.'
+       write(lupri, '(A,A,A,I0,A)') '     Needed in total (table above): ', trim(krmc_sadense_fmt_bytes(total)), &
+            ' = ', nint(total, 8), ' bytes.'
+       write(lupri, '(A,A,A,I0,A,A,A)') '     Budget: ', trim(krmc_sadense_fmt_bytes(budget)), ' = ', &
+            nint(budget, 8), ' bytes (', trim(lim_src), ').'
+       write(lupri, '(A)') '     Raise it with the keyword .SADENSE under *KRMCSCF (next line: "' // trim(sgb) // &
+            ' GB"), or with DIRAC_SADENSE="' // trim(sgb) // ' GB" in the environment (the node must have the memory);'
+       write(lupri, '(A)') '     or reduce the GAS spaces or the number of active electrons/orbitals.'
+    end if
+    if (over) then
+       if (has_zeeman) then
+          write(lupri, '(A)') '  * WARNING: with a magnetic field the limit is not enforced (it never was): ' // &
+               'the run continues.'
+       else
+          call quit('KR-SA-GASSCF: dense CI sectors exceed the memory budget')
+       end if
+    end if
+    if ((lim_det > 0.0d0 .or. (lim_bytes <= 0.0d0 .and. total > budget)) .and. avail >= 0.0d0 .and. &
+         total > avail .and. .not. over) then
+       write(lupri, '(A,A,A,A,A)') '  * WARNING: the dense CI needs ', trim(krmc_sadense_fmt_bytes(total)), &
+            ', more than the ', trim(krmc_sadense_fmt_bytes(avail)), ' available now.'
+    end if
+    deallocate(persist, diag_b)
+  end subroutine setup_dense_sectors
+
+  !----------------------------------------------------------------------------
   ! Solve GAS-CI across all sectors, returning state energies, CI vectors,
   ! state-specific active RDMs, and state-averaged active 1-RDM & 2-RDM.
   !----------------------------------------------------------------------------
@@ -779,8 +1102,9 @@ dvmolf_states, dvmolf_avg, pvmolf_avg, pvmolf_states, zeeman_act_re, zeeman_act_
     real(8), intent(inout) :: work(*)
     integer, intent(inout) :: kfree, lfree
 
-    integer :: nz_ci, isec, ndet, nrt, iret_ci, ierr, ir, k, l, off_im
-    real(8) :: dummy_r(2)
+    integer :: nz_ci, isec, ndet, nrt, ierr, ir, k, l, off_im
+    integer(8) :: tick0, tick1, tick_rate
+    real(8) :: dummy_r(2), hi_dummy(1)
     real(8), allocatable :: fcacm(:,:,:), muuuu(:), hmat(:), eig_all(:), vec_all(:,:)
     real(8), allocatable :: dv_tmp(:,:,:), pv_tmp(:,:,:,:,:)
 
@@ -807,7 +1131,10 @@ dvmolf_states, dvmolf_avg, pvmolf_avg, pvmolf_states, zeeman_act_re, zeeman_act_
        call dnz32m(h2ac, muuuu, 0)
     end if
 
-    ! 3. Diagonalize each symmetry sector
+    ! 3. Diagonalize each symmetry sector (completely: the exact CI coupling of the orbital Hessian
+    !    and the CI part of the relaxed densities need all eigenpairs). setup_dense_sectors has
+    !    checked once that every sector fits the memory budget and chose the solver: the original
+    !    Jacobi (real) / QDIAG (complex) routines for sectors of up to 1500 determinants, LAPACK above.
     do isec = 1, n_sectors
        ndet = sectors(isec)%ndet
        nrt  = sectors(isec)%nroots
@@ -815,12 +1142,14 @@ dvmolf_states, dvmolf_avg, pvmolf_avg, pvmolf_states, zeeman_act_re, zeeman_act_
 
        call gascip_setup(opt_ucibos, sectors(isec)%isym, 0)
 
-       if (ndet <= 1500 .or. has_zeeman) then
-          sectors(isec)%full_diag = .true.
-          if (.not. allocated(sectors(isec)%full_evals)) then
-             allocate(sectors(isec)%full_evals(ndet))
-             allocate(sectors(isec)%full_evecs(ndet * nz_ci, ndet))
-          end if
+       sectors(isec)%full_diag = .true.
+       if (.not. allocated(sectors(isec)%full_evals)) then
+          allocate(sectors(isec)%full_evals(ndet))
+          allocate(sectors(isec)%full_evecs(ndet * nz_ci, ndet))
+       end if
+       call system_clock(tick0, tick_rate)
+
+       if (.not. sectors(isec)%lapack) then
           allocate(hmat(ndet * ndet * max(2, nz_ci)))
           hmat = 0.0d0
           off_im = ndet * ndet + 1
@@ -847,21 +1176,38 @@ dvmolf_states, dvmolf_avg, pvmolf_avg, pvmolf_states, zeeman_act_re, zeeman_act_
              end do
              deallocate(vec_all)
           end if
-          sectors(isec)%full_evals = sectors(isec)%full_evals + ecore_out
-          do k = 1, nrt
-             sectors(isec)%evals(k) = sectors(isec)%full_evals(k)
-             sectors(isec)%cvecs(1:ndet*nz_ci, k) = sectors(isec)%full_evecs(1:ndet*nz_ci, k)
-          end do
           deallocate(hmat)
+       else if (nz_ci == 1) then
+          ! real symmetric Hamiltonian: GASCIP_MAKEH writes it into the eigenvector array, which
+          ! DSYEVD overwrites with the eigenvectors (no second matrix)
+          call gascip_makeh(.true., 1, ndet, sectors(isec)%idet, sectors(isec)%full_evecs(1, 1), &
+               hi_dummy(1), fcacm, muuuu)
+          call krmc_sadense_diag_real(ndet, sectors(isec)%full_evecs, sectors(isec)%full_evals, ierr)
+          if (ierr /= 0) call sa_dense_diag_failure(isec, ndet, nz_ci, ierr)
        else
-          sectors(isec)%full_diag = .false.
-          iret_ci = 0
-          call gascip_startvec(sectors(isec)%cvecs, ndet, nrt, sectors(isec)%idet, &
-               cmo, 1, 0, work(kfree), lfree)
-          call gascip_rcistd(nrt, 1.0d-10, max(60, maxcit), sectors(isec)%evals, &
-               sectors(isec)%cvecs, ndet, sectors(isec)%idet, cmo, 1.0d-12, 0, &
-               iret_ci, 1.0d-3, 0, work(kfree), lfree)
+          ! complex Hermitian Hamiltonian [HR | HI]; ZHEEVD works in the eigenvector array, the
+          ! Hamiltonian is released before its workspace is allocated
+          allocate(hmat(ndet * ndet * 2))
+          hmat = 0.0d0
+          off_im = ndet * ndet + 1
+          call gascip_makeh(.true., 1, ndet, sectors(isec)%idet, hmat(1), hmat(off_im), fcacm, muuuu)
+          if (has_zeeman .and. nz == 1) then
+             call add_imag_1e_ci_ham(ndet, sectors(isec)%idet, zeeman_act_im, hmat(off_im))
+          end if
+          call krmc_sadense_diag_complex(ndet, hmat, sectors(isec)%full_evals, sectors(isec)%full_evecs, ierr)
+          if (allocated(hmat)) deallocate(hmat)
+          if (ierr /= 0) call sa_dense_diag_failure(isec, ndet, nz_ci, ierr)
        end if
+
+       call system_clock(tick1)
+       sa_n_diag = sa_n_diag + 1
+       sa_t_diag = sa_t_diag + dble(tick1 - tick0) / dble(tick_rate)
+
+       sectors(isec)%full_evals = sectors(isec)%full_evals + ecore_out
+       do k = 1, nrt
+          sectors(isec)%evals(k) = sectors(isec)%full_evals(k)
+          sectors(isec)%cvecs(1:ndet*nz_ci, k) = sectors(isec)%full_evecs(1:ndet*nz_ci, k)
+       end do
     end do
 
     ! 4. Compute state-specific active 1-RDMs & 2-RDMs and ensemble averages
@@ -880,7 +1226,7 @@ dvmolf_states, dvmolf_avg, pvmolf_avg, pvmolf_states, zeeman_act_re, zeeman_act_
        call gascip_setup(opt_ucibos, sectors(isec)%isym, 0)
        dv_tmp = 0.0d0
        pv_tmp = 0.0d0
-       call gascip_rmakdm(.true., (weights(ir) > 0.0d0 .or. pga_export_2rdm), ndet, sectors(isec)%idet, &
+       call sa_rmakdm(.true., (weights(ir) > 0.0d0 .or. pga_export_2rdm), ndet, sectors(isec)%idet, &
             sectors(isec)%cvecs(:, l), sectors(isec)%cvecs(:, l), dv_tmp, pv_tmp, 0)
 
        dvmolf_states(:, :, :, ir) = dv_tmp
@@ -982,12 +1328,22 @@ dvmolf_states, dvmolf_avg, pvmolf_avg, pvmolf_states, zeeman_act_re, zeeman_act_
     real(8), intent(out) :: eta_out(sec%ndet * nz_ci)
 
     integer :: ndet, m, i
-    real(8) :: ej, ek, de, ov_re, ov_im, c_re, c_im
-    real(8), parameter :: deg_thr = 1.0d-7
+    real(8) :: ej, ek, de, ov_re, ov_im, c_re, c_im, t_res0
+    real(8), parameter :: deg_thr = sa_deg_thr
 
     ndet = sec%ndet
     eta_out = 0.0d0
     if (.not. sec%full_diag) return
+
+    t_res0 = sa_now()
+    if (sec%lapack) then
+       ! sectors that LAPACK diagonalized (large): the same sum with BLAS 3 on the whole eigenvector array
+       call krmc_sadense_resolvent(ndet, nz_ci, sec%full_evals, sec%full_evecs, root_idx_in_sec, sa_deg_thr, &
+            1, sig_in, ndet * nz_ci, eta_out, ndet * nz_ci)
+       sa_t_res = sa_t_res + (sa_now() - t_res0)
+       sa_n_res = sa_n_res + 1
+       return
+    end if
 
     ej = sec%full_evals(root_idx_in_sec)
     do m = 1, ndet
@@ -1014,6 +1370,8 @@ dvmolf_states, dvmolf_avg, pvmolf_avg, pvmolf_states, zeeman_act_re, zeeman_act_
           end do
        end if
     end do
+    sa_t_res = sa_t_res + (sa_now() - t_res0)
+    sa_n_res = sa_n_res + 1
   end subroutine solve_ci_resolvent_sector
 
   !----------------------------------------------------------------------------
@@ -1061,7 +1419,8 @@ dvmolf_states, dvmolf_avg, pvmolf_avg, pvmolf_states, zeeman_act_re, zeeman_act_
     real(8), allocatable :: bevec(:,:), bpvec(:,:), sevec(:,:), spvec(:,:)
     real(8), allocatable :: fx_buf(:), fqx_buf(:), h2acx_buf(:), goee_reord(:)
     real(8), allocatable :: fcacx(:), molffcx(:), muuuux(:)
-    real(8), allocatable :: sig_loc(:,:,:), eta_vec(:), e_col(:), z_col(:)
+    real(8), allocatable :: sig_loc(:,:,:), eta_vec(:), e_col(:), z_col(:), eta_all(:,:)
+    real(8) :: t_res0
     integer :: n_ee, n_ep, n_tot, b_start, b_end, nb, k, idx_col, lh2ac, lfx_unit
     integer :: ir, isec, l_rt, ndet, nz_ci, alpha, beta
     real(8) :: dot_val
@@ -1208,7 +1567,7 @@ dvmolf_states, dvmolf_avg, pvmolf_avg, pvmolf_states, zeeman_act_re, zeeman_act_
                 l_rt = root_loc(ir)
                 ndet = sectors(isec)%ndet
                 call gascip_setup(ucibos_in, sectors(isec)%isym, 0)
-                call gascip_svc(.false., dummy_r, sig_loc(1, idx_col, ir), ndet, &
+                call sa_svc(.false., dummy_r, sig_loc(1, idx_col, ir), ndet, &
                      sectors(isec)%idet, sectors(isec)%cvecs(:, l_rt), molffcx, muuuux, 0)
              end do
           end if
@@ -1300,7 +1659,7 @@ dvmolf_states, dvmolf_avg, pvmolf_avg, pvmolf_states, zeeman_act_re, zeeman_act_
                 l_rt = root_loc(ir)
                 ndet = sectors(isec)%ndet
                 call gascip_setup(ucibos_in, sectors(isec)%isym, 0)
-                call gascip_svc(.false., dummy_r, sig_loc(1, idx_col, ir), ndet, &
+                call sa_svc(.false., dummy_r, sig_loc(1, idx_col, ir), ndet, &
                      sectors(isec)%idet, sectors(isec)%cvecs(:, l_rt), molffcx, muuuux, 0)
              end do
           end if
@@ -1318,6 +1677,23 @@ dvmolf_states, dvmolf_avg, pvmolf_avg, pvmolf_states, zeeman_act_re, zeeman_act_
        l_rt = root_loc(ir)
        if (.not. sectors(isec)%full_diag) cycle
        ndet = sectors(isec)%ndet
+       if (sectors(isec)%lapack) then
+          ! all n_tot resolvents of this root with one BLAS-3 pair (sig_loc has leading dimension k)
+          allocate(eta_all(ndet * nz_ci, n_tot))
+          t_res0 = sa_now()
+          call krmc_sadense_resolvent(ndet, nz_ci, sectors(isec)%full_evals, sectors(isec)%full_evecs, &
+               l_rt, sa_deg_thr, n_tot, sig_loc(1, 1, ir), size(sig_loc, 1), eta_all, ndet * nz_ci)
+          sa_t_res = sa_t_res + (sa_now() - t_res0)
+          sa_n_res = sa_n_res + n_tot
+          do beta = 1, n_tot
+             do alpha = 1, n_tot
+                dot_val = dot_product(sig_loc(1:ndet*nz_ci, alpha, ir), eta_all(1:ndet*nz_ci, beta))
+                a_sa(alpha, beta) = a_sa(alpha, beta) + weights(ir) * dot_val
+             end do
+          end do
+          deallocate(eta_all)
+          cycle
+       end if
        allocate(eta_vec(ndet * nz_ci))
        do beta = 1, n_tot
           call solve_ci_resolvent_sector(sectors(isec), l_rt, nz_ci, &
@@ -1606,7 +1982,7 @@ dvmolf_states, dvmolf_avg, pvmolf_avg, pvmolf_states, zeeman_act_re, zeeman_act_
                    allocate(eta_vec(ndet * nz_ci))
                    eta_vec = 0.0d0
                    call gascip_setup(ucibos_in, sectors(isec)%isym, 0)
-                   call gascip_svc(.false., dummy_r, eta_vec, ndet, &
+                   call sa_svc(.false., dummy_r, eta_vec, ndet, &
                         sectors(isec)%idet, sectors(isec)%cvecs(:, l_rt), molffcx, muuuux, 0)
                    sig_b(1:ndet*nz_ci, idx_col, ir) = sig_b(1:ndet*nz_ci, idx_col, ir) + eta_vec
                    deallocate(eta_vec)
@@ -1687,7 +2063,7 @@ dvmolf_states, dvmolf_avg, pvmolf_avg, pvmolf_states, zeeman_act_re, zeeman_act_
                    allocate(eta_vec(ndet * nz_ci))
                    eta_vec = 0.0d0
                    call gascip_setup(ucibos_in, sectors(isec)%isym, 0)
-                   call gascip_svc(.false., dummy_r, eta_vec, ndet, &
+                   call sa_svc(.false., dummy_r, eta_vec, ndet, &
                         sectors(isec)%idet, sectors(isec)%cvecs(:, l_rt), molffcx, muuuux, 0)
                    sig_b(1:ndet*nz_ci, idx_col, ir) = sig_b(1:ndet*nz_ci, idx_col, ir) + eta_vec
                    deallocate(eta_vec)
@@ -1741,7 +2117,7 @@ dvmolf_states, dvmolf_avg, pvmolf_avg, pvmolf_states, zeeman_act_re, zeeman_act_
                 call gascip_setup(ucibos_in, sectors(isec)%isym, 0)
                 tdm1 = 0.0d0
                 tdm2 = 0.0d0
-                call gascip_rmakdm(.true., need_p2, ndet, sectors(isec)%idet, &
+                call sa_rmakdm(.true., need_p2, ndet, sectors(isec)%idet, &
                      sectors(isec)%cvecs(:, l_rt), delta_c, tdm1, tdm2, 0)
                 dvm_acc = dvm_acc + weights(ir) * tdm1
                 if (need_p2) pvm_acc = pvm_acc + weights(ir) * tdm2
@@ -2021,7 +2397,7 @@ dvmolf_states, dvmolf_avg, pvmolf_avg, pvmolf_states, zeeman_act_re, zeeman_act_
     real(8), allocatable :: dvmolf_states(:,:,:,:), dvmolf_avg(:,:,:), pvmolf_avg(:,:,:,:,:)
     real(8), allocatable :: pvmolf_states(:,:,:,:,:,:), h5_p2_re(:), h5_p2_im(:)
     integer :: i4_p, i4_q, i4_r, i4_s, off4, idx4, n_act4, env_len, env_stat
-    character(len=16) :: env_val
+    character(len=16) :: env_val, env_t2, env_t3
     real(8), allocatable :: fpv_scr(:), g_sa(:), g_state(:), kappa_step(:), cmo_trial(:), ukappa(:)
     real(8), allocatable :: kappa_rot(:)
     real(8), allocatable :: a_sa(:,:), a_eig(:), a_vecs(:,:), work_lap(:), rhs_proj(:)
@@ -2122,6 +2498,10 @@ dvmolf_states, dvmolf_avg, pvmolf_avg, pvmolf_states, zeeman_act_re, zeeman_act_
     call gascip_ireps(nz, nfsym, nrep_dg, repa_dg)
     max_str = min(2000000, max(4096, 2 ** min(20, nasht + 2)))
     max_det = min(4000000, max(16384, max_str * 4))
+    ! The determinant buffer must also hold the largest sector that the dense treatment can accept
+    ! (and, to report a sector that is too large with its size, every determinant of the active
+    ! space up to a generous cap), so it is never smaller than C(2*nact, nelec).
+    max_det = max(max_det, sa_det_bound(2 * nasht, naelec, 30000000))
 
     if (lkrmc_allsym .or. has_zeeman) then
        n_sectors   = 1
@@ -2165,15 +2545,9 @@ dvmolf_states, dvmolf_avg, pvmolf_avg, pvmolf_states, zeeman_act_re, zeeman_act_
           sectors(isec)%nroots = sectors(isec)%ndet
        end if
        ! Sectors are diagonalized in full (needed for the exact CI coupling of the Hessian and the CI
-       ! part of the relaxed densities). The iterative branch for larger sectors called GASCIP_STARTVEC
-       ! with a wrong argument list and stopped with a segmentation fault, so refuse such input.
-       if (sectors(isec)%ndet > 1500 .and. (.not. has_zeeman)) then
-          write(lupri, '(/A,I0,A,I0,A/A/A)') ' *** ERROR in KR-SA-GASSCF: sector ', isec, ' has ', &
-               sectors(isec)%ndet, ' determinants.', &
-               '     Sectors with more than 1500 determinants are not supported (no iterative CI in this', &
-               '     driver); reduce the GAS spaces or the number of active Kramers pairs.'
-          call quit('KR-SA-GASSCF: more than 1500 determinants in a CI sector')
-       end if
+       ! part of the relaxed densities); setup_dense_sectors below refuses sectors that do not fit
+       ! the memory budget. (There is no iterative CI in this driver: the former branch for larger
+       ! sectors called GASCIP_STARTVEC with a wrong argument list and stopped with a segmentation fault.)
        allocate(sectors(isec)%idet(2, sectors(isec)%ndet))
        sectors(isec)%idet = idet_tmp(:, 1:sectors(isec)%ndet)
        allocate(sectors(isec)%cvecs(sectors(isec)%ndet * nz_ci, sectors(isec)%nroots))
@@ -2215,6 +2589,10 @@ dvmolf_states, dvmolf_avg, pvmolf_avg, pvmolf_states, zeeman_act_re, zeeman_act_
             ', NROOTS = ', sectors(isec)%nroots
     end do
     write(lupri, '(A,I6)') '  * Non-redundant quaternion orbital rotations (e-e + e-p): ', nzxoptq
+
+    ! solver and memory plan of the dense CI sectors; stops the run if they do not fit the budget
+    call setup_dense_sectors(n_sectors, sectors, nz_ci, n_roots_tot, nzxoptq, has_zeeman, &
+         max(0, mopt_mxmacro) > 0, lkrmc_dozvec, dkrmc_sadense_bytes, dkrmc_sadense_det)
 
     pga_export_2rdm = (pga_aim_requested() .and. nasht <= 20)
     env_val = ' '
@@ -2394,7 +2772,21 @@ dvmolf_states, dvmolf_avg, pvmolf_avg, pvmolf_states, zeeman_act_re, zeeman_act_
        ! matrices and the orbital gradient) must agree; if they do not, the gradient is not the
        ! gradient of the CI energy and further steps are meaningless.
        edm_thr = max(1.0d-8, 1.0d-12 * dabs(e_sa_ci))
+       ! DIRAC_SA_EDM_TOL (hartree): allow a larger difference (default: the value above)
+       env_val = ' '
+       call get_environment_variable('DIRAC_SA_EDM_TOL', env_val, env_len, env_stat)
+       if (env_stat == 0 .and. env_len >= 1) then
+          read(env_val, *, iostat=ios_env) val_re
+          if (ios_env == 0 .and. val_re > edm_thr) edm_thr = val_re
+       end if
        if (dabs(e_ci_dm) > edm_thr) then
+          ! where the difference sits: the inactive energy of the CI step (RGETFC, inactive density only)
+          ! against that of RFCKMAT (inactive and active densities), or the active energy
+          write(lupri, '(A,ES12.4,A,ES12.4)') '  [KR-SA-GASSCF] E_CI - E_DM: inactive energy part ', &
+               (ecore_cur - potnuc - e_lvcorr_mc) - emcmy, ', active energy part ', &
+               e_ci_dm - ((ecore_cur - potnuc - e_lvcorr_mc) - emcmy)
+          write(lupri, '(A,ES9.2,A)') '  [KR-SA-GASSCF] The run stops because the difference exceeds ', edm_thr, &
+               ' hartree; DIRAC_SA_EDM_TOL=<hartree> in the environment raises that limit.'
           conv_status = 3
           exit
        end if
@@ -2612,6 +3004,18 @@ dvmolf_states, dvmolf_avg, pvmolf_avg, pvmolf_states, zeeman_act_re, zeeman_act_
        write(lupri, '(A,I3,A,I3,A,F10.6,A,F22.14)') &
             '    Root ', ir, ' (sym=', root_irrep(ir), ', w=', weights(ir), ') : E = ', e_states(ir)
     end do
+    if (sa_n_diag > 0) then
+       write(env_val, '(F12.1)') sa_t_diag
+       write(lupri, '(A,I0,A,A,A,A)') '  Dense CI: ', sa_n_diag, ' complete sector diagonalizations in ', &
+            trim(adjustl(env_val)), ' s wall time; peak resident memory of the process: ', &
+            trim(krmc_sadense_fmt_bytes(krmc_sadense_peak_rss_bytes()))
+       write(env_val, '(F12.1)') sa_t_svc
+       write(env_t2, '(F12.1)') sa_t_rdm
+       write(env_t3, '(F12.1)') sa_t_res
+       write(lupri, '(A,I0,A,A,A,I0,A,A,A,I0,A,A,A)') '  CI kernels: ', sa_n_svc, ' sigma vectors ', &
+            trim(adjustl(env_val)), ' s, ', sa_n_rdm, ' density matrices ', trim(adjustl(env_t2)), ' s, ', &
+            sa_n_res, ' resolvents ', trim(adjustl(env_t3)), ' s'
+    end if
     write(lupri, '(A)')  '  -------------------------------------------------------------------------'
 
     !==========================================================================
@@ -2718,7 +3122,7 @@ dvmolf_states, dvmolf_avg, pvmolf_avg, pvmolf_states, zeeman_act_re, zeeman_act_
           l_rt = root_loc(ir)
           call gascip_setup(opt_ucibos, sectors(isec)%isym, 0)
           pvmolf_avg = 0.0d0
-          call gascip_rmakdm(.true., .true., sectors(isec)%ndet, sectors(isec)%idet, &
+          call sa_rmakdm(.true., .true., sectors(isec)%ndet, sectors(isec)%idet, &
                sectors(isec)%cvecs(:, l_rt), sectors(isec)%cvecs(:, l_rt), &
                dvmolf_states(:, :, :, ir), pvmolf_avg, 0)
           call molf_dens_to_quat(.true., dvmolf_states(:, :, :, ir), dv)
@@ -2817,7 +3221,7 @@ dvmolf_states, dvmolf_avg, pvmolf_avg, pvmolf_states, zeeman_act_re, zeeman_act_
 
              call gascip_setup(opt_ucibos, sectors(isec)%isym, 0)
              tdm_act = 0.0d0
-             call gascip_rmakdm(.true., .false., sectors(isec)%ndet, sectors(isec)%idet, &
+             call sa_rmakdm(.true., .false., sectors(isec)%ndet, sectors(isec)%idet, &
                   lambda_ij, sectors(isec)%cvecs(:, l_rt), tdm_act, pvmolf_avg, 0)
              d_cir_act(:, :, 1) = d_cir_act(:, :, 1) + weights(k) * (tdm_act(:, :, 1) + transpose(tdm_act(:, :, 1)))
              if (nz_ci >= 2 .or. nz >= 2) then
@@ -2883,7 +3287,7 @@ dvmolf_states, dvmolf_avg, pvmolf_avg, pvmolf_states, zeeman_act_re, zeeman_act_
           isec = root_sec(ir)
           call gascip_setup(opt_ucibos, sectors(isec)%isym, 0)
           tdm_act = 0.0d0
-          call gascip_rmakdm(.true., .false., sectors(isec)%ndet, sectors(isec)%idet, &
+          call sa_rmakdm(.true., .false., sectors(isec)%ndet, sectors(isec)%idet, &
                sectors(isec)%cvecs(:, root_loc(ir)), sectors(isec)%cvecs(:, root_loc(k)), &
                tdm_act, pvmolf_avg, 0)
           do v = 1, n_act_sp
