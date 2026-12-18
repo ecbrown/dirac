@@ -2037,6 +2037,50 @@ def convert_dirac_to_expanded_wfx(
                         d_a = np.linalg.norm(h5_coords - nuc_coords[idx_a], axis=1)
                         nuc_gnuexp[idx_a] = h5_gnuexp[int(np.argmin(d_a))]
 
+        # Native SCF operator description and complete ERGCAL energy-term record (dirscf.F
+        # scf_two_electron_operator_to_checkpoint). Per-atom small-component charges follow
+        # /input/molecule order; map them onto the WFX atom order like the Gaussian exponents.
+        scf_g = "result/wavefunctions/scf/"
+        op_classes = None
+        if scf_g + "two_electron_integral_classes" in f:
+            op_classes = [int(v) for v in np.asarray(f[scf_g + "two_electron_integral_classes"][...]).reshape(-1)[:4]]
+        op_ss_model = None
+        if scf_g + "small_small_model" in f:
+            raw = np.asarray(f[scf_g + "small_small_model"][...]).reshape(-1)[0]
+            op_ss_model = (raw.decode("utf-8", errors="replace") if isinstance(raw, (bytes, np.bytes_)) else str(raw)).strip()
+        op_sc_charges = None
+        if scf_g + "small_component_atomic_charges" in f:
+            h5_q = np.asarray(f[scf_g + "small_component_atomic_charges"][...], dtype=np.float64).reshape(-1)
+            if len(h5_q) == n_nuc and geometry_source == "checkpoint_input_geometry":
+                op_sc_charges = h5_q.copy()
+            elif "input/molecule/geometry" in f:
+                h5_coords = np.asarray(f["input/molecule/geometry"][:], dtype=np.float64).reshape(-1, 3) / xtang
+                if len(h5_coords) == len(h5_q):
+                    op_sc_charges = np.array([h5_q[int(np.argmin(np.linalg.norm(h5_coords - nuc_coords[a], axis=1)))]
+                                              for a in range(n_nuc)], dtype=np.float64)
+        native_energy_terms = None
+        if scf_g + "energy_terms" in f and scf_g + "energy_terms_order" in f:
+            raw = np.asarray(f[scf_g + "energy_terms_order"][...]).reshape(-1)[0]
+            order = (raw.decode("utf-8", errors="replace") if isinstance(raw, (bytes, np.bytes_)) else str(raw)).strip()
+            names_part, _, identity = order.partition(";")
+            vals = np.asarray(f[scf_g + "energy_terms"][...], dtype=np.float64).reshape(-1)
+            names = [t.strip() for t in names_part.split(",") if t.strip()]
+            if len(names) == len(vals):
+                native_energy_terms = {"identity": identity.strip(), "terms": list(zip(names, vals.tolist()))}
+        # The descriptor is written after the first SCF only (dirscf.F), while ERGCAL records every
+        # SCF. Keep the operator description and manifest only when they describe the SCF whose
+        # energy the checkpoint reports; otherwise the consumer must treat the operator as unknown.
+        if native_energy_terms is not None or op_classes is not None:
+            ckpt_e = None
+            if scf_g + "energy" in f:
+                ckpt_e = float(np.asarray(f[scf_g + "energy"][...], dtype=np.float64).reshape(-1)[0])
+            man_total = dict(native_energy_terms["terms"]).get("total") if native_energy_terms else None
+            if ckpt_e is None or man_total is None or ckpt_e == 0.0 or abs(man_total - ckpt_e) > 1e-8 * max(1.0, abs(ckpt_e)):
+                native_energy_terms = None
+                op_classes = None
+                op_ss_model = None
+                op_sc_charges = None
+
         # Geometry optimization leaves input/molecule/geometry at the initial geometry while
         # updating the AO basis and orbitals. Use the final printed atom order to align the basis.
         sh_centers = np.asarray(f[f"{grp_l_path}/center"][:], dtype=np.float64).reshape(-1, 3)
@@ -3134,10 +3178,39 @@ def convert_dirac_to_expanded_wfx(
     # -----------------------------------------------------------------------
     # Section 2.12: <Relativistic 4c and X2C Spinor Blocks>
     # -----------------------------------------------------------------------
+    if native_energy_terms is not None:
+        # Complete native SCF energy decomposition (DIRAC ERGCAL). It describes the SCF state;
+        # a consumer may use it for another exported state only if that state's energy equals
+        # the 'total' term.
+        w("<AIM Native Energy Terms>")
+        w(" STATE SCF")
+        w(f" IDENTITY {native_energy_terms['identity']}")
+        for t_name, t_val in native_energy_terms["terms"]:
+            w(f" {t_name} {t_val:24.16E}")
+        w("</AIM Native Energy Terms>")
     w("<Relativistic 4c and X2C Spinor Blocks>")
     w("<Relativistic Hamiltonian>")
     w(f" {ham_str}  {c_au:22.15E}")
     w("</Relativistic Hamiltonian>")
+    if op_classes is not None:
+        w("<AIM Two-Electron Integral Classes>")
+        w(" " + " ".join(str(v) for v in op_classes))
+        w("</AIM Two-Electron Integral Classes>")
+    if op_ss_model is not None:
+        w("<AIM Small-Small Model>")
+        w(f" {op_ss_model}")
+        w("</AIM Small-Small Model>")
+        if op_ss_model != "NONE" and native_energy_terms is not None:
+            ss_e = dict(native_energy_terms["terms"]).get("small_small_model")
+            if ss_e is not None:
+                w("<AIM Small-Small Model Energy Hartree>")
+                w(f" {ss_e:24.16E}")
+                w("</AIM Small-Small Model Energy Hartree>")
+    if op_sc_charges is not None:
+        w("<AIM Small Component Atomic Charges>")
+        for chunk_i in range(0, len(op_sc_charges), 5):
+            w(" " + " ".join(f"{val:23.15E}" for val in op_sc_charges[chunk_i : chunk_i + 5]))
+        w("</AIM Small Component Atomic Charges>")
     if nuc_gnuexp is not None:
         is_gauss_nuc = bool(np.any(nuc_gnuexp > 0.0))
         w("<Nuclear Charge Distribution>")
@@ -5919,6 +5992,37 @@ def write_aimh5_from_wfx(
         if has_rel:
             _put_h5_str_scalar(g_sys, "relativistic_hamiltonian", ham_str)
             _put_h5_str_scalar(g_sys, "kramers_symmetry_mode", kramers_mode)
+            if "AIM Two-Electron Integral Classes" in rel_map:
+                cls = np.fromstring(rel_map["AIM Two-Electron Integral Classes"], sep=" ", dtype=np.int32)
+                if cls.size == 4:
+                    g_sys.create_dataset("two_electron_integral_classes", data=cls)
+            if "AIM Small-Small Model" in rel_map:
+                _put_h5_str_scalar(g_sys, "small_small_model", rel_map["AIM Small-Small Model"].strip())
+            if "AIM Small-Small Model Energy Hartree" in rel_map:
+                g_sys.create_dataset("small_small_model_energy_hartree",
+                                     data=np.float64(float(rel_map["AIM Small-Small Model Energy Hartree"].split()[0])))
+            if "AIM Small Component Atomic Charges" in rel_map:
+                q_sc = np.fromstring(rel_map["AIM Small Component Atomic Charges"], sep=" ", dtype=np.float64)
+                if q_sc.size == n_nuc:
+                    g_sys.create_dataset("small_component_atomic_charges", data=q_sc)
+        if "AIM Native Energy Terms" in block_map:
+            net_state, net_identity, net_names, net_vals = "", "", [], []
+            for ln in block_map["AIM Native Energy Terms"].splitlines():
+                parts = ln.split(None, 1)
+                if len(parts) < 2:
+                    continue
+                if parts[0] == "STATE":
+                    net_state = parts[1].strip()
+                elif parts[0] == "IDENTITY":
+                    net_identity = parts[1].strip()
+                else:
+                    net_names.append(parts[0])
+                    net_vals.append(float(parts[1].split()[0]))
+            g_net = g_sys.create_group("native_energy_terms")
+            _put_h5_str_scalar(g_net, "state", net_state)
+            _put_h5_str_scalar(g_net, "identity", net_identity)
+            g_net.create_dataset("names", data=np.array([n.encode() for n in net_names], dtype="S32"))
+            g_net.create_dataset("values_hartree", data=np.asarray(net_vals, dtype=np.float64))
         if pga_ver:
             _put_h5_str_scalar(g_sys, "pga_extended_wfx_version", pga_ver)
         if aim_ver:

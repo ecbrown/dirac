@@ -795,6 +795,131 @@ contains
     ivec(2) = ivec(2) + nvec(2)
   end subroutine merge_fermion_class
 
+  !> Native two-electron operator of the converged SCF: the integral classes kept (LL, SL, SS,
+  !> Gaunt) and the model that replaces dropped SS integrals. DIRAC's default 4c Hamiltonian
+  !> neglects (SS|SS) and adds LVCORR, the classical repulsion of small-component atomic charges
+  !> (dirset.F LVCORR/LVCORR_1); a WFX/AIM-H5 consumer needs this to evaluate the same operator
+  !> as the native energy. Classes are -1 when unknown; charges are filled only for the
+  !> tabulated LVCORR model (Mulliken charges need the SCF density and are not reproduced here).
+  subroutine pga_two_electron_operator(n_all, iunique_to_all, classes, ss_model, has_energy, &
+                                       ss_energy, has_charges, sc_charges)
+#include "priunit.h"
+#include "mxcent.h"
+#include "maxorb.h"
+#include "maxaqn.h"
+#include "dcbgen.h"
+#include "dcbham.h"
+#include "dcbdhf.h"
+#include "nuclei.h"
+#include "frame.h"
+    integer, intent(in) :: n_all
+    integer, intent(in) :: iunique_to_all(2, nucind)
+    integer, intent(out) :: classes(4)
+    character(len=*), intent(out) :: ss_model
+    logical, intent(out) :: has_energy, has_charges
+    real(8), intent(out) :: ss_energy, sc_charges(n_all)
+    integer :: iflag, icent, j
+    logical :: lvcon
+    real(8), allocatable :: scq_unique(:)
+
+    ! INTFLG holds the integral classes of the last SCF iteration; INTDEF is the requested
+    ! set when no SCF ran in this job.
+    iflag = intflg
+    if (iflag <= 0) iflag = intdef
+    if (iflag > 0) then
+       classes(1) = iand(iflag, 1)
+       classes(2) = iand(iflag, 2) / 2
+       classes(3) = iand(iflag, 4) / 4
+       classes(4) = iand(iflag, 8) / 8
+    else
+       classes = -1
+    end if
+    ! Same predicate as the SCF energy (dirscf.F ERGCAL).
+    lvcon = dolvc .and. ((iflag == 3 .or. iflag == 11) .or. (onecap .and. intv1c == 2))
+    if (.not. lvcon) then
+       ss_model = 'NONE'
+    else if (onecap) then
+       ss_model = 'ONECAP'
+    else if (lvnew) then
+       ss_model = 'LVCORR_MULLIKEN'
+    else
+       ss_model = 'LVCORR_TABULATED'
+    end if
+    has_energy = lvcon
+    ss_energy = 0.0d0
+    if (lvcon) ss_energy = corrlv
+    has_charges = trim(ss_model) == 'LVCORR_TABULATED'
+    sc_charges = 0.0d0
+    if (has_charges) then
+       ! Tabulated GRASP small-component charges per symmetry-unique centre (dirset.F SCDENS_2),
+       ! expanded to every symmetry-dependent centre in WFX atom order.
+       allocate(scq_unique(nucind))
+       scq_unique = 0.0d0
+       call scdens_2(scq_unique, 1, nucind, 0)
+       do icent = 1, nucind
+          do j = iunique_to_all(1, icent), iunique_to_all(2, icent)
+             sc_charges(j) = scq_unique(icent)
+          end do
+       end do
+       deallocate(scq_unique)
+    end if
+  end subroutine pga_two_electron_operator
+
+  !> Complete native SCF energy decomposition recorded by ERGCAL (module scf_energy_manifest).
+  !> It describes the SCF state; written only when the manifest total equals the SCF energy
+  !> the exporter reports, so it never describes a different SCF.
+  subroutine pga_write_native_energy_terms(lu, scf_total)
+    use scf_energy_manifest, only: scf_manifest_get, scf_manifest_n_terms, scf_manifest_names
+    integer, intent(in) :: lu
+    real(8), intent(in) :: scf_total
+    real(8) :: vals(scf_manifest_n_terms)
+    integer :: i
+    if (.not. scf_manifest_get(vals)) return
+    if (abs(vals(1) - scf_total) > 1.0d-8 * max(1.0d0, abs(scf_total))) return
+    write(lu, '(A)') '<AIM Native Energy Terms>'
+    write(lu, '(A)') ' STATE SCF'
+    write(lu, '(A)') ' IDENTITY total = nuclear_repulsion + one_electron + two_electron' // &
+         ' + exchange_correlation - fde_embedding_shift + solvent + pcm + pe_total' // &
+         ' - pe_electronic/2 + small_small_model'
+    do i = 1, scf_manifest_n_terms
+       write(lu, '(1X,A,1X,ES24.16)') trim(scf_manifest_names(i)), vals(i)
+    end do
+    write(lu, '(A)') '</AIM Native Energy Terms>'
+  end subroutine pga_write_native_energy_terms
+
+  subroutine pga_write_two_electron_operator(lu, n_all, iunique_to_all)
+#include "mxcent.h"
+#include "nuclei.h"
+    integer, intent(in) :: lu, n_all
+    integer, intent(in) :: iunique_to_all(2, nucind)
+    integer :: classes(4)
+    character(len=24) :: ss_model
+    logical :: has_energy, has_charges
+    real(8) :: ss_energy
+    real(8), allocatable :: sc_charges(:)
+
+    allocate(sc_charges(n_all))
+    call pga_two_electron_operator(n_all, iunique_to_all, classes, ss_model, has_energy, &
+                                   ss_energy, has_charges, sc_charges)
+    write(lu, '(A)') '<AIM Two-Electron Integral Classes>'
+    write(lu, '(4(1X,I0))') classes
+    write(lu, '(A)') '</AIM Two-Electron Integral Classes>'
+    write(lu, '(A)') '<AIM Small-Small Model>'
+    write(lu, '(1X,A)') trim(ss_model)
+    write(lu, '(A)') '</AIM Small-Small Model>'
+    if (has_energy) then
+       write(lu, '(A)') '<AIM Small-Small Model Energy Hartree>'
+       write(lu, '(1X,ES24.16)') ss_energy
+       write(lu, '(A)') '</AIM Small-Small Model Energy Hartree>'
+    end if
+    if (has_charges) then
+       write(lu, '(A)') '<AIM Small Component Atomic Charges>'
+       call write_real_block_5(lu, sc_charges, n_all)
+       write(lu, '(A)') '</AIM Small Component Atomic Charges>'
+    end if
+    deallocate(sc_charges)
+  end subroutine pga_write_two_electron_operator
+
   subroutine get_all_nuc_bohr(iunique_to_all, all_coord, all_charge, all_names, all_atomic_number, all_gnuexp)
 #include "mxcent.h"
 #include "maxorb.h"
@@ -3768,10 +3893,12 @@ contains
     end if
     deallocate(rdm_flat)
 
+    call pga_write_native_energy_terms(lu, toterg)
     write(lu, '(A)') '<Relativistic 4c and X2C Spinor Blocks>'
     write(lu, '(A)') '<Relativistic Hamiltonian>'
     write(lu, '(1X,A,1X,ES23.15)') trim(ham_str), cval
     write(lu, '(A)') '</Relativistic Hamiltonian>'
+    call pga_write_two_electron_operator(lu, nucdep, iunique_to_all)
     write(lu, '(A)') '<Nuclear Charge Distribution>'
     if (gaunuc) then
        write(lu, '(A)') ' GAUSSIAN'
@@ -4101,6 +4228,38 @@ contains
        call h5_put_i0(g_sys, 'is_spin_free', merge(1, 0, spinfr .or. levyle .or. nonrel))
        call h5_put_r0(g_sys, 'c_au', cval)
        call h5_put_s0(g_sys, 'relativistic_hamiltonian', trim(ham_str))
+       block
+          integer :: op_classes(4)
+          character(len=24) :: op_ss_model
+          logical :: op_has_e, op_has_q
+          real(8) :: op_e
+          real(8), allocatable :: op_q(:)
+          allocate(op_q(nucdep))
+          call pga_two_electron_operator(nucdep, iunique_to_all, op_classes, op_ss_model, &
+                                         op_has_e, op_e, op_has_q, op_q)
+          call h5_put_i1(g_sys, 'two_electron_integral_classes', 4, op_classes)
+          call h5_put_s0(g_sys, 'small_small_model', trim(op_ss_model))
+          if (op_has_e) call h5_put_r0(g_sys, 'small_small_model_energy_hartree', op_e)
+          if (op_has_q) call h5_put_r1(g_sys, 'small_component_atomic_charges', nucdep, op_q)
+          deallocate(op_q)
+       end block
+       block
+          use scf_energy_manifest, only: scf_manifest_get, scf_manifest_n_terms, scf_manifest_names
+          real(8) :: man_vals(scf_manifest_n_terms)
+          integer(int64) :: g_net
+          if (scf_manifest_get(man_vals)) then
+             if (abs(man_vals(1) - toterg) <= 1.0d-8 * max(1.0d0, abs(toterg))) then
+                g_net = mh5_create_group(g_sys, 'native_energy_terms')
+                call h5_put_s0(g_net, 'state', 'SCF')
+                call h5_put_s0(g_net, 'identity', 'total = nuclear_repulsion + one_electron' // &
+                     ' + two_electron + exchange_correlation - fde_embedding_shift + solvent' // &
+                     ' + pcm + pe_total - pe_electronic/2 + small_small_model')
+                call h5_put_s1(g_net, 'names', scf_manifest_n_terms, len(scf_manifest_names(1)), scf_manifest_names)
+                call h5_put_r1(g_net, 'values_hartree', scf_manifest_n_terms, man_vals)
+                call mh5_close_group(g_net)
+             end if
+          end if
+       end block
        call h5_put_s0(g_sys, 'kramers_symmetry_mode', &
             merge('KU', 'KR', maxval(dabs(bfield)) > 1.0d-14 .or. (sagas_act .and. ens%ku_mode == 1)))
        call h5_put_s0(g_sys, 'aim_extended_wfx_version', 'AIM-WFX-3.0  DIRAC')

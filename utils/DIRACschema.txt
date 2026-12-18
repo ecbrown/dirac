@@ -139,6 +139,11 @@ mobasis_id       integer   single    optional    # pointer to the explicit defin
 
 *scf
 hamiltonian      string    single    optional    # Hamiltonian used to produce final SCF wave function. Omitted implies Dirac-Coulomb (old "LVCORR")
+two_electron_integral_classes integer array optional # LL SL SS GT integral-class flags (0/1) of the final SCF iteration; -1 when unknown
+small_small_model string   single    optional    # model replacing dropped SS integrals: NONE, LVCORR_TABULATED, LVCORR_MULLIKEN or ONECAP
+small_component_atomic_charges real array optional # tabulated LVCORR small-component charge per atom, /input/molecule atom order
+energy_terms     real      array     optional    # final ERGCAL energy terms (hartree) in energy_terms_order; they sum to energy as documented there
+energy_terms_order string  single    optional    # comma-separated names of energy_terms and the identity they satisfy
 xc_functional    string    single    optional    # for DFT the XC-functional description. Omitted implies Hartree-Fock
 energy           real      single    required    # energy of the SCF wave function
 mobasis          composite single    required    # molecular orbitals obtained in this calculation
