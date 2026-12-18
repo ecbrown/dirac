@@ -6142,9 +6142,12 @@ int32_t aim_ode3_advance(
             }
         }
 
+        const double u_dot = (step_rc == AIM_OK)
+            ? (end_u[0] * u_io[0] + end_u[1] * u_io[1] + end_u[2] * u_io[2])
+            : -1.0;
         const int can_accept = (step_rc == AIM_OK) && mono_ok &&
                                ((err_norm <= 1.0 && (ctrl->du_lim <= 0.0 || du <= ctrl->du_lim)) ||
-                                (ctrl->accept_at_h_min && h <= 1.5 * ctrl->h_min));
+                                (ctrl->accept_at_h_min && h <= 1.5 * ctrl->h_min && u_dot > 0.0));
         if (can_accept) {
             x_io[0] = fine[0]; x_io[1] = fine[1]; x_io[2] = fine[2];
             if (val_io) *val_io = end_val;
@@ -20609,6 +20612,7 @@ typedef struct aim_flow_becke_job {
     const double *pts_w;
     size_t n_pts;
     double cutoff;
+    double rho_floor;
     int32_t check_flux;
     int32_t emit_samples;
     aim_flow_sample_sink_fn sample_sink;
@@ -20768,14 +20772,14 @@ static int32_t aim_flow_becke_classify_point(
             (it < 2) ? 2.5e-4 : 7.5e-4,
             1.0,
             (it < 2) ? 0.55 : 0.85,
-            1e-5,
-            fmax(1e-5, fmin(1.25, 0.45 * dist_near)),
+            1e-6,
+            fmax(1e-6, fmin(1.25, 0.45 * dist_near)),
             0.0,
             1e-12,
             8.0,
             5,
             2,
-            4,
+            0,
             1,
             1
         };
@@ -20784,13 +20788,19 @@ static int32_t aim_flow_becke_classify_point(
             &h_cur, &explicit_rejections, &rodas_steps_left, &rodas_count, &steps, NULL, NULL);
         if (rc != AIM_OK) {
             const double b_lim = fmin(2.0 * job->basins[best_a].beta_radius, 0.95);
-            if (gn_cur <= 1e-6 || min_d2 <= b_lim * b_lim) basin = best_a;
+            if (gn_cur <= 5e-5 || min_d2 <= b_lim * b_lim ||
+                (job->rho_floor > 0.0 && r_cur <= job->rho_floor)) {
+                basin = best_a;
+            }
             break;
         }
     }
     if (basin < 0) {
         const double b_lim = fmin(2.0 * job->basins[best_a].beta_radius, 0.95);
-        if (min_d2 <= b_lim * b_lim) basin = best_a;
+        if (gn_cur <= 5e-5 || min_d2 <= b_lim * b_lim ||
+            (job->rho_floor > 0.0 && r_cur <= job->rho_floor)) {
+            basin = best_a;
+        }
     }
     *steps_out = steps;
     return basin;
@@ -21560,7 +21570,7 @@ static int32_t aim_flow_run_becke_rays(
     int32_t n_mc, const double *mc_xyz, const double *rab, const double *aij,
     const aim_flow_becke_sym_plan *sym_plan,
     int32_t has_micro, int32_t n_panels, int32_t ang_deg, int32_t rotate,
-    double cutoff, int32_t check_flux,
+    double cutoff, double rho_floor, int32_t check_flux,
     aim_flow_sample_sink_fn sample_sink, void *sample_user,
     int32_t n_threads,
     double *val_out, int64_t *pts_out, int64_t *steps_out, int64_t *failed_out,
@@ -21613,6 +21623,7 @@ static int32_t aim_flow_run_becke_rays(
     rjob.base.trap_radius = trap_radius;
     rjob.base.cap_radius = cap_radius;
     rjob.base.cutoff = cutoff;
+    rjob.base.rho_floor = rho_floor;
     rjob.base.check_flux = check_flux;
     rjob.base.emit_samples = (sample_sink != NULL) ? 1 : 0;
     rjob.base.sample_sink = sample_sink;
@@ -21819,7 +21830,7 @@ static int32_t aim_flow_integrate_superbasins_becke(
     aim_ctx *ctx, const aim_wfn *wfn, const aim_density_source *source,
     const aim_basin_flow_options *options, int32_t n_attractors,
     aim_basin_flow_result *basins_out,
-    const aim_cp *cps, int32_t n_cps,
+    const aim_cp *cps, int32_t n_cps, double rho_floor,
     const aim_sym_group *sym_grp_opt,
     aim_flow_sample_sink_fn sample_sink, void *sample_user, double scale_factor)
 {
@@ -22038,6 +22049,7 @@ static int32_t aim_flow_integrate_superbasins_becke(
     }
 
     const int32_t has_kinetic = !source || (ctx && ctx->kinetic_eval);
+    const double eff_rho_floor = (isfinite(rho_floor) && rho_floor > 0.0) ? rho_floor : 1e-5;
     const double angular_scale = sqrt(scale_factor);
     int32_t build_rc = AIM_OK;
     aim_flow_becke_sym_plan sym_plan;
@@ -22117,6 +22129,7 @@ static int32_t aim_flow_integrate_superbasins_becke(
             job.pts_rep_idx = pts_rep;
             job.n_pts = n_pts;
             job.cutoff = options->density_cutoff;
+            job.rho_floor = eff_rho_floor;
             job.check_flux = 0;
             job.emit_samples = (lvl == 1 && sample_sink != NULL) ? 1 : 0;
             job.sample_sink = sample_sink;
@@ -22207,20 +22220,20 @@ static int32_t aim_flow_integrate_superbasins_becke(
             build_rc = aim_flow_run_becke_rays(
                 ctx, wfn, source, n_attractors, basins_out, trap_center_xyz, trap_radius, cap_radius,
                 n_mc, mc_xyz, rab, aij, &sym_plan, has_micro, coarse_pan, 2 * coarse_th, 0,
-                options->density_cutoff, 0, NULL, NULL, n_threads,
+                options->density_cutoff, eff_rho_floor, 0, NULL, NULL, n_threads,
                 vc0, pts_c0, steps_tmp, &f0, NULL);
             if (build_rc == AIM_OK) {
                 build_rc = aim_flow_run_becke_rays(
                     ctx, wfn, source, n_attractors, basins_out, trap_center_xyz, trap_radius, cap_radius,
                     n_mc, mc_xyz, rab, aij, &sym_plan, has_micro, cur_pan, 2 * cur_th, 1,
-                    options->density_cutoff, 0, NULL, NULL, n_threads,
+                    options->density_cutoff, eff_rho_floor, 0, NULL, NULL, n_threads,
                     vc1, pts_c1, steps_tmp, &f1, NULL);
             }
             if (build_rc == AIM_OK) {
                 build_rc = aim_flow_run_becke_rays(
                     ctx, wfn, source, n_attractors, basins_out, trap_center_xyz, trap_radius, cap_radius,
                     n_mc, mc_xyz, rab, aij, &sym_plan, has_micro, cur_pan, 2 * cur_th, 0,
-                    options->density_cutoff, 1, eff_sink, eff_user, n_threads,
+                    options->density_cutoff, eff_rho_floor, 1, eff_sink, eff_user, n_threads,
                     vf, pts_f, steps_f, &ff, &nang_f);
             }
             if (build_rc == AIM_OK && ff > INT32_MAX) build_rc = AIM_ERR_RANGE;
@@ -22262,7 +22275,7 @@ static int32_t aim_flow_integrate_superbasins_becke(
                     build_rc = aim_flow_run_becke_rays(
                         ctx, wfn, source, n_attractors, basins_out, trap_center_xyz, trap_radius, cap_radius,
                         n_mc, mc_xyz, rab, aij, &sym_plan, has_micro, next_pan, 2 * next_th, 1,
-                        options->density_cutoff, 0, NULL, NULL, n_threads,
+                        options->density_cutoff, eff_rho_floor, 0, NULL, NULL, n_threads,
                         vc1, pts_c1, steps_tmp, &f1, NULL);
                     if (build_rc != AIM_OK) break;
 
@@ -22270,7 +22283,7 @@ static int32_t aim_flow_integrate_superbasins_becke(
                     build_rc = aim_flow_run_becke_rays(
                         ctx, wfn, source, n_attractors, basins_out, trap_center_xyz, trap_radius, cap_radius,
                         n_mc, mc_xyz, rab, aij, &sym_plan, has_micro, next_pan, 2 * next_th, 0,
-                        options->density_cutoff, 1, eff_sink, eff_user, n_threads,
+                        options->density_cutoff, eff_rho_floor, 1, eff_sink, eff_user, n_threads,
                         v_next, pts_next, steps_next, &ff, &nang_f);
                     if (build_rc != AIM_OK) break;
                     if (ff > INT32_MAX) { build_rc = AIM_ERR_RANGE; break; }
@@ -22624,6 +22637,9 @@ static int32_t aim_integrate_density_basins_flow_mode(aim_ctx *ctx, const aim_wf
                              (has_degen_surface && !nuclear_pair)) &&
                             report->search.euler == 1)) &&
                            (report->status_flags & non_conv_fatal) == 0);
+    const double search_rho_floor = (report->search.rho_floor > 0.0)
+        ? report->search.rho_floor
+        : ((cp_options && cp_options->rho_floor > 0.0) ? cp_options->rho_floor : 1e-5);
     if (use_becke_super) {
         aim_flow_prepare_superbasin_launch(
             wfn, source, cps, order, nucleus, beta, n_attractors, options.density_cutoff, basins_out);
@@ -22631,7 +22647,8 @@ static int32_t aim_integrate_density_basins_flow_mode(aim_ctx *ctx, const aim_wf
         if (n_unique_computed_out) *n_unique_computed_out = n_integrations_started;
         fatal_status = aim_flow_integrate_superbasins_becke(
             ctx, wfn, source, &options, n_attractors, basins_out,
-            cps, report->search.n_written, symmetry_enabled ? &sym_grp : NULL,
+            cps, report->search.n_written, search_rho_floor,
+            symmetry_enabled ? &sym_grp : NULL,
             sample_sink, sample_user, use_becke_scale);
     }
     aim_flow_sink_buf sbuf = {0, NULL};
@@ -22802,7 +22819,8 @@ static int32_t aim_integrate_density_basins_flow_mode(aim_ctx *ctx, const aim_wf
             if (n_unique_computed_out) *n_unique_computed_out = n_integrations_started;
             fatal_status = aim_flow_integrate_superbasins_becke(
                 ctx, wfn, source, &options, n_attractors, basins_out,
-                cps, report->search.n_written, symmetry_enabled ? &sym_grp : NULL,
+                cps, report->search.n_written, search_rho_floor,
+                symmetry_enabled ? &sym_grp : NULL,
                 sample_sink, sample_user, use_becke_scale);
         } else if (sbuf.buckets != NULL) {
             if (fatal_status == AIM_OK) {
