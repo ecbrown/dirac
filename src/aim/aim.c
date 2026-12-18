@@ -20643,6 +20643,8 @@ typedef struct aim_flow_becke_ray_job {
     const double *rab;
     const double *aij;
     int32_t has_micro;
+    int32_t n_micro;
+    const double *micro_xyz;
     int32_t n_panels;
     int32_t nang;
     int32_t rotate;
@@ -20968,7 +20970,7 @@ static void aim_flow_becke_worker(aim_int begin, aim_int end, int32_t tid, void 
             ++failed_local;
             continue;
         }
-        if (rho <= 0.0 || fabs(w) * rho <= 1e-18) continue;
+        if (rho <= 0.0 || fabs(w) * rho <= 1e-22) continue;
 
         int32_t steps = 0;
         const int32_t basin = aim_flow_becke_classify_point(job, pt, rho, g, scratch, &steps);
@@ -20990,6 +20992,26 @@ static void aim_flow_becke_worker(aim_int begin, aim_int end, int32_t tid, void 
     free(kinetic_scratch); free(scratch);
 }
 
+static int aim_flow_panel_near_micro(
+    const aim_flow_becke_ray_job *rjob,
+    const int32_t *act_k,
+    int32_t n_act,
+    const double *pts)
+{
+    if (!rjob || rjob->n_micro <= 0 || !rjob->micro_xyz) return 0;
+    for (int32_t m = 0; m < n_act; ++m) {
+        const double *pk = &pts[3 * act_k[m]];
+        for (int32_t i = 0; i < rjob->n_micro; ++i) {
+            const double *mc = &rjob->micro_xyz[3 * i];
+            const double dx = pk[0] - mc[0];
+            const double dy = pk[1] - mc[1];
+            const double dz = pk[2] - mc[2];
+            if (dx * dx + dy * dy + dz * dz <= 1.0) return 1;
+        }
+    }
+    return 0;
+}
+
 static int aim_flow_panel_voronoi_aligned(
     const aim_flow_becke_job *job,
     const int32_t *act_k,
@@ -20999,6 +21021,7 @@ static int aim_flow_panel_voronoi_aligned(
     int32_t b0)
 {
     const int32_t nb = job->n_attractors;
+    if (job->basins[b0].beta_radius < 0.05) return 0;
     const double *att0 = job->basins[b0].attractor_xyz;
     const double cap_b0 = job->cap_radius ? job->cap_radius[b0] : fmin(job->basins[b0].beta_radius, 0.55);
     for (int32_t m = 0; m < n_act_p; ++m) {
@@ -21317,7 +21340,7 @@ static void aim_flow_becke_ray_worker(aim_int begin, aim_int end, int32_t tid, v
                     ++failed_local;
                     continue;
                 }
-                if (rho <= 0.0 || fabs(w) * rho <= 1e-18) continue;
+                if (rho <= 0.0 || fabs(w) * rho <= 1e-22) continue;
                 node_xm[k] = xm;
                 node_pt[k][0] = pt[0]; node_pt[k][1] = pt[1]; node_pt[k][2] = pt[2];
                 node_w[k] = w;
@@ -21332,12 +21355,13 @@ static void aim_flow_becke_ray_worker(aim_int begin, aim_int end, int32_t tid, v
             if (nb == 1) {
                 for (int32_t m = 0; m < n_act_p; ++m) node_basin[act_k[m]] = 0;
             } else {
+                const int near_micro = aim_flow_panel_near_micro(rjob, act_k, n_act_p, &node_pt[0][0]);
                 const double seg_len = n_act_p >= 2
                     ? aim_flow_distance(node_pt[act_k[0]], node_pt[act_k[n_act_p - 1]]) : 0.0;
                 const double max_seg = n_act_p >= 2
                     ? fmax(0.75, 0.65 * aim_flow_distance(Ac, node_pt[act_k[0]])) : 0.0;
                 int32_t fast_b = -1;
-                if (!rjob->has_micro && n_act_p >= 2 && lo_basin >= 0 && lo_basin < nb &&
+                if (!near_micro && n_act_p >= 2 && lo_basin >= 0 && lo_basin < nb &&
                     hi_basin == lo_basin && seg_len <= max_seg &&
                     aim_flow_panel_voronoi_aligned(job, act_k, n_act_p, &node_pt[0][0], &node_g[0][0], lo_basin)) {
                     fast_b = lo_basin;
@@ -21347,7 +21371,7 @@ static void aim_flow_becke_ray_worker(aim_int begin, aim_int end, int32_t tid, v
                         node_basin[act_k[m]] = fast_b;
                         node_steps[act_k[m]] = 0;
                     }
-                } else if (!rjob->has_micro && n_act_p >= 4 && seg_len <= max_seg) {
+                } else if (!near_micro && n_act_p >= 4 && seg_len <= max_seg) {
                     const int32_t k0 = act_k[0];
                     const int32_t km = act_k[n_act_p / 2];
                     const int32_t k1 = act_k[n_act_p - 1];
@@ -21501,7 +21525,7 @@ static void aim_flow_becke_ray_worker(aim_int begin, aim_int end, int32_t tid, v
                             ++failed_local;
                             continue;
                         }
-                        if (rho <= 0.0 || fabs(w) * rho <= 1e-18) continue;
+                        if (rho <= 0.0 || fabs(w) * rho <= 1e-22) continue;
                         sub_pt[k][0] = pt[0]; sub_pt[k][1] = pt[1]; sub_pt[k][2] = pt[2];
                         sub_w[k] = w;
                         sub_rho[k] = rho;
@@ -21512,7 +21536,8 @@ static void aim_flow_becke_ray_worker(aim_int begin, aim_int end, int32_t tid, v
                         active_idx[n_act++] = k;
                     }
                     int32_t fast_basin = -1;
-                    if (!rjob->has_micro && (sub_hi - sub_lo) <= 0.07 && n_act >= 4) {
+                    if (!aim_flow_panel_near_micro(rjob, active_idx, n_act, &sub_pt[0][0]) &&
+                        (sub_hi - sub_lo) <= 0.07 && n_act >= 4) {
                         const int32_t k0 = active_idx[0];
                         const int32_t km = active_idx[n_act / 2];
                         const int32_t k1 = active_idx[n_act - 1];
@@ -21523,6 +21548,7 @@ static void aim_flow_becke_ray_worker(aim_int begin, aim_int end, int32_t tid, v
                         sub_basin[k1] = aim_flow_becke_classify_point(
                             job, sub_pt[k1], sub_rho[k1], sub_g[k1], scratch, &sub_steps[k1]);
                         if (sub_basin[k0] >= 0 && sub_basin[k0] < nb &&
+                            job->basins[sub_basin[k0]].beta_radius >= 0.05 &&
                             sub_basin[k0] == sub_basin[km] && sub_basin[k0] == sub_basin[k1]) {
                             fast_basin = sub_basin[k0];
                         }
@@ -21569,7 +21595,8 @@ static int32_t aim_flow_run_becke_rays(
     const double *trap_center_xyz, const double *trap_radius, const double *cap_radius,
     int32_t n_mc, const double *mc_xyz, const double *rab, const double *aij,
     const aim_flow_becke_sym_plan *sym_plan,
-    int32_t has_micro, int32_t n_panels, int32_t ang_deg, int32_t rotate,
+    int32_t has_micro, int32_t n_micro, const double *micro_xyz,
+    int32_t n_panels, int32_t ang_deg, int32_t rotate,
     double cutoff, double rho_floor, int32_t check_flux,
     aim_flow_sample_sink_fn sample_sink, void *sample_user,
     int32_t n_threads,
@@ -21642,6 +21669,8 @@ static int32_t aim_flow_run_becke_rays(
     rjob.rab = rab;
     rjob.aij = aij;
     rjob.has_micro = has_micro;
+    rjob.n_micro = n_micro;
+    rjob.micro_xyz = micro_xyz;
     rjob.n_panels = n_panels;
     rjob.nang = nang;
     rjob.rotate = rotate;
@@ -21694,7 +21723,9 @@ static int32_t aim_flow_becke_score_basins(
         memset(r->estimated_radial_error, 0, sizeof(r->estimated_radial_error));
         int basin_sampled = pts_f[b] > 0;
         for (int32_t p = 0; p < n_prev; ++p) {
-            if (pts_prev[p][b] == 0) basin_sampled = 0;
+            if (pts_prev[p][b] == 0 && (r->nuclear_charge > 0.0 || fabs(vf[0]) > 0.1 * pop_tol)) {
+                basin_sampled = 0;
+            }
             const double *vc = &val_prev[p][(size_t)b * (size_t)AIM_BECKE_PROPERTIES];
             const double ratio = (pts_prev[p][b] > 0 && pts_f[b] > 0)
                 ? ((double)pts_f[b] / (double)pts_prev[p][b]) : 0.0;
@@ -21719,7 +21750,7 @@ static int32_t aim_flow_becke_score_basins(
         r->n_flow_steps = steps_f[b];
         r->n_failed_streams = (failed_f > INT32_MAX) ? INT32_MAX : (int32_t)failed_f;
         r->n_angular_patches = fine_th * fine_ph;
-        double max_scaled_error = fabs(vf[AIM_BECKE_FLUX]) / fmax(DBL_MIN, vf[AIM_BECKE_FLUX_NORM]);
+        double max_scaled_error = fabs(vf[AIM_BECKE_FLUX]) / fmax(1.0, vf[AIM_BECKE_FLUX_NORM]);
         for (int32_t m = 0; m < n_props; ++m) {
             const double scale = (m == 0) ? 1.0 : fmax(1.0, fabs(vf[m]));
             if (!isfinite(vf[m]) || !isfinite(r->estimated_error[m])) max_scaled_error = INFINITY;
@@ -21839,11 +21870,12 @@ static int32_t aim_flow_integrate_superbasins_becke(
     uint64_t cap = (uint64_t)n_centers + (uint64_t)n_attractors;
     if (cap > INT32_MAX / 3 || cap > SIZE_MAX / (3u * sizeof(double))) return AIM_ERR_RANGE;
     double *mc_xyz = (double *)malloc(3u * (size_t)cap * sizeof(double));
+    double *micro_xyz = (double *)malloc(3u * (size_t)cap * sizeof(double));
     double *trap_center_xyz = (double *)calloc(3u * (size_t)n_attractors, sizeof(double));
     double *trap_radius = (double *)calloc((size_t)n_attractors, sizeof(double));
     double *cap_radius = (double *)calloc((size_t)n_attractors, sizeof(double));
-    if (!mc_xyz || !trap_center_xyz || !trap_radius || !cap_radius) {
-        free(mc_xyz); free(trap_center_xyz); free(trap_radius); free(cap_radius);
+    if (!mc_xyz || !micro_xyz || !trap_center_xyz || !trap_radius || !cap_radius) {
+        free(mc_xyz); free(micro_xyz); free(trap_center_xyz); free(trap_radius); free(cap_radius);
         return AIM_ERR_NOMEM;
     }
     int32_t n_mc = 0;
@@ -21877,21 +21909,31 @@ static int32_t aim_flow_integrate_superbasins_becke(
     for (int32_t a = 0; a < n_attractors; ++a) {
         if (basins_out[a].atom_index >= 0) continue;
         const double *axyz = basins_out[a].attractor_xyz;
+        const double dup_tol = fmin(0.25, fmax(1e-4, 0.5 * basins_out[a].beta_radius));
         int dup = 0;
         for (int32_t c = 0; c < n_mc; ++c) {
-            if (aim_flow_distance(axyz, &mc_xyz[3 * c]) <= 0.25) { dup = 1; break; }
+            if (aim_flow_distance(axyz, &mc_xyz[3 * c]) <= dup_tol) { dup = 1; break; }
         }
         if (!dup) {
             memcpy(&mc_xyz[3 * n_mc], axyz, 3u * sizeof(double));
             ++n_mc;
         }
     }
-    if (n_mc < 1) { free(mc_xyz); free(trap_center_xyz); free(trap_radius); free(cap_radius); return AIM_ERR_ARG; }
+    if (n_mc < 1) { free(mc_xyz); free(micro_xyz); free(trap_center_xyz); free(trap_radius); free(cap_radius); return AIM_ERR_ARG; }
 
     int has_micro = 0;
+    int32_t n_micro = 0;
     for (int32_t a = 0; a < n_attractors; ++a) {
         if (basins_out[a].beta_radius < 0.05) {
-            has_micro = 1;
+            const double *axyz = basins_out[a].attractor_xyz;
+            int dup_m = 0;
+            for (int32_t m = 0; m < n_micro; ++m) {
+                if (aim_flow_distance(axyz, &micro_xyz[3 * m]) <= 1e-4) { dup_m = 1; break; }
+            }
+            if (!dup_m) {
+                memcpy(&micro_xyz[3 * n_micro], axyz, 3u * sizeof(double));
+                ++n_micro;
+            }
             if (basins_out[a].atom_index >= 0 && cps && n_cps > 0) {
                 const double *orig = basins_out[a].moment_origin_xyz;
                 const double d_att = aim_flow_distance(basins_out[a].attractor_xyz, orig);
@@ -21933,9 +21975,43 @@ static int32_t aim_flow_integrate_superbasins_becke(
             }
         }
     }
+    for (int32_t c = 0; c < n_centers; ++c) {
+        const double *cxyz = source ? &source->center_xyz[3 * c] : &wfn->atom_xyz[3 * c];
+        int add_center_micro = 0;
+        if (cps && n_cps > 0) {
+            for (int32_t k = 0; k < n_cps; ++k) {
+                if (cps[k].type == AIM_CP_ATTRACTOR) continue;
+                if (aim_flow_distance(cps[k].xyz, cxyz) < 0.05) {
+                    add_center_micro = 1;
+                    break;
+                }
+            }
+        }
+        if (!add_center_micro && (source || (wfn->atomic_Z && wfn->atomic_Z[c] > 0.0))) {
+            int found_att = 0;
+            for (int32_t a = 0; a < n_attractors; ++a) {
+                if (basins_out[a].atom_index == c) {
+                    found_att = 1;
+                    break;
+                }
+            }
+            if (!found_att) add_center_micro = 1;
+        }
+        if (add_center_micro) {
+            int dup_m = 0;
+            for (int32_t m = 0; m < n_micro; ++m) {
+                if (aim_flow_distance(cxyz, &micro_xyz[3 * m]) <= 1e-4) { dup_m = 1; break; }
+            }
+            if (!dup_m) {
+                memcpy(&micro_xyz[3 * n_micro], cxyz, 3u * sizeof(double));
+                ++n_micro;
+            }
+        }
+    }
+    has_micro = (n_micro > 0);
 
     if ((size_t)n_mc > SIZE_MAX / sizeof(double) / (size_t)n_mc) {
-        free(mc_xyz); free(trap_center_xyz); free(trap_radius); free(cap_radius);
+        free(mc_xyz); free(micro_xyz); free(trap_center_xyz); free(trap_radius); free(cap_radius);
         return AIM_ERR_RANGE;
     }
     for (int32_t a = 0; a < n_attractors; ++a) {
@@ -21960,7 +22036,7 @@ static int32_t aim_flow_integrate_superbasins_becke(
     double *rab = (double *)calloc((size_t)n_mc * (size_t)n_mc, sizeof(double));
     double *aij = (double *)calloc((size_t)n_mc * (size_t)n_mc, sizeof(double));
     if (!rab || !aij) {
-        free(rab); free(aij); free(mc_xyz); free(trap_center_xyz); free(trap_radius); free(cap_radius);
+        free(rab); free(aij); free(mc_xyz); free(micro_xyz); free(trap_center_xyz); free(trap_radius); free(cap_radius);
         return AIM_ERR_NOMEM;
     }
     for (int32_t i = 0; i < n_mc; ++i) {
@@ -21971,7 +22047,7 @@ static int32_t aim_flow_integrate_superbasins_becke(
     if (cps && n_cps > 0 && n_mc > 1) {
         double *aij_exc = (double *)malloc((size_t)n_mc * (size_t)n_mc * sizeof(double));
         if (!aij_exc) {
-            free(rab); free(aij); free(mc_xyz); free(trap_center_xyz); free(trap_radius); free(cap_radius);
+            free(rab); free(aij); free(mc_xyz); free(micro_xyz); free(trap_center_xyz); free(trap_radius); free(cap_radius);
             return AIM_ERR_NOMEM;
         }
         for (size_t idx = 0u; idx < (size_t)n_mc * (size_t)n_mc; ++idx) aij_exc[idx] = DBL_MAX;
@@ -22044,7 +22120,7 @@ static int32_t aim_flow_integrate_superbasins_becke(
     if (n_threads < 1) n_threads = 1;
     if ((size_t)n_threads > SIZE_MAX / (AIM_BECKE_PROPERTIES * sizeof(double)) / (size_t)n_attractors ||
         (sample_sink && (size_t)n_attractors > SIZE_MAX / (AIM_BECKE_BATCH * 3u * sizeof(double)))) {
-        free(rab); free(aij); free(mc_xyz); free(trap_center_xyz); free(trap_radius); free(cap_radius);
+        free(rab); free(aij); free(mc_xyz); free(micro_xyz); free(trap_center_xyz); free(trap_radius); free(cap_radius);
         return AIM_ERR_RANGE;
     }
 
@@ -22054,6 +22130,8 @@ static int32_t aim_flow_integrate_superbasins_becke(
     int32_t build_rc = AIM_OK;
     aim_flow_becke_sym_plan sym_plan;
     aim_flow_becke_sym_plan_init(&sym_plan, sym_grp_opt, n_mc, mc_xyz, aij, n_attractors, basins_out);
+
+    aim_report_progress(ctx, "basins", 0.05, 0, n_attractors, "Becke superbasin quadrature");
 
     if (n_attractors == 1) {
         double *val_lvl[2] = {NULL, NULL};
@@ -22067,7 +22145,7 @@ static int32_t aim_flow_integrate_superbasins_becke(
             if (!val_lvl[lvl] || !pts_lvl[lvl] || !steps_lvl[lvl]) {
                 for (int k = 0; k <= lvl; ++k) { free(val_lvl[k]); free(pts_lvl[k]); free(steps_lvl[k]); }
                 aim_flow_becke_sym_plan_free(&sym_plan);
-                free(rab); free(aij); free(mc_xyz); free(trap_center_xyz); free(trap_radius); free(cap_radius);
+                free(rab); free(aij); free(mc_xyz); free(micro_xyz); free(trap_center_xyz); free(trap_radius); free(cap_radius);
                 return AIM_ERR_NOMEM;
             }
         }
@@ -22077,7 +22155,7 @@ static int32_t aim_flow_integrate_superbasins_becke(
         if (fine_th < 1 || coarse_th < 1) {
             for (int lvl = 0; lvl < 2; ++lvl) { free(val_lvl[lvl]); free(pts_lvl[lvl]); free(steps_lvl[lvl]); }
             aim_flow_becke_sym_plan_free(&sym_plan);
-            free(rab); free(aij); free(mc_xyz); free(trap_center_xyz); free(trap_radius); free(cap_radius);
+            free(rab); free(aij); free(mc_xyz); free(micro_xyz); free(trap_center_xyz); free(trap_radius); free(cap_radius);
             return AIM_ERR_RANGE;
         }
         const double fine_rad_tol = fmax(1e-7, fmin(1e-5, 0.5 * options->population_tolerance) / fmax(1.0, scale_factor));
@@ -22196,7 +22274,7 @@ static int32_t aim_flow_integrate_superbasins_becke(
             free(steps_tmp); free(steps_f); free(steps_next);
             aim_flow_sink_buf_free(&bbuf);
             aim_flow_becke_sym_plan_free(&sym_plan);
-            free(rab); free(aij); free(mc_xyz); free(trap_center_xyz); free(trap_radius); free(cap_radius);
+            free(rab); free(aij); free(mc_xyz); free(micro_xyz); free(trap_center_xyz); free(trap_radius); free(cap_radius);
             return AIM_ERR_NOMEM;
         }
 
@@ -22219,25 +22297,29 @@ static int32_t aim_flow_integrate_superbasins_becke(
 
             build_rc = aim_flow_run_becke_rays(
                 ctx, wfn, source, n_attractors, basins_out, trap_center_xyz, trap_radius, cap_radius,
-                n_mc, mc_xyz, rab, aij, &sym_plan, has_micro, coarse_pan, 2 * coarse_th, 0,
+                n_mc, mc_xyz, rab, aij, &sym_plan, has_micro, n_micro, micro_xyz,
+                coarse_pan, 2 * coarse_th, 0,
                 options->density_cutoff, eff_rho_floor, 0, NULL, NULL, n_threads,
                 vc0, pts_c0, steps_tmp, &f0, NULL);
             if (build_rc == AIM_OK) {
                 build_rc = aim_flow_run_becke_rays(
                     ctx, wfn, source, n_attractors, basins_out, trap_center_xyz, trap_radius, cap_radius,
-                    n_mc, mc_xyz, rab, aij, &sym_plan, has_micro, cur_pan, 2 * cur_th, 1,
+                    n_mc, mc_xyz, rab, aij, &sym_plan, has_micro, n_micro, micro_xyz,
+                    cur_pan, 2 * cur_th, 1,
                     options->density_cutoff, eff_rho_floor, 0, NULL, NULL, n_threads,
                     vc1, pts_c1, steps_tmp, &f1, NULL);
             }
             if (build_rc == AIM_OK) {
                 build_rc = aim_flow_run_becke_rays(
                     ctx, wfn, source, n_attractors, basins_out, trap_center_xyz, trap_radius, cap_radius,
-                    n_mc, mc_xyz, rab, aij, &sym_plan, has_micro, cur_pan, 2 * cur_th, 0,
+                    n_mc, mc_xyz, rab, aij, &sym_plan, has_micro, n_micro, micro_xyz,
+                    cur_pan, 2 * cur_th, 0,
                     options->density_cutoff, eff_rho_floor, 1, eff_sink, eff_user, n_threads,
                     vf, pts_f, steps_f, &ff, &nang_f);
             }
             if (build_rc == AIM_OK && ff > INT32_MAX) build_rc = AIM_ERR_RANGE;
             if (build_rc == AIM_OK) {
+                aim_report_progress(ctx, "basins", 0.45, 0, n_attractors, "scoring superbasin quadrature");
                 int streams_complete = (f0 == 0 && f1 == 0 && ff == 0);
                 const double *v_prev[2] = {vc0, vc1};
                 const int64_t *p_prev[2] = {pts_c0, pts_c1};
@@ -22251,6 +22333,8 @@ static int32_t aim_flow_integrate_superbasins_becke(
                      step < 3 && build_rc == AIM_OK && streams_complete &&
                      options->population_tolerance < 1e-3 && n_unconv > 0;
                      ++step) {
+                    aim_report_progress(ctx, "basins", 0.5 + 0.15 * (double)step, step + 1, 3,
+                                        "refining superbasins");
                     const int32_t tgt_pan = (step == 0) ? 20 : ((step == 1) ? 24 : 28);
                     const int32_t tgt_th = (step == 0) ? 34 : ((step == 1) ? 46 : 58);
                     const int32_t d_th = (step == 0) ? 6 : 8;
@@ -22274,7 +22358,8 @@ static int32_t aim_flow_integrate_superbasins_becke(
                     f1 = 0; ff = 0;
                     build_rc = aim_flow_run_becke_rays(
                         ctx, wfn, source, n_attractors, basins_out, trap_center_xyz, trap_radius, cap_radius,
-                        n_mc, mc_xyz, rab, aij, &sym_plan, has_micro, next_pan, 2 * next_th, 1,
+                        n_mc, mc_xyz, rab, aij, &sym_plan, has_micro, n_micro, micro_xyz,
+                        next_pan, 2 * next_th, 1,
                         options->density_cutoff, eff_rho_floor, 0, NULL, NULL, n_threads,
                         vc1, pts_c1, steps_tmp, &f1, NULL);
                     if (build_rc != AIM_OK) break;
@@ -22282,7 +22367,8 @@ static int32_t aim_flow_integrate_superbasins_becke(
                     aim_flow_sink_buf_clear(&bbuf);
                     build_rc = aim_flow_run_becke_rays(
                         ctx, wfn, source, n_attractors, basins_out, trap_center_xyz, trap_radius, cap_radius,
-                        n_mc, mc_xyz, rab, aij, &sym_plan, has_micro, next_pan, 2 * next_th, 0,
+                        n_mc, mc_xyz, rab, aij, &sym_plan, has_micro, n_micro, micro_xyz,
+                        next_pan, 2 * next_th, 0,
                         options->density_cutoff, eff_rho_floor, 1, eff_sink, eff_user, n_threads,
                         v_next, pts_next, steps_next, &ff, &nang_f);
                     if (build_rc != AIM_OK) break;
@@ -22312,7 +22398,10 @@ static int32_t aim_flow_integrate_superbasins_becke(
     }
 
     aim_flow_becke_sym_plan_free(&sym_plan);
-    free(rab); free(aij); free(mc_xyz); free(trap_center_xyz); free(trap_radius); free(cap_radius);
+    free(rab); free(aij); free(mc_xyz); free(micro_xyz); free(trap_center_xyz); free(trap_radius); free(cap_radius);
+    if (build_rc == AIM_OK) {
+        aim_report_progress(ctx, "basins", 1.0, n_attractors, n_attractors, "basins finished");
+    }
     return build_rc;
 }
 
@@ -28185,7 +28274,9 @@ AIM_INTERNAL aim_wfn *aim_wfn_load_buffer_selected(
     const char *p_ss_rdm = aim_find_xml_tag(buf, "<State Specific 1-RDMs>");
     int32_t effective_want_state = want_state;
     int32_t effective_want_kind = want_kind;
-    if (want_state == 0 && strstr(buf, "<AIM RDM State Catalog>")) {
+    /* Spinor RDM catalog links address Kramers spinor tensors (handled by aim_wfx_4c_*),
+     * while primary scalar MOs already hold the selected state's scalar natural orbitals. */
+    if (want_state == 0 && !spinor && strstr(buf, "<AIM RDM State Catalog>")) {
         aim_rdm_archive *selection_archive = NULL;
         int32_t selection_status = aim_wfx_parse_rdm_archive(buf, &selection_archive);
         if (selection_status != AIM_OK) {
@@ -28457,7 +28548,9 @@ AIM_INTERNAL aim_wfn *aim_wfn_load_buffer_selected(
             }
         }
         /* Active pair data belong to the expectation density and the same WFX state. */
-        int pair_unavailable = density_kind == AIM_WFX_ZVEC_RELAXED;
+        int pair_unavailable = (density_kind == AIM_WFX_ZVEC_RELAXED) ||
+            (wfn->wfx_identity.identity_record_present &&
+             wfn->wfx_identity.density_kind == AIM_WFX_ZVEC_RELAXED);
         if (!pair_unavailable && strstr(buf, "<Active 2-RDMs>") && (!spinor || spin_free)) {
             pair_unavailable = !aim_wfx_apply_active_2rdm(
                 wfn, buf, mo_C_orig, rdm_override, wfx_state);
@@ -48122,7 +48215,7 @@ static int32_t aim_h5_write_ias_rays(
     if (ias_npolar > 512) ias_npolar = 512;
     if (ias_nazimuth < 4) ias_nazimuth = 4;
     if (ias_nazimuth > 1024) ias_nazimuth = 1024;
-    const size_t npts = (size_t)ias_npolar * (size_t)ias_nazimuth;
+    size_t npts = 0;
     const int32_t ias_ncheb = (int32_t)aim_ctx_param_i64_or(ctx, "ias.n_cheb", 8);
     const int32_t ias_mfourier = (int32_t)aim_ctx_param_i64_or(ctx, "ias.m_fourier", 6);
     const double ias_rball = aim_ctx_param_is_set_key(ctx, "ias.r_ball")
@@ -48130,19 +48223,14 @@ static int32_t aim_h5_write_ias_rays(
     int32_t ncps = 0, nbonds = 0;
     int32_t rc = aim_h5_read_molecular_graph(h5_path, &ncps, &nbonds, 0, NULL, NULL);
     if (rc != AIM_OK) return rc;
-    if ((size_t)nbonds > SIZE_MAX / (npts * 3u * sizeof(double))) return AIM_ERR_RANGE;
 
-    size_t coords = (size_t)nbonds * npts * 3u;
     int32_t *pairs = NULL;
     double *ang = NULL, *xyz = NULL, *normals = NULL, *bcp = NULL;
     int32_t n_written = 0;
     if (nbonds > 0) {
         pairs = calloc((size_t)nbonds * 2u, sizeof(*pairs));
         bcp = calloc((size_t)nbonds * 3u, sizeof(*bcp));
-        ang = calloc(coords, sizeof(*ang));
-        xyz = calloc(coords, sizeof(*xyz));
-        normals = calloc(coords, sizeof(*normals));
-        if (!pairs || !bcp || !ang || !xyz || !normals) { rc = AIM_ERR_NOMEM; goto cleanup; }
+        if (!pairs || !bcp) { rc = AIM_ERR_NOMEM; goto cleanup; }
         int32_t n_read = 0;
         rc = aim_h5_read_molecular_graph(h5_path, &ncps, &n_read, nbonds, pairs, NULL);
         if (rc != AIM_OK) goto cleanup;
@@ -48218,11 +48306,25 @@ static int32_t aim_h5_write_ias_rays(
         double radius = (ias_rball > 0.0) ? ias_rball : fmin(6.0, fmax(2.2, 1.4 * distance));
         aim_ias_patch_geometry geom = {0};
         rc = aim_ias_solve_patch_source(ctx, src, a, b, radius, ias_ncheb, ias_mfourier, &geom);
-        if (rc == AIM_ERR_CONVERGE) {
+        if (rc == AIM_ERR_CONVERGE || rc == AIM_ERR_UNSUPPORTED) {
             aim_ias_patch_geometry_free(&geom);
             continue;
         }
-        if (rc == AIM_OK && ((size_t)geom.nq_tot != npts || !geom.Pq_ias || !geom.Nq_ias)) rc = AIM_ERR_RANGE;
+        if (rc == AIM_OK && (geom.nq_tot <= 0 || !geom.Pq_ias || !geom.Nq_ias)) rc = AIM_ERR_RANGE;
+        if (rc == AIM_OK && npts == 0) {
+            npts = (size_t)geom.nq_tot;
+            if ((size_t)nbonds > SIZE_MAX / (npts * 3u * sizeof(double))) {
+                rc = AIM_ERR_RANGE;
+            } else {
+                const size_t coords = (size_t)nbonds * npts * 3u;
+                ang = calloc(coords, sizeof(*ang));
+                xyz = calloc(coords, sizeof(*xyz));
+                normals = calloc(coords, sizeof(*normals));
+                if (!ang || !xyz || !normals) rc = AIM_ERR_NOMEM;
+            }
+        } else if (rc == AIM_OK && (size_t)geom.nq_tot != npts) {
+            rc = AIM_ERR_RANGE;
+        }
         if (rc != AIM_OK) {
             aim_ias_patch_geometry_free(&geom);
             goto cleanup;
@@ -48261,7 +48363,9 @@ static int32_t aim_h5_write_ias_rays(
         int ok = gias >= 0 &&
                  aim_h5_h5_replace_i32_scalar(gias, "n_patches", n_written) &&
                  aim_h5_h5_replace_i32_scalar(gias, "n_unconverged", nbonds - n_written) &&
-                 aim_h5_h5_replace_i32_scalar(gias, "points_per_patch", (int32_t)npts) &&
+                 aim_h5_h5_replace_i32_scalar(
+                     gias, "points_per_patch",
+                     (int32_t)(npts > 0 ? npts : (size_t)ias_npolar * (size_t)ias_nazimuth)) &&
                  aim_h5_h5_replace_i32_scalar(gias, "has_cartesian_xyz", n_written > 0);
         if (ok && n_written > 0) {
             ok = aim_h5_h5_replace_i32_arr(gias, "atom_pairs", 2, dp2, pairs) &&
