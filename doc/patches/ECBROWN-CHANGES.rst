@@ -114,11 +114,17 @@ Dense CI sectors (2026-12-18)
 - Several CI sectors (``.CIROOTS`` with more than one symmetry) each keep the determinant-block tables
   (``IMK2``, ``NMK2``, ``IEL_STR``, ``NEL_STR``) that ``GASCIP_GENDET`` leaves in ``/DCI_GASCIP/``;
   ``GASCIP_SETUP`` does not restore them, so the density matrices and sigma vectors of every sector but the last
-  were walked with the block boundaries of the last one. That is harmless while every sector has at most two
-  ``MK`` blocks (all pairs are visited anyway: all tests of the branch), but a Pr atom in C2h (three blocks per
-  sector, mirrored in the Kramers partner sector) gave a density-matrix energy 6.5E-6 hartree above the CI energy,
-  and the run stopped at the first iteration. When the two energies differ by more than the limit, the output now
-  says whether the difference sits in the inactive or in the active energy.
+  were walked with the block boundaries of the last one. The pair loops label every determinant with the ``MK2``
+  of its block and drop pairs by the ``Delta(MK2)`` rule, so couplings are lost whenever the block layouts of the
+  sectors differ (they are mirrored in Kramers partner sectors). The effect was small in the one two-sector job of
+  the test suite (``oh_4cdc_multisec``, two blocks per sector, 10/50 and 50/10 determinants: with the fix the
+  Z-vector relaxed per-root densities change by 2E-8 and the state-interaction values by 7E-9, the energies and
+  the unrelaxed densities not at all), and large with three blocks: a Pr atom in C2h (1120/2527/175 and
+  175/2527/1120 determinants) gave a density-matrix energy 6.5E-6 hartree above the CI energy, and the run stopped
+  at the first iteration. The E_CI - E_DM check tests only the density-matrix kernel, so the CI-orbital coupling
+  and the Z-vector (sigma vectors) of multi-sector runs of earlier versions can carry errors that it does not
+  see. When the two energies differ by more than the limit, the output now says whether the difference sits in
+  the inactive or in the active energy.
 - The determinant buffer of the driver holds every determinant of the active space (at most 30 000 000), so
   a sector that is too large is reported with its size instead of ``ERROR in GASCIP_GENDET``.
 - ``utils/test_dirac_krgasscf.py``: new ``test_05`` (limits, refusal messages, LAPACK against Jacobi/QDIAG in
