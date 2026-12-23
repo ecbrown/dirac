@@ -1871,6 +1871,129 @@ def read_ccsdg_spinor_density(
     }
 
 
+def _read_neo_basis_shell_archive(f: h5py.File) -> Optional[Dict[str, np.ndarray]]:
+    """Return validated native NEO shell records in the AIM archive convention."""
+    path = "result/wavefunctions/neo"
+    if path not in f:
+        return None
+    neo = f[path]
+    if "active" not in neo:
+        return None
+    active = np.asarray(neo["active"][()]).reshape(-1)
+    if active.size != 1 or int(active[0]) != 1:
+        return None
+    required = (
+        "dimensions", "centers", "mass", "charge", "shell_species", "shell_centers",
+        "shell_angular", "shell_group", "shell_cartesian",
+        "shell_coefficients_are_normalized", "shell_nprim", "exponents", "contractions",
+    )
+    if any(name not in neo for name in required):
+        return None
+
+    dimensions = np.asarray(neo["dimensions"][:], dtype=np.int32)
+    centers_native = np.asarray(neo["centers"][:], dtype=np.int32)
+    masses = np.asarray(neo["mass"][:], dtype=np.float64)
+    charges = np.asarray(neo["charge"][:], dtype=np.float64)
+    species_one = np.asarray(neo["shell_species"][:], dtype=np.int32)
+    shell_centers_one = np.asarray(neo["shell_centers"][:], dtype=np.int32)
+    angular = np.asarray(neo["shell_angular"][:], dtype=np.int32)
+    group = np.asarray(neo["shell_group"][:], dtype=np.int32)
+    cart = np.asarray(neo["shell_cartesian"][:], dtype=np.int32)
+    normalized = np.asarray(neo["shell_coefficients_are_normalized"][:], dtype=np.int32)
+    nprim = np.asarray(neo["shell_nprim"][:], dtype=np.int32)
+    exponents = np.asarray(neo["exponents"][:], dtype=np.float64)
+    coefficients = np.asarray(neo["contractions"][:], dtype=np.float64)
+
+    n_species = int(dimensions.size)
+    n_shells = int(species_one.size)
+    if (n_species <= 1 or centers_native.shape != (n_species,) or masses.shape != (n_species,) or
+            charges.shape != (n_species,) or n_shells <= 0 or
+            any(arr.shape != (n_shells,) for arr in
+                (shell_centers_one, angular, group, cart, normalized, nprim))):
+        raise ValueError("invalid active NEO shell archive dimensions")
+    if (np.any(dimensions <= 0) or centers_native[0] != 0 or masses[0] != 1.0 or charges[0] >= 0.0 or
+            np.any(centers_native[1:] <= 0) or np.any(masses[1:] <= 0.0) or
+            np.any(charges[1:] <= 0.0)):
+        raise ValueError("invalid active NEO species metadata")
+    if (np.any(species_one < 1) or np.any(species_one > n_species) or
+            np.any(shell_centers_one < 1) or np.any(angular < 0) or
+            np.any(group < 0) or np.any((cart != 0) & (cart != 1)) or
+            np.any((normalized != 0) & (normalized != 1)) or np.any(nprim <= 0)):
+        raise ValueError("invalid active NEO shell record")
+    expected_primitives = int(np.sum(nprim, dtype=np.int64))
+    if (exponents.shape != (expected_primitives,) or coefficients.shape != (expected_primitives,) or
+            not np.all(np.isfinite(exponents)) or np.any(exponents <= 0.0) or
+            not np.all(np.isfinite(coefficients))):
+        raise ValueError("invalid active NEO shell primitive arrays")
+    for idx, species in enumerate(species_one):
+        s = int(species) - 1
+        if s > 0 and shell_centers_one[idx] != centers_native[s]:
+            raise ValueError("NEO quantum shell center does not match its species center")
+
+    offsets = np.empty(n_shells + 1, dtype=np.int32)
+    offsets[0] = 0
+    offsets[1:] = np.cumsum(nprim, dtype=np.int64).astype(np.int32)
+    return {
+        "n_species": np.asarray([n_species], dtype=np.int32),
+        "species_center_index": np.where(centers_native == 0, -1, centers_native - 1).astype(np.int32),
+        "species_mass_me": masses,
+        "species_charge": charges,
+        "species_index": species_one - 1,
+        "center_index": shell_centers_one - 1,
+        "angular_momentum": angular,
+        "is_cartesian": cart,
+        "group_index": group,
+        "coefficients_are_normalized": normalized,
+        "primitive_offsets": offsets,
+        "exponents": exponents,
+        "contraction_coefficients": coefficients,
+        "n_shell_records": np.asarray([n_shells], dtype=np.int32),
+        "n_primitives": np.asarray([expected_primitives], dtype=np.int32),
+    }
+
+
+def _append_neo_basis_shell_archive(out_lines: List[str], archive: Dict[str, np.ndarray]) -> None:
+    w = out_lines.append
+    n_species = int(archive["n_species"][0])
+    n_shells = int(archive["n_shell_records"][0])
+    n_primitives = int(archive["n_primitives"][0])
+    species_center = np.asarray(archive["species_center_index"], dtype=np.int32)
+    w("<AIM NEO Species Basis Shell Archive>")
+    w("<Species Count>")
+    w(f" {n_species}")
+    w("</Species Count>")
+    w("<Species Records>")
+    for s in range(n_species):
+        center_one = 0 if species_center[s] < 0 else int(species_center[s]) + 1
+        w(f" {s} {center_one} {archive['species_mass_me'][s]:.16E} {archive['species_charge'][s]:.16E}")
+    w("</Species Records>")
+    w("<Shell Record Count>")
+    w(f" {n_shells}")
+    w("</Shell Record Count>")
+    w("<Primitive Count>")
+    w(f" {n_primitives}")
+    w("</Primitive Count>")
+    w("<Shell Records>")
+    for i in range(n_shells):
+        nprim = int(archive["primitive_offsets"][i + 1] - archive["primitive_offsets"][i])
+        w(f" {int(archive['species_index'][i])} {int(archive['center_index'][i]) + 1} "
+          f"{int(archive['angular_momentum'][i])} {int(archive['is_cartesian'][i])} "
+          f"{int(archive['group_index'][i])} {int(archive['coefficients_are_normalized'][i])} {nprim}")
+    w("</Shell Records>")
+    w("<Primitive Offsets>")
+    for first in range(0, n_shells + 1, 8):
+        w(" " + " ".join(str(int(x)) for x in archive["primitive_offsets"][first:first + 8]))
+    w("</Primitive Offsets>")
+    for tag, key in (("Primitive Exponents", "exponents"),
+                     ("Contraction Coefficients", "contraction_coefficients")):
+        w(f"<{tag}>")
+        values = np.asarray(archive[key], dtype=np.float64)
+        for first in range(0, len(values), 5):
+            w(" " + " ".join(f"{float(x):.16E}" for x in values[first:first + 5]))
+        w(f"</{tag}>")
+    w("</AIM NEO Species Basis Shell Archive>")
+
+
 def convert_dirac_to_expanded_wfx(
     h5_path: str,
     wfx_path: str,
@@ -1895,8 +2018,10 @@ def convert_dirac_to_expanded_wfx(
     krci_gascip: Optional[Dict[str, Any]] = None
     mp2_unrelaxed: Optional[Dict[str, Any]] = None
     ccsdg_data: Optional[Dict[str, Any]] = None
+    neo_basis_archive: Optional[Dict[str, Any]] = None
 
     with h5py.File(h5_path, "r") as f:
+        neo_basis_archive = _read_neo_basis_shell_archive(f)
         inp_lines: List[str] = []
         if "input/dirac_inp" in f:
             inp_lines = [
@@ -2862,6 +2987,11 @@ def convert_dirac_to_expanded_wfx(
     w("<PGA Extended WFX Version>")
     w(" PGA-WFX-2.0  DIRAC")
     w("</PGA Extended WFX Version>")
+    w("<AIM Extended WFX Version>")
+    w(" AIM-WFX-3.0  DIRAC")
+    w("</AIM Extended WFX Version>")
+    if neo_basis_archive is not None:
+        _append_neo_basis_shell_archive(out_lines, neo_basis_archive)
 
     w("<Extended MO Count>")
     w(f" {n_mo_scalar}")
@@ -4096,6 +4226,78 @@ def _extract_top_tags(src: str) -> List[Tuple[str, str]]:
     return blocks
 
 
+def _parse_neo_basis_shell_archive(body: str) -> Dict[str, np.ndarray]:
+    fields = dict(_extract_top_tags(body))
+    required = ("Species Count", "Species Records", "Shell Record Count", "Primitive Count",
+                "Shell Records", "Primitive Offsets", "Primitive Exponents", "Contraction Coefficients")
+    if any(name not in fields for name in required):
+        raise ValueError("incomplete AIM NEO species basis shell archive")
+    n_species = int(fields["Species Count"].strip())
+    n_shells = int(fields["Shell Record Count"].strip())
+    n_primitives = int(fields["Primitive Count"].strip())
+    if n_species <= 1 or n_shells <= 0 or n_primitives <= 0:
+        raise ValueError("empty AIM NEO species basis shell archive")
+
+    species_rows = [line.split() for line in fields["Species Records"].splitlines() if line.strip()]
+    if len(species_rows) != n_species or any(len(row) != 4 for row in species_rows):
+        raise ValueError("invalid AIM NEO species records")
+    species_index_rows = np.asarray([int(row[0]) for row in species_rows], dtype=np.int32)
+    species_center_one = np.asarray([int(row[1]) for row in species_rows], dtype=np.int32)
+    species_mass = np.asarray([float(row[2]) for row in species_rows], dtype=np.float64)
+    species_charge = np.asarray([float(row[3]) for row in species_rows], dtype=np.float64)
+    if (not np.array_equal(species_index_rows, np.arange(n_species, dtype=np.int32)) or
+            species_center_one[0] != 0 or np.any(species_center_one[1:] <= 0) or
+            np.any(species_mass <= 0.0) or not np.all(np.isfinite(species_mass)) or
+            not np.all(np.isfinite(species_charge))):
+        raise ValueError("invalid AIM NEO species metadata")
+
+    shell_rows = [line.split() for line in fields["Shell Records"].splitlines() if line.strip()]
+    if len(shell_rows) != n_shells or any(len(row) != 7 for row in shell_rows):
+        raise ValueError("invalid AIM NEO shell records")
+    records = np.asarray([[int(value) for value in row] for row in shell_rows], dtype=np.int32)
+    offsets = np.fromstring(fields["Primitive Offsets"], sep=" ", dtype=np.int32)
+    exponents = np.fromstring(fields["Primitive Exponents"], sep=" ", dtype=np.float64)
+    coefficients = np.fromstring(fields["Contraction Coefficients"], sep=" ", dtype=np.float64)
+    if (offsets.shape != (n_shells + 1,) or offsets[0] != 0 or offsets[-1] != n_primitives or
+            exponents.shape != (n_primitives,) or coefficients.shape != (n_primitives,) or
+            np.any(offsets[1:] <= offsets[:-1]) or not np.all(np.isfinite(exponents)) or
+            np.any(exponents <= 0.0) or not np.all(np.isfinite(coefficients))):
+        raise ValueError("invalid AIM NEO primitive arrays")
+    species_index = records[:, 0]
+    center_one = records[:, 1]
+    angular = records[:, 2]
+    cart = records[:, 3]
+    group = records[:, 4]
+    normalized = records[:, 5]
+    nprim = records[:, 6]
+    if (np.any(species_index < 0) or np.any(species_index >= n_species) or
+            np.any(center_one <= 0) or np.any(angular < 0) or np.any(group < 0) or
+            np.any((cart != 0) & (cart != 1)) or np.any((normalized != 0) & (normalized != 1)) or
+            not np.array_equal(np.diff(offsets), nprim)):
+        raise ValueError("invalid AIM NEO shell metadata")
+    for i in range(n_shells):
+        s = int(species_index[i])
+        if s > 0 and center_one[i] != species_center_one[s]:
+            raise ValueError("AIM NEO quantum shell center does not match its species center")
+    return {
+        "n_species": np.asarray([n_species], dtype=np.int32),
+        "species_center_index": np.where(species_center_one == 0, -1, species_center_one - 1).astype(np.int32),
+        "species_mass_me": species_mass,
+        "species_charge": species_charge,
+        "species_index": species_index,
+        "center_index": center_one - 1,
+        "angular_momentum": angular,
+        "is_cartesian": cart,
+        "group_index": group,
+        "coefficients_are_normalized": normalized,
+        "primitive_offsets": offsets,
+        "exponents": exponents,
+        "contraction_coefficients": coefficients,
+        "n_shell_records": np.asarray([n_shells], dtype=np.int32),
+        "n_primitives": np.asarray([n_primitives], dtype=np.int32),
+    }
+
+
 def _put_h5_str_scalar(parent: h5py.Group, name: str, val: str) -> h5py.Dataset:
     s = val.strip()
     if not s:
@@ -4271,6 +4473,8 @@ def write_aimh5_from_wfx(
     text = Path(wfx_path).read_text(encoding="utf-8")
     top_blocks = _extract_top_tags(text)
     block_map = dict(top_blocks)
+    neo_archive = (_parse_neo_basis_shell_archive(block_map["AIM NEO Species Basis Shell Archive"])
+                   if "AIM NEO Species Basis Shell Archive" in block_map else None)
 
     title_str = block_map.get("Title", "DIRAC Wavefunction").strip()
     keywords_str = block_map.get("Keywords", "GTO").strip()
@@ -4480,6 +4684,16 @@ def write_aimh5_from_wfx(
             g_esu.create_dataset("ly", data=lmn_s[:, 1].astype(np.int32))
             g_esu.create_dataset("lz", data=lmn_s[:, 2].astype(np.int32))
             g_esu.create_dataset("exponents", data=p_exp_s.astype(np.float64))
+
+        if neo_archive is not None:
+            g_neo = g_bas.create_group("neo_species_shell_archive")
+            for key in ("n_species", "n_shell_records", "n_primitives"):
+                g_neo.create_dataset(key, data=np.int32(neo_archive[key][0]))
+            for key in ("species_center_index", "species_index", "center_index", "angular_momentum",
+                        "is_cartesian", "group_index", "coefficients_are_normalized", "primitive_offsets"):
+                g_neo.create_dataset(key, data=np.asarray(neo_archive[key], dtype=np.int32))
+            for key in ("species_mass_me", "species_charge", "exponents", "contraction_coefficients"):
+                g_neo.create_dataset(key, data=np.asarray(neo_archive[key], dtype=np.float64))
 
         # 4. /orbitals
         g_orb.create_dataset("mo_count", data=np.int32(n_occ))
@@ -5238,6 +5452,24 @@ def export_aimh5_to_wfx(
             w("</Relativistic Response Properties>")
             w("</Relativistic 4c and X2C Spinor Blocks>")
 
+        if "neo_species_shell_archive" in bas:
+            g_neo = bas["neo_species_shell_archive"]
+            archive = {
+                key: np.asarray(g_neo[key][:] if g_neo[key].shape else [g_neo[key][()]],
+                                dtype=np.int32 if key not in ("species_mass_me", "species_charge",
+                                                               "exponents", "contraction_coefficients") else np.float64)
+                for key in ("n_species", "n_shell_records", "n_primitives", "species_center_index",
+                            "species_mass_me", "species_charge", "species_index", "center_index",
+                            "angular_momentum", "is_cartesian", "group_index",
+                            "coefficients_are_normalized", "primitive_offsets", "exponents",
+                            "contraction_coefficients")
+            }
+            if not has_rel:
+                w("<AIM Extended WFX Version>")
+                w(" AIM-WFX-3.0  DIRAC")
+                w("</AIM Extended WFX Version>")
+            _append_neo_basis_shell_archive(lines, archive)
+
         w("<End of WFX File>")
 
     out_p = Path(wfx_path)
@@ -5256,6 +5488,8 @@ def verify_aimh5_against_wfx(
     text = Path(wfx_path).read_text(encoding="utf-8")
     top_blocks = _extract_top_tags(text)
     block_map = dict(top_blocks)
+    neo_archive = (_parse_neo_basis_shell_archive(block_map["AIM NEO Species Basis Shell Archive"])
+                   if "AIM NEO Species Basis Shell Archive" in block_map else None)
     parsed = parse_expanded_wfx_relativistic(str(wfx_path))
 
     with h5py.File(h5_path, "r") as hf:
@@ -5287,6 +5521,23 @@ def verify_aimh5_against_wfx(
         orb = root["orbitals"]
         rdm = root["rdm"]
         g_int = root["integrals"]
+
+        if neo_archive is not None:
+            if "neo_species_shell_archive" not in bas:
+                raise AssertionError("AIM HDF5 is missing the NEO species shell archive")
+            g_neo = bas["neo_species_shell_archive"]
+            for key in ("n_species", "n_shell_records", "n_primitives"):
+                if int(g_neo[key][()]) != int(neo_archive[key][0]):
+                    raise AssertionError(f"basis/neo_species_shell_archive/{key} mismatch")
+            for key in ("species_center_index", "species_index", "center_index", "angular_momentum",
+                        "is_cartesian", "group_index", "coefficients_are_normalized", "primitive_offsets"):
+                if not np.array_equal(g_neo[key][:], neo_archive[key]):
+                    raise AssertionError(f"basis/neo_species_shell_archive/{key} mismatch")
+            for key in ("species_mass_me", "species_charge", "exponents", "contraction_coefficients"):
+                if not np.allclose(g_neo[key][:], neo_archive[key], atol=atol, rtol=rtol):
+                    raise AssertionError(f"basis/neo_species_shell_archive/{key} mismatch")
+        elif "neo_species_shell_archive" in bas:
+            raise AssertionError("AIM HDF5 has an NEO shell archive absent from WFX")
 
         if int(geom["n_atoms"][()]) != int(parsed["n_nuc"]):
             raise AssertionError("geometry/n_atoms mismatch")

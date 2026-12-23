@@ -108,6 +108,9 @@ charge           real      array     required    # particle charge per species i
 shell_species    integer   array     required    # species of each basis shell, starting at 1
 shell_centers    integer   array     required    # one-based molecular center of each shell
 shell_angular    integer   array     required    # angular momentum per shell (kappa = 0)
+shell_group      integer   array     required    # zero-based native shell identity, unique across species
+shell_cartesian  integer   array     required    # 1 Cartesian or 0 spherical for each shell record
+shell_coefficients_are_normalized integer array required # 1; DIRAC interface_ao coefficients and NEO CINTgto_norm coefficients include primitive normalization
 shell_nprim      integer   array     required    # primitive count per shell
 exponents        real      array     required    # Gaussian exponents, shell-major order
 contractions     real      array     required    # libcint radial contraction coefficients, same order

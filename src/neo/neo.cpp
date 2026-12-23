@@ -30,7 +30,7 @@ void require(bool condition, const std::string &what) {
 }
 
 struct Shell {
-    int atom, l;
+    int atom, l, group, is_cartesian;
     vector<double> exps, coeffs;
 };
 struct Molecule {
@@ -118,7 +118,9 @@ Config read_config() {
                     "invalid proton shell");
             require(!cfg.nuclei.empty(), "place .QUANTUM before .SHELL");
             cfg.nuclei.back().shells.push_back(
-                {cfg.nuclei.back().center, l, {exponent}, {CINTgto_norm(l, exponent)}});
+                {cfg.nuclei.back().center, l,
+                 static_cast<int>(cfg.nuclei.back().shells.size()), cfg.cartesian,
+                 {exponent}, {CINTgto_norm(l, exponent)}});
         } else
             throw std::runtime_error("unknown NEO keyword: " + line);
     }
@@ -135,6 +137,7 @@ Molecule read_basis() {
     require(bool(in), "missing DIRAC interface_ao");
     std::string line;
     int centers = 0;
+    bool is_spherical = true, have_shell_form = false;
     while (std::getline(in, line)) {
         line = trim(line);
         if (line == "nr_centers") {
@@ -150,6 +153,15 @@ Molecule read_basis() {
                 mol.charges.push_back(z);
                 mol.xyz.push_back(r);
             }
+        } else if (line == "is_spherical") {
+            std::string value = next_line(in);
+            std::transform(value.begin(), value.end(), value.begin(),
+                           [](unsigned char c) { return std::toupper(c); });
+            require(value == "T" || value == ".TRUE." || value == "TRUE" ||
+                        value == "F" || value == ".FALSE." || value == "FALSE",
+                    "invalid interface_ao is_spherical flag");
+            is_spherical = value == "T" || value == ".TRUE." || value == "TRUE";
+            have_shell_form = true;
         } else if (line == "nr_primitive_exp") {
             int n;
             read_values(next_line(in), n);
@@ -163,14 +175,15 @@ Molecule read_basis() {
                 read_values(next_line(in), center, ls, id, l, a, c);
                 if (ls == "S")
                     continue;
-                require(ls == "L" && l >= 0 && l <= 6 && center > 0 && center <= centers &&
+                require(ls == "L" && id > 0 && l >= 0 && l <= 6 && center > 0 && center <= centers &&
                             std::isfinite(a) && a > 0 && std::isfinite(c),
                         "invalid large-component primitive");
                 if (id != prev) {
-                    mol.shells.push_back({center - 1, l, {}, {}});
+                    mol.shells.push_back({center - 1, l, id - 1, is_spherical ? 0 : 1, {}, {}});
                     prev = id;
                 }
-                require(!mol.shells.empty() && mol.shells.back().atom == center - 1 &&
+                require(!mol.shells.empty() && mol.shells.back().group == id - 1 &&
+                            mol.shells.back().atom == center - 1 &&
                             mol.shells.back().l == l,
                         "inconsistent shell");
                 mol.shells.back().exps.push_back(a);
@@ -178,7 +191,7 @@ Molecule read_basis() {
             }
         }
     }
-    require(!mol.shells.empty() && mol.charges.size() == static_cast<size_t>(centers),
+    require(have_shell_form && !mol.shells.empty() && mol.charges.size() == static_cast<size_t>(centers),
             "incomplete DIRAC basis");
     return mol;
 }
@@ -434,15 +447,17 @@ void contract(const Quartet &v, const Matrix &p, const Matrix &q, Matrix &f, Mat
 double trace(const Matrix &p, const Matrix &h) { return (p * h).trace().real(); }
 extern "C" void dirac_neo_store(int, int, double, double, double, int, int, const int *,
                                 const int *, const int *, const double *, const double *, int,
-                                const int *, const int *, const int *, const int *, int,
+                                const int *, const int *, const int *, const int *, const int *,
+                                const int *, const int *, int,
                                 const double *, const double *, int, const double *, const double *,
                                 const double *, const double *);
 
 void checkpoint(const Config &cfg, const Molecule &mol, const vector<Species> &species,
                 const vector<Matrix> &density, double energy, double light, double residual,
                 int cycles) {
-    vector<int> dim, large, center, owner, shellcenter, angular, nprim;
+    vector<int> dim, large, center, owner, shellcenter, angular, shellgroup, shellcart, shellnorm, nprim;
     vector<double> mass, charge, alpha, coef, pr, pi, sr, si;
+    int next_group = 0;
     for (size_t a = 0; a < species.size(); ++a) {
         const auto &sp = species[a];
         dim.push_back(sp.n);
@@ -451,14 +466,20 @@ void checkpoint(const Config &cfg, const Molecule &mol, const vector<Species> &s
         mass.push_back(sp.mass);
         charge.push_back(sp.charge);
         const auto &shells = a > 0 ? cfg.nuclei[a - 1].shells : mol.shells;
+        int max_group = -1;
         for (const auto &sh : shells) {
             owner.push_back(static_cast<int>(a) + 1);
             shellcenter.push_back(sh.atom + 1);
             angular.push_back(sh.l);
+            shellgroup.push_back(next_group + sh.group);
+            shellcart.push_back(a > 0 ? static_cast<int>(cfg.cartesian) : sh.is_cartesian);
+            shellnorm.push_back(1);
             nprim.push_back(sh.exps.size());
             alpha.insert(alpha.end(), sh.exps.begin(), sh.exps.end());
             coef.insert(coef.end(), sh.coeffs.begin(), sh.coeffs.end());
+            max_group = std::max(max_group, sh.group);
         }
+        next_group += max_group + 1;
         for (Eigen::Index i = 0; i < sp.s.size(); ++i) {
             auto d = density[a].data()[i], s = sp.s.data()[i];
             pr.push_back(d.real());
@@ -474,7 +495,8 @@ void checkpoint(const Config &cfg, const Molecule &mol, const vector<Species> &s
                                         : 4,
                     cfg.cartesian, energy, light, residual, cycles, dim.size(), dim.data(),
                     large.data(), center.data(), mass.data(), charge.data(), owner.size(),
-                    owner.data(), shellcenter.data(), angular.data(), nprim.data(), alpha.size(),
+                    owner.data(), shellcenter.data(), angular.data(), shellgroup.data(),
+                    shellcart.data(), shellnorm.data(), nprim.data(), alpha.size(),
                     alpha.data(), coef.data(), pr.size(), pr.data(), pi.data(), sr.data(),
                     si.data());
 }

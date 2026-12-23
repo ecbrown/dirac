@@ -107,6 +107,14 @@ module pga_wfx_export_mod
      real(8), allocatable :: prim_to_ao(:,:) ! (n_prim, n_ao)
   end type raw_prim_set_t
 
+  type :: neo_basis_shell_archive_t
+     logical :: active = .false.
+     integer :: n_species = 0, n_shells = 0, n_primitives = 0
+     integer, allocatable :: species_centers(:), shell_species(:), shell_centers(:)
+     integer, allocatable :: angular(:), group(:), cartesian(:), normalized(:), nprim(:), offsets(:)
+     real(8), allocatable :: species_mass(:), species_charge(:), exponents(:), coefficients(:)
+  end type neo_basis_shell_archive_t
+
 contains
 
 #ifdef ENABLE_AIM_HDF5
@@ -989,6 +997,156 @@ contains
     deallocate(iunique_to_all, all_coord, all_charge, all_names)
     deallocate(n_cont, coord, priexp_v, priccf_v)
   end subroutine write_c1_basis_safe
+
+  subroutine read_neo_basis_shell_archive(archive)
+    type(neo_basis_shell_archive_t), intent(out) :: archive
+    integer :: iv(1), n(12), i
+    logical :: exist
+    character(len=*), parameter :: p='/result/wavefunctions/neo/'
+
+    n = 0
+    call checkpoint_query(p//'active', exist=exist)
+    if (.not. exist) return
+    call checkpoint_read(p//'active', idata=iv)
+    if (iv(1) /= 1) return
+
+    call checkpoint_query(p//'dimensions', exist=exist, data_size=archive%n_species)
+    if (.not. exist .or. archive%n_species <= 1) return
+    call checkpoint_query(p//'shell_species', exist=exist, data_size=archive%n_shells)
+    if (.not. exist .or. archive%n_shells <= 0) return
+    call checkpoint_query(p//'exponents', exist=exist, data_size=archive%n_primitives)
+    if (.not. exist .or. archive%n_primitives <= 0) return
+
+    call checkpoint_query(p//'centers', exist=exist, data_size=n(1))
+    call checkpoint_query(p//'mass', exist=exist, data_size=n(2))
+    call checkpoint_query(p//'charge', exist=exist, data_size=n(3))
+    call checkpoint_query(p//'shell_centers', exist=exist, data_size=n(4))
+    call checkpoint_query(p//'shell_angular', exist=exist, data_size=n(5))
+    call checkpoint_query(p//'shell_group', exist=exist, data_size=n(6))
+    call checkpoint_query(p//'shell_cartesian', exist=exist, data_size=n(7))
+    call checkpoint_query(p//'shell_coefficients_are_normalized', exist=exist, data_size=n(8))
+    call checkpoint_query(p//'shell_nprim', exist=exist, data_size=n(9))
+    call checkpoint_query(p//'contractions', exist=exist, data_size=n(10))
+    if (any(n(1:3) /= archive%n_species) .or. any(n(4:9) /= archive%n_shells) .or. &
+        n(10) /= archive%n_primitives) return
+
+    allocate(archive%species_centers(archive%n_species), archive%species_mass(archive%n_species), &
+             archive%species_charge(archive%n_species))
+    allocate(archive%shell_species(archive%n_shells), archive%shell_centers(archive%n_shells), &
+             archive%angular(archive%n_shells), archive%group(archive%n_shells), &
+             archive%cartesian(archive%n_shells), archive%normalized(archive%n_shells), &
+             archive%nprim(archive%n_shells), archive%offsets(archive%n_shells + 1))
+    allocate(archive%exponents(archive%n_primitives), archive%coefficients(archive%n_primitives))
+    call checkpoint_read(p//'centers', idata=archive%species_centers)
+    call checkpoint_read(p//'mass', rdata=archive%species_mass)
+    call checkpoint_read(p//'charge', rdata=archive%species_charge)
+    call checkpoint_read(p//'shell_species', idata=archive%shell_species)
+    call checkpoint_read(p//'shell_centers', idata=archive%shell_centers)
+    call checkpoint_read(p//'shell_angular', idata=archive%angular)
+    call checkpoint_read(p//'shell_group', idata=archive%group)
+    call checkpoint_read(p//'shell_cartesian', idata=archive%cartesian)
+    call checkpoint_read(p//'shell_coefficients_are_normalized', idata=archive%normalized)
+    call checkpoint_read(p//'shell_nprim', idata=archive%nprim)
+    call checkpoint_read(p//'exponents', rdata=archive%exponents)
+    call checkpoint_read(p//'contractions', rdata=archive%coefficients)
+
+    if (archive%species_centers(1) /= 0 .or. any(archive%shell_species < 1) .or. &
+        any(archive%shell_species > archive%n_species) .or. any(archive%shell_centers < 1) .or. &
+        any(archive%angular < 0) .or. any(archive%group < 0) .or. &
+        any(archive%nprim <= 0) .or. any(archive%cartesian < 0) .or. &
+        any(archive%cartesian > 1) .or. any(archive%normalized < 0) .or. &
+        any(archive%normalized > 1)) return
+    archive%offsets(1) = 0
+    do i = 1, archive%n_shells
+       archive%offsets(i + 1) = archive%offsets(i) + archive%nprim(i)
+    end do
+    if (archive%offsets(archive%n_shells + 1) /= archive%n_primitives) return
+    archive%active = .true.
+  end subroutine read_neo_basis_shell_archive
+
+  subroutine write_neo_basis_shell_archive_wfx(lu)
+    type(neo_basis_shell_archive_t) :: archive
+    integer, intent(in) :: lu
+    integer :: i, center_wfx
+
+    call read_neo_basis_shell_archive(archive)
+    if (.not. archive%active) return
+    write(lu, '(A)') '<AIM NEO Species Basis Shell Archive>'
+    write(lu, '(A)') '<Species Count>'
+    write(lu, '(1X,I0)') archive%n_species
+    write(lu, '(A)') '</Species Count>'
+    write(lu, '(A)') '<Species Records>'
+    do i = 1, archive%n_species
+       center_wfx = archive%species_centers(i)
+       write(lu, '(1X,I0,1X,I0,2(1X,ES23.15))') i - 1, center_wfx, &
+            archive%species_mass(i), archive%species_charge(i)
+    end do
+    write(lu, '(A)') '</Species Records>'
+    write(lu, '(A)') '<Shell Record Count>'
+    write(lu, '(1X,I0)') archive%n_shells
+    write(lu, '(A)') '</Shell Record Count>'
+    write(lu, '(A)') '<Primitive Count>'
+    write(lu, '(1X,I0)') archive%n_primitives
+    write(lu, '(A)') '</Primitive Count>'
+    write(lu, '(A)') '<Shell Records>'
+    do i = 1, archive%n_shells
+       write(lu, '(7(1X,I0))') archive%shell_species(i) - 1, archive%shell_centers(i), &
+            archive%angular(i), archive%cartesian(i), archive%group(i), &
+            archive%normalized(i), archive%nprim(i)
+    end do
+    write(lu, '(A)') '</Shell Records>'
+    write(lu, '(A)') '<Primitive Offsets>'
+    do i = 1, archive%n_shells + 1
+       write(lu, '(1X,I0)') archive%offsets(i)
+    end do
+    write(lu, '(A)') '</Primitive Offsets>'
+    write(lu, '(A)') '<Primitive Exponents>'
+    do i = 1, archive%n_primitives
+       write(lu, '(1X,ES23.15)') archive%exponents(i)
+    end do
+    write(lu, '(A)') '</Primitive Exponents>'
+    write(lu, '(A)') '<Contraction Coefficients>'
+    do i = 1, archive%n_primitives
+       write(lu, '(1X,ES23.15)') archive%coefficients(i)
+    end do
+    write(lu, '(A)') '</Contraction Coefficients>'
+    write(lu, '(A)') '</AIM NEO Species Basis Shell Archive>'
+  end subroutine write_neo_basis_shell_archive_wfx
+
+#ifdef ENABLE_AIM_HDF5
+  subroutine write_neo_basis_shell_archive_h5(g_basis)
+    type(neo_basis_shell_archive_t) :: archive
+    integer(int64), intent(in) :: g_basis
+    integer(int64) :: g_neo
+    integer, allocatable :: species_center0(:), species_index0(:), center0(:)
+
+    call read_neo_basis_shell_archive(archive)
+    if (.not. archive%active) return
+    g_neo = mh5_create_group(g_basis, 'neo_species_shell_archive')
+    if (g_neo < 0_int64) call quit('PGA_EXPORT_WFX: cannot create NEO shell archive')
+    allocate(species_center0(archive%n_species), species_index0(archive%n_shells), &
+             center0(archive%n_shells))
+    species_center0 = archive%species_centers - 1
+    species_index0 = archive%shell_species - 1
+    center0 = archive%shell_centers - 1
+    call h5_put_i0(g_neo, 'n_species', archive%n_species)
+    call h5_put_i0(g_neo, 'n_shell_records', archive%n_shells)
+    call h5_put_i0(g_neo, 'n_primitives', archive%n_primitives)
+    call h5_put_i1(g_neo, 'species_center_index', archive%n_species, species_center0)
+    call h5_put_r1(g_neo, 'species_mass_me', archive%n_species, archive%species_mass)
+    call h5_put_r1(g_neo, 'species_charge', archive%n_species, archive%species_charge)
+    call h5_put_i1(g_neo, 'species_index', archive%n_shells, species_index0)
+    call h5_put_i1(g_neo, 'center_index', archive%n_shells, center0)
+    call h5_put_i1(g_neo, 'angular_momentum', archive%n_shells, archive%angular)
+    call h5_put_i1(g_neo, 'is_cartesian', archive%n_shells, archive%cartesian)
+    call h5_put_i1(g_neo, 'group_index', archive%n_shells, archive%group)
+    call h5_put_i1(g_neo, 'coefficients_are_normalized', archive%n_shells, archive%normalized)
+    call h5_put_i1(g_neo, 'primitive_offsets', archive%n_shells + 1, archive%offsets)
+    call h5_put_r1(g_neo, 'exponents', archive%n_primitives, archive%exponents)
+    call h5_put_r1(g_neo, 'contraction_coefficients', archive%n_primitives, archive%coefficients)
+    call mh5_close_group(g_neo)
+  end subroutine write_neo_basis_shell_archive_h5
+#endif
 
   !----------------------------------------------------------------------------
   ! Capture pre-X2C 4c Small-component RKB AO basis (/input/aobasis/5),
@@ -3050,6 +3208,7 @@ contains
     write(lu, '(A)') '<AIM Extended WFX Version>'
     write(lu, '(A)') ' AIM-WFX-3.0  DIRAC'
     write(lu, '(A)') '</AIM Extended WFX Version>'
+    call write_neo_basis_shell_archive_wfx(lu)
     write(lu, '(A)') '<PGA Extended WFX Version>'
     write(lu, '(A)') ' PGA-WFX-2.0  DIRAC'
     write(lu, '(A)') '</PGA Extended WFX Version>'
@@ -3592,6 +3751,7 @@ contains
           call mh5_close_group(g_esu)
           call mh5_close_group(g_es)
        end if
+       call write_neo_basis_shell_archive_h5(g_bas)
 
        ! /orbitals (scalar NOs + 4c Kramers spinor basis & quaternions)
        call h5_put_i0(g_orb, 'mo_count', n_occ_no)

@@ -1,7 +1,8 @@
 ! Copyright (C) 2026 Eric Brown
 subroutine dirac_neo_store(model, cartesian, energy, c, residual, cycles, ns, dimensions, large, &
                           centers, mass, charge, nsh, shell_species, shell_centers, angular, &
-                          count, nprim, alpha, coefficients, nm, pr, pi, sr, si) bind(c)
+                          shell_group, shell_cartesian, shell_normalized, count, nprim, alpha, &
+                          coefficients, nm, pr, pi, sr, si) bind(c)
   use iso_c_binding, only: c_int, c_double
   use checkpoint
   implicit none
@@ -9,6 +10,7 @@ subroutine dirac_neo_store(model, cartesian, energy, c, residual, cycles, ns, di
   real(c_double), value :: energy, c, residual
   integer(c_int), intent(in) :: dimensions(ns), large(ns), centers(ns)
   integer(c_int), intent(in) :: shell_species(nsh), shell_centers(nsh), angular(nsh), count(nsh)
+  integer(c_int), intent(in) :: shell_group(nsh), shell_cartesian(nsh), shell_normalized(nsh)
   real(c_double), intent(in) :: mass(ns), charge(ns), alpha(nprim), coefficients(nprim)
   real(c_double), intent(in) :: pr(nm), pi(nm), sr(nm), si(nm)
   character(*), parameter :: g='/result/wavefunctions/neo/'
@@ -26,6 +28,9 @@ subroutine dirac_neo_store(model, cartesian, energy, c, residual, cycles, ns, di
   call checkpoint_write(g//'shell_species', idata=int(shell_species))
   call checkpoint_write(g//'shell_centers', idata=int(shell_centers))
   call checkpoint_write(g//'shell_angular', idata=int(angular))
+  call checkpoint_write(g//'shell_group', idata=int(shell_group))
+  call checkpoint_write(g//'shell_cartesian', idata=int(shell_cartesian))
+  call checkpoint_write(g//'shell_coefficients_are_normalized', idata=int(shell_normalized))
   call checkpoint_write(g//'shell_nprim', idata=int(count))
   call checkpoint_write(g//'exponents', rdata=alpha)
   call checkpoint_write(g//'contractions', rdata=coefficients)
