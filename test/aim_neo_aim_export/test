@@ -1,0 +1,120 @@
+#!/usr/bin/env python3
+# Copyright (C) 2026 Eric C. Brown
+"""AIM export of NEO states, end to end, for H2 with one quantum proton (STO-3G electrons, one s and one p Gaussian of
+exponent 4 for the proton).
+
+* The driver (src/neo/neo_export.cpp) writes the Cartesian-primitive arrays of /result/wavefunctions/neo/aim after checking
+  that they reproduce the overlap matrices of the checkpoint (large and small blocks, every species), the orthonormality and
+  Kramers pairing of the occupied spinors, and the particle numbers.
+* utils/dirac_to_expanded_wfx.py writes the .wfx with the electrons (scalar natural orbitals for Levy-Leblond and X2C, Kramers
+  spinors with large and small components for Dirac-Coulomb) and the <Non-BO Quantum Species> block, and checks the counts and
+  the orthonormality of what it wrote with its own primitive overlaps.
+* The speed of light of **GENERAL .CVALUE reaches the checkpoint, the small component and the .wfx; the relativistic energy
+  lowering and the small-component weight follow c^-2.
+"""
+import argparse
+import os
+from pathlib import Path
+import re
+import subprocess
+import sys
+
+import h5py
+import numpy as np
+
+parser = argparse.ArgumentParser()
+parser.add_argument("--binary-dir", required=True, type=Path)
+parser.add_argument("--work-dir", required=True, type=Path)
+parser.add_argument("--verbose", action="store_true")
+options = parser.parse_args()
+binary = options.binary_dir.resolve()
+root = options.work_dir.resolve()
+root.mkdir(parents=True, exist_ok=True)
+sys.path.insert(0, str(binary))
+import dirac_to_expanded_wfx as converter  # noqa: E402  (copied next to pam by the build)
+
+env = dict(os.environ, OPENBLAS_NUM_THREADS="1", MKL_NUM_THREADS="1", OMP_NUM_THREADS="1")
+MOLECULE = "2\nH2 with one quantum proton; coordinates in angstrom\nH 0.0 0.0 0.0\nH 0.0 0.0 0.74\n"
+PICTURE = {"LL": 1, "X2C": 3, "4C": 2}
+HAMILTONIAN = {"LL": ".NONREL", "X2C": ".X2C\n.NOAMFI", "4C": ".DOSSSS"}
+
+
+def run(label, mode, cvalue=None):
+    work = root / label
+    work.mkdir(exist_ok=True)
+    general = f"**GENERAL\n.CVALUE\n{cvalue}\n" if cvalue else ""
+    (work / "case.inp").write_text(
+        "**DIRAC\n.WAVE FUNCTION\n" + general + "**HAMILTONIAN\n" + HAMILTONIAN[mode] + "\n**WAVE FUNCTION\n.SCF\n*SCF\n"
+        ".CLOSED SHELL\n2\n**MOLECULE\n*SYMMETRY\n.NOSYM\n*BASIS\n.DEFAULT\nSTO-3G\n**INTEGRALS\n.NUCMOD\n1\n**NEO\n.MODE\n"
+        + mode + "\n.QUANTUM\n2 1836.15267343\n.SHELL\n0 4.0\n.SHELL\n1 4.0\n*END OF INPUT\n")
+    (work / "case.xyz").write_text(MOLECULE)
+    subprocess.run([str(binary / "pam"), "--inp=case.inp", "--mol=case.xyz", "--scratchfull=" + str(work / "scratch"),
+                    "--noarch", "--nobackup"], cwd=work, env=env, check=True,
+                   stdout=None if options.verbose else subprocess.DEVNULL)
+    report = (work / "case.out").read_text()
+    assert "AIM export skipped" not in report, label
+    h5 = work / "case.h5"
+    with h5py.File(h5, "r") as f:
+        neo = f["result/wavefunctions/neo"]
+        aim = neo["aim"]
+        assert aim["active"][0] == 1 and neo["active"][0] == 1, label
+        assert aim["check_max_error"][0] < 1e-9, (label, aim["check_max_error"][0])
+        assert aim["mode"][0] == {"LL": 1, "X2C": 2, "4C": 4}[mode]
+        assert aim["electron_picture"][0] == PICTURE[mode]
+        assert aim["n_species"][0] == 2 and aim["species_prim_count"][0] == 4
+        assert abs(aim["species_particle_count"][0] - 1.0) < 1e-12
+        assert abs(aim["electron_count"][0] - 2.0) < 1e-12
+        light = neo["speed_of_light"][0]
+        energy = neo["energy"][0]
+        assert ("electron_spinor_small" in aim) == (mode == "4C")
+    summary = converter.convert_dirac_to_expanded_wfx(h5_path=str(h5), wfx_path=str(work / "case.wfx"))
+    assert summary["electron_count_error"] < 1e-9 and summary["neo_orthonormality_error"] < 1e-9, summary
+    assert summary["neo_nuclear_count_error"] < 1e-9 and summary["neo_export_max_check_error"] < 1e-9, summary
+    text = (work / "case.wfx").read_text()
+    assert "<Non-BO Quantum Species>" in text and text.rstrip().endswith("<End of WFX File>")
+    assert "<AIM NEO Species Basis Shell Archive>" not in text  # aim refuses its duplicated <Primitive Exponents>
+    ham = re.search(r"<Relativistic Hamiltonian>\s*(\S+)\s+(\S+)\s*</Relativistic Hamiltonian>", text)
+    if mode == "LL":
+        assert ham is None
+    else:
+        assert ham and ham.group(1) == ("X2C" if mode == "X2C" else "4C-DC") and abs(float(ham.group(2)) - light) < 1e-9
+    return {"energy": energy, "light": light, "work": work, "h5": h5}
+
+
+def small_weight(case):
+    """sum over the occupied spinors of <small|small>, from the exported primitives and the analytic overlaps."""
+    with h5py.File(case["h5"], "r") as f:
+        state = converter._read_neo_aim_state(f)
+    xyz = state["xyz"]
+    ss = converter.compute_raw_primitive_overlap(xyz[state["small_center"] - 1], state["small_lxyz"], state["small_alpha"])
+    su = state["spinor_small"][:, :, 0] + 1j * state["spinor_small"][:, :, 1]
+    sd = state["spinor_small"][:, :, 2] + 1j * state["spinor_small"][:, :, 3]
+    gram = np.conj(su) @ ss @ su.T + np.conj(sd) @ ss @ sd.T
+    return float(np.sum(state["occupation"] * np.real(np.diag(gram))))
+
+
+ll = run("ll", "LL")
+x2c = run("x2c", "X2C")
+dc = run("dc", "4C")
+c16 = run("dc-c16", "4C", cvalue=16.0)
+c8 = run("dc-c8", "4C", cvalue=8.0)
+
+# the speed of light reaches the checkpoint and the file
+assert abs(c16["light"] - 16.0) < 1e-10 and abs(c8["light"] - 8.0) < 1e-10, (c16["light"], c8["light"])
+assert abs(dc["light"] - 137.035999177) < 1e-6 and abs(ll["light"] - 137.035999177) < 1e-6
+
+# the relativistic lowering of the energy follows c^-2, and the small component carries the same weight
+low = {name: case["energy"] - ll["energy"] for name, case in (("137", dc), ("16", c16), ("8", c8))}
+assert low["137"] < 0 and low["16"] < low["137"] and low["8"] < low["16"], low
+assert 3.5 < low["8"] / low["16"] < 4.5, low
+weights = {name: small_weight(case) for name, case in (("137", dc), ("16", c16), ("8", c8))}
+assert 3.5 < weights["8"] / weights["16"] < 4.5, weights
+assert 50 < weights["16"] / weights["137"] < 100, weights  # (137.036 / 16)^2 = 73.3
+# X2C and Dirac-Coulomb energies agree to the picture-change-free decoupling error of a hydrogen molecule
+assert abs(x2c["energy"] - dc["energy"]) < 1e-6
+
+# the shell archive of the maintainer's export is written only when asked for
+archive = converter.convert_dirac_to_expanded_wfx(
+    h5_path=str(dc["h5"]), wfx_path=str(dc["work"] / "archive.wfx"), neo_shell_archive=True)
+assert "<AIM NEO Species Basis Shell Archive>" in (dc["work"] / "archive.wfx").read_text()
+print("aim_neo_aim_export: energies", {k: round(v, 9) for k, v in low.items()}, "small weights", weights)

@@ -41,6 +41,38 @@ subroutine dirac_neo_store(model, cartesian, energy, c, residual, cycles, ns, di
   call checkpoint_write(g//'active', idata=1)
 end subroutine
 
+! Export-ready arrays of the AIM primitive representation (src/neo/neo_export.cpp).
+! The group /result/wavefunctions/neo/aim holds them; its active flag is written last.
+subroutine dirac_neo_store_aim_real(name, nname, n, data) bind(c)
+  use iso_c_binding, only: c_int, c_double, c_char
+  use checkpoint
+  implicit none
+  integer(c_int), value :: nname, n
+  character(kind=c_char), intent(in) :: name(nname)
+  real(c_double), intent(in) :: data(n)
+  character(len=nname) :: key
+  integer :: i
+  do i = 1, nname
+    key(i:i) = name(i)
+  end do
+  call checkpoint_write('/result/wavefunctions/neo/aim/'//key, rdata=data)
+end subroutine
+
+subroutine dirac_neo_store_aim_int(name, nname, n, data) bind(c)
+  use iso_c_binding, only: c_int, c_char
+  use checkpoint
+  implicit none
+  integer(c_int), value :: nname, n
+  character(kind=c_char), intent(in) :: name(nname)
+  integer(c_int), intent(in) :: data(n)
+  character(len=nname) :: key
+  integer :: i
+  do i = 1, nname
+    key(i:i) = name(i)
+  end do
+  call checkpoint_write('/result/wavefunctions/neo/aim/'//key, idata=int(data))
+end subroutine
+
 subroutine neo_validate_keywords()
   use iso_fortran_env, only: iostat_end
   implicit none

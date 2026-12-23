@@ -82,5 +82,44 @@ four-component energies separately, including small-component pair repulsion.
 The controls integrate particle counts
 from the checkpoint density matrices and the overlap metric.
 
+AIM export
+----------
+
+A converged state also fills ``/result/wavefunctions/neo/aim`` (see ``utils/DIRACschema.txt``). Its arrays rewrite every
+orbital as unnormalized Cartesian primitives :math:`x^i y^j z^k e^{-\alpha r^2}`, the representation of the AIM files, and the
+driver checks them before it stores them: the rewritten basis must reproduce the large and small blocks of the stored overlap
+matrices of every species, the occupied spinors must be orthonormal and form time-reversed Kramers pairs, and the particle
+numbers must follow. A failed check is reported as ``AIM export skipped`` and leaves ``aim/active`` at zero; the SCF result is
+stored either way. The largest deviation found is printed (``NEO AIM export: ... largest self-check deviation``).
+
+* The Cartesian components of a shell, the factor :math:`f_l` of libcint's integral kernels (:math:`0.28209\ldots` for s,
+  :math:`0.48860\ldots` for p, 1 above) and the :math:`\kappa = 0` spinor transformation ``CINTc2s_ket_spinor_sf1`` (whose
+  library signature is ``(kappa, l)``, the reverse of ``cint.h``) give the primitive coefficients of every large AO. The
+  restricted-kinetic-balance small AO is :math:`(\boldsymbol\sigma\cdot\mathbf p/2c)` of its large partner, expanded on the
+  :math:`l \pm 1` primitives, with the speed of light of the calculation (``**GENERAL .CVALUE`` reaches the checkpoint, the
+  small component and the file).
+* Levy-Leblond electrons are stored as scalar natural orbitals of the spin-summed density. X2C electrons are stored as the
+  natural orbitals of the density of the two-component picture, :math:`R^{-1}` times the large block of the lifted
+  spinors with the renormalization :math:`R = S^{-1/2}(S^{-1/2}\tilde S S^{-1/2})^{-1/2}S^{1/2}`: this is not
+  :math:`\psi^\dagger\psi` of the lifted spinors, and AIM names it a two-component-picture density, not :math:`J^0`.
+  Dirac-Coulomb electrons are stored as their occupied Kramers-paired spinors with large and small components, so that
+  :math:`J_e^0 = \psi^\dagger\psi` is evaluated from the file.
+* Every quantum nucleus is stored with its primitives and its spin-summed one-body density matrix in the particle-counting
+  normalization.
+
+``pam --wfx`` (or ``utils/dirac_to_expanded_wfx.py --h5 case.h5 --wfx case.wfx``) writes the ``.wfx``: the usual header, the
+nuclei (a quantum hydrogen is listed with its charge, as the other hosts do), the electrons as above, and a
+``<Non-BO Quantum Species>`` block with one ``<Quantum Species>`` per ``.QUANTUM`` record. The converter then recomputes the
+electron count, the orthonormality and the nuclear counts with its own analytic primitive overlaps and stops if they differ.
+The AIM HDF5 file of such a state is written by ``aim convert case.wfx case.aimh5``, which keeps the species. The descriptive
+shell archive (``utils/AIM_NEO_BASIS_SHELL_ARCHIVE.md``) is written only with ``--neo-shell-archive``: its inner
+``<Primitive Exponents>`` repeats a standard tag, and ``aim`` refuses a file in which that block appears twice. The native
+writer ``src/prp/pga_wfx_export.F90`` is not reached by a NEO job, which skips the property module.
+
+``aim mc case.wfx`` of AIM then partitions the multicomponent field :math:`\Gamma_{\mathrm{MC}}^{\mathrm{rel}} =
+J_e^0 + (m_e/m_p)\rho_p` (Dirac-Coulomb electrons) or :math:`\Gamma_{\mathrm{MC}}` (Levy-Leblond) into its zero-flux basins.
+The ``aim_neo_aim_export`` regression runs H2 with one quantum proton in all three modes and at three speeds of light and
+checks the arrays, the file, and the :math:`c^{-2}` scaling of the energy lowering and of the small-component weight.
+
 See `the nuclear Hartree-product equations <https://pubs.aip.org/aip/jcp/article/164/7/074103/3380084/Efficient-and-robust-optimization-of-nuclear-and>`_
 and `the DIRAC discussion of X2C decoupling <https://www.diracprogram.org/doc/release-22/tutorials/two_component_hamiltonians/x2c_mol_loc.html>`_.

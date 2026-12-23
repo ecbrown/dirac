@@ -5,6 +5,7 @@
 extern "C" {
 #include <cint_funcs.h>
 }
+#include "neo_export.hpp"
 #include <algorithm>
 #include <cctype>
 #include <cmath>
@@ -452,6 +453,58 @@ extern "C" void dirac_neo_store(int, int, double, double, double, int, int, cons
                                 const double *, const double *, int, const double *, const double *,
                                 const double *, const double *);
 
+extern "C" void dirac_neo_store_aim_real(const char *, int, int, const double *);
+extern "C" void dirac_neo_store_aim_int(const char *, int, int, const int *);
+
+// Cartesian-primitive arrays for AIM (neo_export.cpp). The state itself is already stored, so a
+// failure here is reported and the arrays are left inactive instead of discarding the calculation.
+void export_aim(const Config &cfg, const Molecule &mol, const vector<Species> &species,
+                const vector<Matrix> &density, double light) {
+    try {
+        neo_export::Input in;
+        in.mode = cfg.mode == "LL" ? 1 : cfg.mode == "X2C" ? 2 : 4;
+        in.cartesian = cfg.cartesian;
+        in.light = light;
+        for (size_t i = 0; i < mol.xyz.size(); ++i) {
+            in.xyz.push_back({mol.xyz[i][0], mol.xyz[i][1], mol.xyz[i][2]});
+            in.nuclear_charge.push_back(mol.charges[i]);
+        }
+        for (const auto &q : cfg.nuclei)
+            in.quantum_center.push_back(q.center);
+        for (size_t a = 0; a < species.size(); ++a) {
+            neo_export::Species s;
+            s.mass = species[a].mass;
+            s.charge = species[a].charge;
+            s.occupation = species[a].occ;
+            s.dimension = species[a].n;
+            s.large = species[a].large;
+            for (const auto &sh : a > 0 ? cfg.nuclei[a - 1].shells : mol.shells)
+                s.shells.push_back({sh.atom, sh.l, sh.exps, sh.coeffs});
+            s.density = density[a];
+            s.overlap = species[a].s;
+            s.positive = species[a].positive;
+            in.species.push_back(std::move(s));
+        }
+        auto out = neo_export::build(in);
+        const int zero = 0, nsp = static_cast<int>(species.size());
+        dirac_neo_store_aim_int("active", 6, 1, &zero);
+        dirac_neo_store_aim_int("n_species", 9, 1, &nsp);
+        for (const auto &r : out.reals)
+            dirac_neo_store_aim_real(r.first.c_str(), static_cast<int>(r.first.size()),
+                                     static_cast<int>(r.second.size()), r.second.data());
+        for (const auto &r : out.ints)
+            dirac_neo_store_aim_int(r.first.c_str(), static_cast<int>(r.first.size()),
+                                    static_cast<int>(r.second.size()), r.second.data());
+        const int one = 1;
+        dirac_neo_store_aim_int("active", 6, 1, &one);
+        std::cout << "NEO AIM export: " << (cfg.mode == "LL" ? "scalar" : cfg.mode == "X2C" ? "2c-picture" : "J0")
+                  << " electron field, " << nsp - 1 << " quantum species, largest self-check deviation "
+                  << std::setprecision(3) << out.max_check_error << "\n";
+    } catch (const std::exception &e) {
+        std::cerr << "DIRAC NEO: AIM export skipped: " << e.what() << "\n";
+    }
+}
+
 void checkpoint(const Config &cfg, const Molecule &mol, const vector<Species> &species,
                 const vector<Matrix> &density, double energy, double light, double residual,
                 int cycles) {
@@ -499,6 +552,7 @@ void checkpoint(const Config &cfg, const Molecule &mol, const vector<Species> &s
                     shellcart.data(), shellnorm.data(), nprim.data(), alpha.size(),
                     alpha.data(), coef.data(), pr.size(), pr.data(), pi.data(), sr.data(),
                     si.data());
+    export_aim(cfg, mol, species, density, light);
 }
 void solve(const Molecule &mol, const Config &cfg, int ne, double light, int64_t words) {
     require(std::isfinite(light) && light > 0, "invalid speed of light");

@@ -118,6 +118,38 @@ density_real     real      array     required    # column-major AO density matri
 density_imag     real      array     required    # imaginary parts, same order
 overlap_real     real      array     required    # overlap matrices in the same AO basis/order
 overlap_imag     real      array     required    # imaginary parts of overlap matrices
+aim              composite single    optional    # Cartesian-primitive representation of this state for the AIM export
+*end
+
+*aim
+active           integer   single    optional    # 1 after every array of this group is written, 0 while it is being written
+n_species        integer   single    required    # electrons plus quantum nuclei
+mode             integer   single    required    # 1 = Levy-Leblond, 2 = X2C, 4 = Dirac-Coulomb
+electron_picture integer   single    required    # 1 = scalar density, 2 = four-component J0 = psi^+ psi, 3 = two-component (X2C) picture
+electron_count   real      single    required    # number of electrons, from Tr(P S)
+check_max_error  real      single    required    # largest deviation found by the export self-checks (overlap, orthonormality, Kramers pairing, counts)
+nuclear_xyz      real      array     required    # coordinates of every molecular center, bohr, three per center
+nuclear_charge   real      array     required    # classical charge of each center; a quantum center carries its nuclear charge
+electron_large_prim_center integer array required # one-based center of each large-component primitive
+electron_large_prim_lxyz   integer array required # Cartesian powers (lx, ly, lz) of each large-component primitive, three per primitive
+electron_large_prim_alpha  real    array required # exponent of each large-component primitive, bohr^-2
+electron_small_prim_center integer array optional # one-based center of each small-component primitive (four-component electrons)
+electron_small_prim_lxyz   integer array optional # Cartesian powers of each small-component primitive, three per primitive
+electron_small_prim_alpha  real    array optional # exponent of each small-component primitive, bohr^-2
+electron_spinor_occupation real    array optional # occupation of each exported spinor (1, or 1/2 for a single electron)
+electron_spinor_pair       integer array optional # Kramers pair index of each spinor, from 1
+electron_spinor_partner    integer array optional # +1 for the first spinor of a pair, -1 for its time-reversed partner
+electron_spinor_large      real    array optional # [spinor][primitive][alpha re, alpha im, beta re, beta im], unnormalized primitives
+electron_spinor_small      real    array optional # same for the small component, including the factor 1/(2c) of sigma.p
+electron_no_occupation     real    array optional # scalar natural-orbital occupations of the spin-summed density (Levy-Leblond electrons)
+electron_no_coefficient    real    array optional # [orbital][large primitive] natural-orbital coefficients, unnormalized primitives
+species_prim_count         integer array optional # primitives of each quantum nucleus, in species order
+species_prim_center        integer array optional # one-based center of each primitive, species concatenated
+species_prim_lxyz          integer array optional # Cartesian powers, three per primitive
+species_prim_xyz           real    array optional # center coordinates of each primitive, bohr, three per primitive
+species_prim_alpha         real    array optional # exponent of each primitive, bohr^-2
+species_rdm1               real    array optional # spin-summed one-body density matrix on the primitives, particle counting, row-major per species
+species_particle_count     real    array optional # Tr(rdm1 S) of each quantum nucleus
 *end
 
 *ccsdg

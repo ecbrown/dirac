@@ -1994,6 +1994,436 @@ def _append_neo_basis_shell_archive(out_lines: List[str], archive: Dict[str, np.
     w("</AIM NEO Species Basis Shell Archive>")
 
 
+# ---------------------------------------------------------------------------
+# NEO (nuclear-electronic Hartree-Fock) states: electrons plus quantum nuclei
+# ---------------------------------------------------------------------------
+# The driver (src/neo/neo.cpp, neo_export.cpp) stores the state of /result/wavefunctions/neo as
+# unnormalized Cartesian primitives under /result/wavefunctions/neo/aim, after checking that they
+# reproduce its overlap matrices. This section only formats them. Conventions of the file:
+#   * Levy-Leblond electrons: scalar natural orbitals of the spin-summed density, no relativistic
+#     block (a nonrelativistic density, Gamma_MC with the nuclear species);
+#   * X2C electrons: scalar natural orbitals of the two-component PICTURE density (renormalized
+#     large components, not psi^+ psi of the lifted spinors), with <Relativistic Hamiltonian> X2C;
+#   * Dirac-Coulomb electrons: occupied Kramers-paired spinors with large and restricted-balance
+#     small components, so that J^0 = psi^+ psi is evaluated from the file;
+#   * every quantum nucleus is a <Quantum Species> with its spin-summed primitive 1-RDM
+#     (particle counting). The nuclear center of a quantum hydrogen is listed among the nuclei with
+#     its charge, as in the multicomponent files of the other hosts.
+_NEO_PICTURE_NAMES = {1: "nonrelativistic density", 2: "Dirac-picture J0", 3: "2c-picture density"}
+_NEO_ISOTOPES = (("H", 1836.15267343), ("D", 3670.48296788), ("T", 5496.92153573))
+
+
+def _neo_aim_array(group: h5py.Group, name: str, dtype: Any, required: bool = True) -> np.ndarray:
+    if name not in group:
+        if required:
+            raise ValueError(f"NEO AIM arrays: dataset '{name}' is missing from {group.name}")
+        return np.zeros(0, dtype=dtype)
+    return np.asarray(group[name][:], dtype=dtype).reshape(-1)
+
+
+def _read_neo_aim_state(f: h5py.File) -> Optional[Dict[str, Any]]:
+    """The exported primitive representation of an active NEO state, or None for any other checkpoint."""
+    root = "result/wavefunctions/neo"
+    if root not in f or "active" not in f[root]:
+        return None
+    if int(np.asarray(f[root]["active"][()]).reshape(-1)[0]) != 1:
+        return None
+    if "aim" not in f[root]:
+        raise ValueError("The NEO state has no /aim group: it was written by a driver without the AIM export.")
+    g = f[root + "/aim"]
+    if int(np.asarray(g["active"][()]).reshape(-1)[0]) != 1:
+        raise ValueError("The NEO AIM arrays are inactive: the driver reported 'AIM export skipped' in its output.")
+    neo = f[root]
+    st: Dict[str, Any] = {
+        "mode": int(_neo_aim_array(g, "mode", np.int64)[0]),
+        "picture": int(_neo_aim_array(g, "electron_picture", np.int64)[0]),
+        "n_electrons": float(_neo_aim_array(g, "electron_count", np.float64)[0]),
+        "n_species": int(_neo_aim_array(g, "n_species", np.int64)[0]),
+        "energy": float(_neo_aim_array(neo, "energy", np.float64)[0]),
+        "c_au": float(_neo_aim_array(neo, "speed_of_light", np.float64)[0]),
+        "mass": _neo_aim_array(neo, "mass", np.float64),
+        "centers": _neo_aim_array(neo, "centers", np.int64),
+        "check_max_error": float(_neo_aim_array(g, "check_max_error", np.float64)[0]),
+        "xyz": _neo_aim_array(g, "nuclear_xyz", np.float64).reshape(-1, 3),
+        "charge": _neo_aim_array(g, "nuclear_charge", np.float64),
+        "large_center": _neo_aim_array(g, "electron_large_prim_center", np.int64),
+        "large_lxyz": _neo_aim_array(g, "electron_large_prim_lxyz", np.int64).reshape(-1, 3),
+        "large_alpha": _neo_aim_array(g, "electron_large_prim_alpha", np.float64),
+    }
+    n_sp = st["n_species"]
+    if st["mass"].size != n_sp or st["centers"].size != n_sp or st["xyz"].shape[0] != st["charge"].size:
+        raise ValueError("NEO AIM arrays: inconsistent species or center counts")
+    if st["mode"] == 4:
+        st.update(
+            small_center=_neo_aim_array(g, "electron_small_prim_center", np.int64),
+            small_lxyz=_neo_aim_array(g, "electron_small_prim_lxyz", np.int64).reshape(-1, 3),
+            small_alpha=_neo_aim_array(g, "electron_small_prim_alpha", np.float64),
+            occupation=_neo_aim_array(g, "electron_spinor_occupation", np.float64),
+            pair=_neo_aim_array(g, "electron_spinor_pair", np.int64),
+            partner=_neo_aim_array(g, "electron_spinor_partner", np.int64),
+        )
+        n_spin = st["occupation"].size
+        st["spinor_large"] = _neo_aim_array(g, "electron_spinor_large", np.float64).reshape(n_spin, -1, 4)
+        st["spinor_small"] = _neo_aim_array(g, "electron_spinor_small", np.float64).reshape(n_spin, -1, 4)
+    else:
+        st.update(
+            no_occupation=_neo_aim_array(g, "electron_no_occupation", np.float64),
+            no_coefficient=_neo_aim_array(g, "electron_no_coefficient", np.float64),
+        )
+        st["no_coefficient"] = st["no_coefficient"].reshape(st["no_occupation"].size, -1)
+    counts = _neo_aim_array(g, "species_prim_count", np.int64, required=n_sp > 1)
+    species: List[Dict[str, Any]] = []
+    first = 0
+    rdm_first = 0
+    center = _neo_aim_array(g, "species_prim_center", np.int64, required=n_sp > 1)
+    lxyz = _neo_aim_array(g, "species_prim_lxyz", np.int64, required=n_sp > 1).reshape(-1, 3)
+    pxyz = _neo_aim_array(g, "species_prim_xyz", np.float64, required=n_sp > 1).reshape(-1, 3)
+    alpha = _neo_aim_array(g, "species_prim_alpha", np.float64, required=n_sp > 1)
+    rdm = _neo_aim_array(g, "species_rdm1", np.float64, required=n_sp > 1)
+    count = _neo_aim_array(g, "species_particle_count", np.float64, required=n_sp > 1)
+    if counts.size != n_sp - 1:
+        raise ValueError("NEO AIM arrays: species primitive counts do not match the species count")
+    for k, npr in enumerate(counts):
+        npr = int(npr)
+        species.append(
+            {
+                "mass": float(st["mass"][k + 1]),
+                "center_index": int(st["centers"][k + 1]),
+                "count": float(count[k]),
+                "center": center[first : first + npr],
+                "lxyz": lxyz[first : first + npr],
+                "xyz": pxyz[first : first + npr],
+                "alpha": alpha[first : first + npr],
+                "rdm1": rdm[rdm_first : rdm_first + npr * npr].reshape(npr, npr),
+            }
+        )
+        first += npr
+        rdm_first += npr * npr
+    st["species"] = species
+    names: List[str] = []
+    if "input/molecule/symbols" in f and len(f["input/molecule/symbols"]) == st["charge"].size:
+        names = [
+            (x.decode("utf-8", errors="replace") if isinstance(x, (bytes, np.bytes_)) else str(x)).strip()
+            for x in f["input/molecule/symbols"][:]
+        ]
+    if not names:
+        names = [ATOMIC_SYMBOLS.get(int(round(z)), "X") for z in st["charge"]]
+    st["names"] = [f"{nm}{i + 1}" for i, nm in enumerate(names)]
+    st["atomic_numbers"] = [int(round(z)) for z in st["charge"]]
+    return st
+
+
+def _neo_types(lxyz: np.ndarray) -> np.ndarray:
+    try:
+        return np.asarray([LMN_TO_WFX_TYPE[(int(a), int(b), int(c))] for a, b, c in lxyz], dtype=np.int64)
+    except KeyError as exc:
+        raise ValueError(f"NEO export: Cartesian powers {exc} are beyond the WFX primitive table") from None
+
+
+def _neo_species_labels(species: List[Dict[str, Any]]) -> List[str]:
+    labels: List[str] = []
+    for k, sp in enumerate(species):
+        base = "Q%d" % (k + 1)
+        for symbol, mass in _NEO_ISOTOPES:
+            if abs(sp["mass"] - mass) < 1e-3 * mass:
+                base = symbol
+                break
+        label = base
+        n = 1
+        while label in labels:
+            n += 1
+            label = f"{base}_{n}"
+        labels.append(label)
+    return labels
+
+
+def _neo_lines(st: Dict[str, Any], title: str) -> List[str]:
+    out: List[str] = []
+    w = out.append
+
+    def f17(x: float) -> str:
+        return f"{float(x):.17e}"
+
+    n_nuc = st["xyz"].shape[0]
+    n_e = st["n_electrons"]
+    n_e_int = int(round(n_e))
+    n_alpha = (n_e_int + 1) // 2
+    w("<AIM Extended WFX Version>")
+    w(" AIM-WFX-3.0  DIRAC")
+    w("</AIM Extended WFX Version>")
+    w("<PGA Extended WFX Version>")
+    w(" PGA-WFX-2.0  DIRAC")
+    w("</PGA Extended WFX Version>")
+    w("<Title>")
+    w(" " + title)
+    w("</Title>")
+    w("<Keywords>")
+    w(" GTO")
+    w("</Keywords>")
+    w("<Model>")
+    w(" NEO-HF " + {1: "LEVY-LEBLOND", 2: "X2C", 4: "4C-DC"}[st["mode"]])
+    w("</Model>")
+    w("<Number of Nuclei>")
+    w(f" {n_nuc}")
+    w("</Number of Nuclei>")
+    w("<Number of Primitives>")
+    w(f" {st['large_alpha'].size}")
+    w("</Number of Primitives>")
+    if st["mode"] != 4:
+        w("<Number of Occupied Molecular Orbitals>")
+        w(f" {st['no_occupation'].size}")
+        w("</Number of Occupied Molecular Orbitals>")
+    w("<Number of Perturbations>")
+    w(" 0")
+    w("</Number of Perturbations>")
+    w("<Net Charge>")
+    w(f" {float(np.sum(st['charge'])) - n_e:.1f}")
+    w("</Net Charge>")
+    w("<Number of Electrons>")
+    w(f" {n_e_int}")
+    w("</Number of Electrons>")
+    w("<Number of Alpha Electrons>")
+    w(f" {n_alpha}")
+    w("</Number of Alpha Electrons>")
+    w("<Number of Beta Electrons>")
+    w(f" {n_e_int - n_alpha}")
+    w("</Number of Beta Electrons>")
+    w("<Electronic Spin Multiplicity>")
+    w(f" {n_alpha - (n_e_int - n_alpha) + 1}")
+    w("</Electronic Spin Multiplicity>")
+    w("<Nuclear Names>")
+    for nm in st["names"]:
+        w(f" {nm}")
+    w("</Nuclear Names>")
+    w("<Atomic Numbers>")
+    for z in st["atomic_numbers"]:
+        w(f" {z}")
+    w("</Atomic Numbers>")
+    w("<Nuclear Charges>")
+    for z in st["charge"]:
+        w(" " + f17(z))
+    w("</Nuclear Charges>")
+    w("<Nuclear Cartesian Coordinates>")
+    for xyz in st["xyz"]:
+        w(" " + " ".join(f17(v) for v in xyz))
+    w("</Nuclear Cartesian Coordinates>")
+    w("<Primitive Centers>")
+    w(fmt_ints_5(st["large_center"]))
+    w("</Primitive Centers>")
+    w("<Primitive Types>")
+    w(fmt_ints_5(_neo_types(st["large_lxyz"])))
+    w("</Primitive Types>")
+    w("<Primitive Exponents>")
+    w(fmt_floats_5(st["large_alpha"], decimals=16))
+    w("</Primitive Exponents>")
+    if st["mode"] != 4:
+        w("<Molecular Orbital Occupation Numbers>")
+        w(fmt_floats_5(st["no_occupation"]))
+        w("</Molecular Orbital Occupation Numbers>")
+        w("<Molecular Orbital Energies>")
+        w(fmt_floats_5(np.zeros(st["no_occupation"].size)))
+        w("</Molecular Orbital Energies>")
+        w("<Molecular Orbital Spin Types>")
+        for _ in range(st["no_occupation"].size):
+            w(" Alpha and Beta")
+        w("</Molecular Orbital Spin Types>")
+        w("<Molecular Orbital Primitive Coefficients>")
+        for k, coefficients in enumerate(st["no_coefficient"], start=1):
+            w("<MO Number>")
+            w(f" {k}")
+            w("</MO Number>")
+            w(fmt_floats_5(coefficients, decimals=16))
+        w("</Molecular Orbital Primitive Coefficients>")
+    if st["mode"] == 2:
+        w("<Relativistic 4c and X2C Spinor Blocks>")
+        w("<Relativistic Hamiltonian>")
+        w(f" X2C  {st['c_au']:22.15E}")
+        w("</Relativistic Hamiltonian>")
+        w("</Relativistic 4c and X2C Spinor Blocks>")
+    if st["mode"] == 4:
+        n_sp = st["occupation"].size
+        w("<Relativistic 4c and X2C Spinor Blocks>")
+        w("<Relativistic Hamiltonian>")
+        w(f" 4C-DC  {st['c_au']:22.15E}")
+        w("</Relativistic Hamiltonian>")
+        w("<Nuclear Charge Distribution>")
+        w(" POINT")
+        w("</Nuclear Charge Distribution>")
+        w("<Nuclear Gaussian Exponents>")
+        w(fmt_floats_5(np.zeros(n_nuc), decimals=16))
+        w("</Nuclear Gaussian Exponents>")
+        w("<Kramers Symmetry Mode>")
+        w(" KR")
+        w("</Kramers Symmetry Mode>")
+        w("<Small Component Primitive Count>")
+        w(f" {st['small_alpha'].size}")
+        w("</Small Component Primitive Count>")
+        w("<Small Component Primitive Centers>")
+        w(fmt_ints_5(st["small_center"]))
+        w("</Small Component Primitive Centers>")
+        w("<Small Component Primitive Types>")
+        w(fmt_ints_5(_neo_types(st["small_lxyz"])))
+        w("</Small Component Primitive Types>")
+        w("<Small Component Primitive Exponents>")
+        w(fmt_floats_5(st["small_alpha"], decimals=16))
+        w("</Small Component Primitive Exponents>")
+        w("<Kramers Spinor Count>")
+        w(f" {n_sp}")
+        w("</Kramers Spinor Count>")
+        w("<Kramers Pair Spinor Count>")
+        w(f" {n_sp // 2}")
+        w("</Kramers Pair Spinor Count>")
+        w("<Quaternion Kramers Spinor Basis>")
+        for j in range(n_sp):
+            w("<Spinor Number>")
+            w(f" {j + 1}")
+            w("</Spinor Number>")
+            w(f" {int(st['pair'][j])} {int(st['partner'][j]):+d} UNAVAILABLE {st['occupation'][j]:.16e} 0")
+            w("<Large Spinor AlphaRe AlphaIm BetaRe BetaIm>")
+            for row in st["spinor_large"][j]:
+                w(" " + " ".join(f"{v:22.15E}" for v in row))
+            w("</Large Spinor AlphaRe AlphaIm BetaRe BetaIm>")
+            w("<Small Spinor AlphaRe AlphaIm BetaRe BetaIm>")
+            for row in st["spinor_small"][j]:
+                w(" " + " ".join(f"{v:22.15E}" for v in row))
+            w("</Small Spinor AlphaRe AlphaIm BetaRe BetaIm>")
+        w("</Quaternion Kramers Spinor Basis>")
+        w("</Relativistic 4c and X2C Spinor Blocks>")
+    # quantum nuclei
+    labels = _neo_species_labels(st["species"])
+    w("<Non-BO Quantum Species>")
+    w("<Number of Quantum Species>")
+    w(f" {len(st['species'])}")
+    w("</Number of Quantum Species>")
+    w("<Coordinate Frame>")
+    w(" lab_pinned")
+    w("</Coordinate Frame>")
+    w("<RDM Normalization>")
+    w(" PARTICLE_COUNTING")
+    w("</RDM Normalization>")
+    for sp, label in zip(st["species"], labels):
+        npr = sp["alpha"].size
+        w("<Quantum Species>")
+        w("<Species Symbol>")
+        w(f" {label}")
+        w("</Species Symbol>")
+        w("<Species Mass Me>")
+        w(" " + f17(sp["mass"]))
+        w("</Species Mass Me>")
+        w("<Species Charge>")
+        w(" 1.0")
+        w("</Species Charge>")
+        w("<Species Spin>")
+        w(" 0.5")
+        w("</Species Spin>")
+        w("<Species Statistics>")
+        w(" FERMION")
+        w("</Species Statistics>")
+        w("<Species Particle Count>")
+        w(" " + f17(sp["count"]))
+        w("</Species Particle Count>")
+        w("<Species Number of Primitives>")
+        w(f" {npr}")
+        w("</Species Number of Primitives>")
+        w("<Species Primitive Centers>")
+        for xyz in sp["xyz"]:
+            w(" " + " ".join(f17(v) for v in xyz))
+        w("</Species Primitive Centers>")
+        w("<Species Primitive Types>")
+        w(fmt_ints_5(_neo_types(sp["lxyz"])))
+        w("</Species Primitive Types>")
+        w("<Species Primitive Exponents>")
+        w(fmt_floats_5(sp["alpha"], decimals=16))
+        w("</Species Primitive Exponents>")
+        w("<Species Primitive Exponents Lx Ly Lz>")
+        w(fmt_ints_5(sp["lxyz"].reshape(-1)))
+        w("</Species Primitive Exponents Lx Ly Lz>")
+        w("<Species Primitive 1-RDM>")
+        w(fmt_floats_5(sp["rdm1"].reshape(-1), decimals=16))
+        w("</Species Primitive 1-RDM>")
+        w("</Quantum Species>")
+    w("</Non-BO Quantum Species>")
+    return out
+
+
+def convert_neo_state_to_wfx(f: h5py.File, st: Dict[str, Any], wfx_path: str, archive: Optional[Dict[str, Any]],
+                             summary_json_path: Optional[str]) -> Dict[str, Any]:
+    """Write the WFX of an active NEO state; returns the summary of convert_dirac_to_expanded_wfx."""
+    labels = _neo_species_labels(st["species"])
+    count, ortho, nuclear = _neo_independent_check(st)
+    if abs(count - st["n_electrons"]) > 1e-8 or ortho > 1e-8 or nuclear > 1e-8:
+        raise ValueError(
+            f"NEO export check failed: electrons {count:.12f} (expected {st['n_electrons']:.0f}), "
+            f"orthonormality {ortho:.2e}, nuclear counts {nuclear:.2e}"
+        )
+    title = (
+        f"DIRAC NEO-HF, {ham_name(st)} electrons ({_NEO_PICTURE_NAMES[st['picture']]}), quantum nuclei "
+        f"{' '.join(labels)}; E(total) = {st['energy']:.12f} Eh"
+    )
+    lines = _neo_lines(st, title)
+    if archive is not None:
+        # the descriptive shell archive of the maintainer's export, before the species and state blocks
+        shell: List[str] = []
+        _append_neo_basis_shell_archive(shell, archive)
+        at = lines.index("<Title>")
+        lines[at:at] = shell
+    lines.append("<End of WFX File>")
+    out_dir = os.path.dirname(os.path.abspath(wfx_path))
+    os.makedirs(out_dir, exist_ok=True)
+    with open(wfx_path, "w", encoding="utf-8") as fh:
+        fh.write("\n".join(lines) + "\n")
+    summary = {
+        "wfx_path": wfx_path,
+        "hamiltonian": {1: "LEVY-LEBLOND", 2: "X2C", 4: "4C-DC"}[st["mode"]],
+        "neo_electron_picture": _NEO_PICTURE_NAMES[st["picture"]],
+        "neo_speed_of_light_au": st["c_au"],
+        "neo_energy_hartree": st["energy"],
+        "neo_quantum_species": labels,
+        "neo_export_max_check_error": st["check_max_error"],
+        "n_prim_large": int(st["large_alpha"].size),
+        "n_prim_small": int(st["small_alpha"].size) if st["mode"] == 4 else 0,
+        "integrated_psi_dag_psi": count,
+        "electron_count_error": abs(count - st["n_electrons"]),
+        "neo_orthonormality_error": ortho,
+        "neo_nuclear_count_error": nuclear,
+    }
+    if summary_json_path:
+        os.makedirs(os.path.dirname(os.path.abspath(summary_json_path)), exist_ok=True)
+        with open(summary_json_path, "w", encoding="utf-8") as fj:
+            json.dump(summary, fj, indent=2)
+    return summary
+
+
+def ham_name(st: Dict[str, Any]) -> str:
+    return {1: "Levy-Leblond", 2: "X2C", 4: "Dirac-Coulomb"}[st["mode"]]
+
+
+def _neo_independent_check(st: Dict[str, Any]) -> Tuple[float, float, float]:
+    """Electron count, orthonormality error and nuclear counts from the stored arrays, with the analytic
+    primitive overlaps of this module (the driver checked the same quantities with its own)."""
+    xyz = st["xyz"]
+    sl = compute_raw_primitive_overlap(xyz[st["large_center"] - 1], st["large_lxyz"], st["large_alpha"])
+    if st["mode"] == 4:
+        ss = compute_raw_primitive_overlap(xyz[st["small_center"] - 1], st["small_lxyz"], st["small_alpha"])
+        lu = st["spinor_large"][:, :, 0] + 1j * st["spinor_large"][:, :, 1]
+        ld = st["spinor_large"][:, :, 2] + 1j * st["spinor_large"][:, :, 3]
+        su = st["spinor_small"][:, :, 0] + 1j * st["spinor_small"][:, :, 1]
+        sd = st["spinor_small"][:, :, 2] + 1j * st["spinor_small"][:, :, 3]
+        gram = (np.conj(lu) @ sl @ lu.T + np.conj(ld) @ sl @ ld.T + np.conj(su) @ ss @ su.T + np.conj(sd) @ ss @ sd.T)
+        count = float(np.real(np.sum(st["occupation"] * np.real(np.diag(gram)))))
+        ortho = float(np.max(np.abs(gram - np.eye(gram.shape[0]))))
+    else:
+        c = st["no_coefficient"]
+        gram = c @ sl @ c.T
+        count = float(np.sum(st["no_occupation"] * np.diag(gram)))
+        ortho = float(np.max(np.abs(gram - np.eye(gram.shape[0]))))
+    nuclear = 0.0
+    for sp in st["species"]:
+        s_sp = compute_raw_primitive_overlap(sp["xyz"], sp["lxyz"], sp["alpha"])
+        nuclear = max(nuclear, abs(float(np.sum(sp["rdm1"] * s_sp)) - sp["count"]))
+    return count, ortho, nuclear
+
+
 def convert_dirac_to_expanded_wfx(
     h5_path: str,
     wfx_path: str,
@@ -2004,6 +2434,7 @@ def convert_dirac_to_expanded_wfx(
     state_root: Optional[int] = None,
     state_symmetry: Optional[int] = None,
     wfx_h5_path: Optional[str] = None,
+    neo_shell_archive: bool = False,
 ) -> Dict[str, Any]:
     is_krci_gascip = section == "krci-gascip"
     is_mp2_unrelaxed = section == "mp2-unrelaxed"
@@ -2022,6 +2453,23 @@ def convert_dirac_to_expanded_wfx(
 
     with h5py.File(h5_path, "r") as f:
         neo_basis_archive = _read_neo_basis_shell_archive(f)
+        neo_state = _read_neo_aim_state(f)
+        if neo_state is not None:
+            # The descriptive shell archive repeats the standard tag <Primitive Exponents> inside its own block, which
+            # aim refuses as a duplicated block, so a NEO file carries it only when asked for.
+            summary = convert_neo_state_to_wfx(
+                f, neo_state, wfx_path, neo_basis_archive if neo_shell_archive else None, summary_json_path
+            )
+            if wfx_h5_path:
+                # The writer below has no /multicomponent group: an AIM HDF5 file written here would read as an
+                # electronic-only state. aim writes it from the .wfx, with the quantum species.
+                summary["neo_aimh5"] = "not written"
+                print(
+                    f"  [PGA-WFX-2.0] NEO state: {wfx_h5_path} is not written by this converter (it has no quantum "
+                    f"species); run `aim convert {wfx_path} {wfx_h5_path}`",
+                    file=sys.stderr,
+                )
+            return summary
         inp_lines: List[str] = []
         if "input/dirac_inp" in f:
             inp_lines = [
@@ -5634,6 +6082,9 @@ def main() -> int:
     parser.add_argument("--state-symmetry", type=int, default=None,
                         help="Original DIRAC symmetry index (required for --section krci-gascip)")
     parser.add_argument("--summary-json", default=None, help="Optional path to write JSON summary")
+    parser.add_argument("--neo-shell-archive", action="store_true",
+                        help="NEO states: also write the <AIM NEO Species Basis Shell Archive> block (aim cannot load a "
+                             "file that carries it until its inner tag names no longer repeat standard ones)")
     parser.add_argument("--quiet", action="store_true", help="Suppress stdout summary")
     args = parser.parse_args()
 
@@ -5669,6 +6120,7 @@ def main() -> int:
         state_root=args.state_root,
         state_symmetry=args.state_symmetry,
         wfx_h5_path=args.aimh5,
+        neo_shell_archive=args.neo_shell_archive,
     )
     if not args.quiet:
         print(
