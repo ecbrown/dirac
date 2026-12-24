@@ -79,8 +79,8 @@ class TestDiracExpandedWFX(unittest.TestCase):
         (wdir / "mol.mol").write_text(mol_txt, encoding="utf-8")
         (wdir / "job.inp").write_text(inp_txt, encoding="utf-8")
         cmd = [str(self.pam_bin), "--noarch", "--nobackup", "--wfx", "--mol=mol.mol", "--inp=job.inp"]
-        if get_spec and "DIRAC.wfx=fortran.wfx" in get_spec and "DIRAC.aim.h5" not in get_spec:
-            get_spec = f"{get_spec} DIRAC.aim.h5=fortran.aim.h5"
+        if get_spec and "DIRAC.wfx=fortran.wfx" in get_spec and "DIRAC.aimh5" not in get_spec:
+            get_spec = f"{get_spec} DIRAC.aimh5=fortran.aimh5"
         if get_spec:
             cmd.append(f"--get={get_spec}")
         proc = subprocess.run(cmd, cwd=str(wdir), capture_output=True, text=True)
@@ -91,13 +91,13 @@ class TestDiracExpandedWFX(unittest.TestCase):
         )
         wfx = wdir / "job_mol.wfx"
         self.assertTrue(wfx.is_file(), f"Expected {wfx} to be generated")
-        aim_h5 = wdir / "job_mol.aim.h5"
+        aim_h5 = wdir / "job_mol.aimh5"
         self.assertTrue(aim_h5.is_file(), f"Expected {aim_h5} to be generated")
         verify_aimh5_against_wfx(wfx, aim_h5)
         if get_spec and "DIRAC.wfx=fortran.wfx" in get_spec:
             self.assertTrue((wdir / "fortran.wfx").is_file(), f"Expected {wdir / 'fortran.wfx'} to be fetched")
-            self.assertTrue((wdir / "fortran.aim.h5").is_file(), f"Expected {wdir / 'fortran.aim.h5'} to be fetched")
-            verify_aimh5_against_wfx(wdir / "fortran.wfx", wdir / "fortran.aim.h5")
+            self.assertTrue((wdir / "fortran.aimh5").is_file(), f"Expected {wdir / 'fortran.aimh5'} to be fetched")
+            verify_aimh5_against_wfx(wdir / "fortran.wfx", wdir / "fortran.aimh5")
         return wdir
 
     def _assert_required_tags(self, wfx_text: str, require_small: bool, require_si: bool = False) -> None:
@@ -268,7 +268,7 @@ name=ed id_grid=1 purpose=visualization outpri=yes export=hdf5 file_out=ed.h5
         py_wfx = wdir / "job_mol.wfx"
         ft_wfx = wdir / "fortran.wfx"
         self.assertTrue(ft_wfx.is_file())
-        with h5py.File(wdir / "fortran.aim.h5") as data:
+        with h5py.File(wdir / "fortran.aimh5") as data:
             system = data["system"]
             self.assertEqual(system["model"][()].decode(), "4C-DHF")
             self.assertEqual(system["is_four_component"][()], 1)
@@ -308,7 +308,7 @@ name=ed id_grid=1 purpose=visualization outpri=yes export=hdf5 file_out=ed.h5
                     wfx = (work / (stem + ".wfx")).read_text()
                     self.assertRegex(wfx, r"<Model>\s*4C-DKS-" + functional + r"\s*</Model>")
                     self.assertIn("<AIM Pair Density Unavailable>", wfx)
-                    with h5py.File(work / (stem + ".aim.h5")) as data:
+                    with h5py.File(work / (stem + ".aimh5")) as data:
                         system = data["system"]
                         self.assertEqual(system["model"][()].decode(), "4C-DKS-" + functional)
                         self.assertEqual(system["xc_functional"][()].decode(), functional)
@@ -388,7 +388,7 @@ FINISH
         p_ll = parse_expanded_wfx_relativistic(str(wdir_ll / "job_mol.wfx"))
         self.assertEqual(p_ll["n_prim_s"], 0)
         self.assertEqual(p_ll["hamiltonian"], "LEVY-LEBLOND")
-        with h5py.File(wdir_ll / "job_mol.aim.h5") as data:
+        with h5py.File(wdir_ll / "job_mol.aimh5") as data:
             self.assertEqual(data["system/is_four_component"][()], 0)
             self.assertEqual(data["system/is_spin_free"][()], 1)
 
@@ -426,7 +426,7 @@ name=ed id_grid=1 purpose=visualization outpri=yes export=hdf5 file_out=ed_x2c.h
         p_x2c = parse_expanded_wfx_relativistic(str(wdir_x2c / "job_mol.wfx"))
         self.assertEqual(p_x2c["n_prim_s"], 0)
         self.assertIn(p_x2c["hamiltonian"], ("X2C", "2C-X2C"))
-        with h5py.File(wdir_x2c / "job_mol.aim.h5") as data:
+        with h5py.File(wdir_x2c / "job_mol.aimh5") as data:
             self.assertEqual(data["system/is_four_component"][()], 0)
             self.assertEqual(data["system/is_spinor"][()], 1)
         with h5py.File(wdir_x2c / "ed_x2c.h5", "r") as vf:

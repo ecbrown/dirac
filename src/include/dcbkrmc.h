@@ -54,4 +54,9 @@
 
       REAL*8 DKRMC_SAWGT(MXSAMC_ROOTS)
       COMMON /DCRSAMC/ DKRMC_SAWGT
+
+! .SADENSE: memory budget in bytes / largest number of determinants of a
+! dense KR-SA-GASSCF CI sector (0 = not set, automatic budget)
+      REAL*8 DKRMC_SADENSE_BYTES, DKRMC_SADENSE_DET
+      COMMON /DCRSADN/ DKRMC_SADENSE_BYTES, DKRMC_SADENSE_DET
 ! -- end of dcbkrmc.h --

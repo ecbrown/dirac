@@ -24,7 +24,7 @@ f.add(from_string = 'Total energy                             :',
 f.add(from_string = 'PGA-WFX-2.0 native Fortran file written to DIRAC.wfx',
       num_lines = 1)
 
-test.run(['h2p.inp'], ['h2p.mol'], f, args='--get="DIRAC.wfx=fortran.wfx DIRAC.aim.h5=fortran.aim.h5"')
+test.run(['h2p.inp'], ['h2p.mol'], f, args='--get="DIRAC.wfx=fortran.wfx DIRAC.aimh5=fortran.aimh5"')
 
 if not test.skip_run:
     import numpy as np
@@ -36,7 +36,7 @@ if not test.skip_run:
 
     for wfx_name in ('h2p.wfx', 'fortran.wfx'):
         wfx_path = os.path.join(test.work_dir, wfx_name)
-        h5_path = os.path.splitext(wfx_path)[0] + '.aim.h5'
+        h5_path = os.path.splitext(wfx_path)[0] + '.aimh5'
         if not os.path.isfile(wfx_path):
             sys.stderr.write('ERROR: missing %s\n' % wfx_name)
             sys.exit(1)

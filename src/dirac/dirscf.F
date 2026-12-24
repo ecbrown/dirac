@@ -1734,6 +1734,7 @@ C*****************************************************************************
       use pelib_dirac_interface, only: use_pelib, pelib_ifc_fock,
      &                                 pelib_ifc_energy
 #endif
+      use scf_energy_manifest, only: scf_manifest_record
 
 #include "implicit.h"
 #include "priunit.h"
@@ -1747,6 +1748,7 @@ C
 #include "dcbham.h"
 #include "dcbgen.h"
       LOGICAL LVCON, XAMFI_CORRECTIONS, XAMFI_VXC_
+      REAL(8) :: EM_SOL, EM_PCM, EM_PET, EM_PEE, EM_LV, EM_XC, EM_FDE
       CHARACTER M(4)*2,FMT*6,MXFORM*6
       DIMENSION F1(N2BBASX,NZ),F2(N2BBASX,NZ,NFMAT),
      &          DMAT(N2BBASX,NZ,NFMAT),
@@ -1879,10 +1881,18 @@ C
       END DO
 C
       DHFERG = POTNUC
+      EM_SOL = D0
+      EM_PCM = D0
+      EM_PET = D0
+      EM_PEE = D0
+      EM_LV  = D0
+      EM_XC  = D0
+      EM_FDE = D0
       IF(SOLVEN) THEN
         E2PART = E2PART - ESOLVE
         ERGSOL = ESOLVE + ESOLVN
         DHFERG = DHFERG + ERGSOL
+        EM_SOL = ERGSOL
       ENDIF
 
 #ifdef HAS_PCMSOLVER
@@ -1890,6 +1900,7 @@ C
 ! Add polarization energy to dhferg 
         call pcm_energy_driver(dmat, pcm_energy, work, lwork)
         dhferg = dhferg + pcm_energy
+        EM_PCM = pcm_energy
       endif 
 #endif
 #ifdef HAS_PELIB
@@ -1903,6 +1914,8 @@ C
         IF (IPRSCF >= 1) CALL PELIB_IFC_ENERGY(DMAT)
         DHFERG = DHFERG + PE_TOT_NRG - 0.5d0 * PE_EL_NRG
         E_PE = PE_TOT_NRG 
+        EM_PET = PE_TOT_NRG
+        EM_PEE = PE_EL_NRG
         DEALLOCATE(PE_FMAT)
       END IF
 #endif
@@ -1914,6 +1927,7 @@ C
          END IF
          CALL LVCORR(DMAT,WORK,LWORK,JPRINT)
          DHFERG = DHFERG + CORRLV
+         EM_LV = CORRLV
       ENDIF
       ELERGY = E1PART + E2PART
 
@@ -1921,6 +1935,7 @@ C
         xcint_elergy=xcint_get_xc_energy()
         !elergy = elergy + xcint_get_xc_energy()
         elergy = elergy + xcint_elergy
+        EM_XC = xcint_elergy
         IF(IPRSCF.GE.5) THEN
           print *,'ERGCAL: xcint_get_xc_energy()=',xcint_elergy
         ENDIF
@@ -1929,14 +1944,18 @@ C
       if (dirac_cfg_fde) then
          call fde_get_import_info(itmp)
          if (itmp%im_update_vemb) then
-             elergy = elergy - fde_get_embpot_energy()
+             EM_FDE = fde_get_embpot_energy()
+             elergy = elergy - EM_FDE
          else if (itmp%im_vemb.and.itmp%im_remove_vemb_e_dcount) then
-             elergy = elergy - fde_dirac_embpot_static_energy()
+             EM_FDE = fde_dirac_embpot_static_energy()
+             elergy = elergy - EM_FDE
          end if
 !        deallocate(vemb_mat)
       end if
 
       DHFERG = DHFERG + ELERGY
+      CALL SCF_MANIFEST_RECORD(DHFERG, POTNUC, E1PART, E2PART, EM_XC,
+     &     EM_FDE, EM_SOL, EM_PCM, EM_PET, EM_PEE, EM_LV)
       
 #ifdef HAS_PELIB
       ! edh: Correct also elergy for printing...
@@ -6154,9 +6173,105 @@ C     the same flags as in dcbham.h are used, not all Hamiltonians are covered (
         call checkpoint_write('/result/wavefunctions/scf/hamiltonian',
      &       sdata=trim(hamiltonian))
       end if
+      call scf_two_electron_operator_to_checkpoint
 C      if (allocated(hamiltonian)) then
 C        call checkpoint_write ('/result/wavefunctions/scf/hamiltonian',
 C     &       sdata=trim(hamiltonian))
 C      end if
+      end
+      subroutine scf_two_electron_operator_to_checkpoint
+C     Write the native SCF operator description and the complete ERGCAL energy-term
+C     record to the checkpoint, so that exporters (utils/dirac_to_expanded_wfx.py,
+C     prp/pga_wfx_export.F90) can describe every contribution to the native total:
+C     the integral classes kept (LL, SL, SS, Gaunt), the model replacing dropped SS
+C     integrals (LVCORR) with its tabulated small-component charges per atom, and the
+C     energy terms with the identity they satisfy.
+      use checkpoint
+      use scf_energy_manifest, only: scf_manifest_get,
+     &    scf_manifest_n_terms, scf_manifest_names
+#include "implicit.h"
+#include "priunit.h"
+#include "mxcent.h"
+#include "maxorb.h"
+#include "maxaqn.h"
+#include "nuclei.h"
+#include "symmet.h"
+#include "dcbgen.h"
+#include "dcbham.h"
+#include "dcbdhf.h"
+#include "ibtfun.h"
+      integer iflag, icls(4), icent, kop, mulcnt, jcent
+      logical lvcon
+      character*24 ss_model
+      character*400 order
+      real(8) vals(scf_manifest_n_terms)
+      real(8), allocatable :: scq(:), scq_all(:)
+
+      iflag = intflg
+      if (iflag .le. 0) iflag = intdef
+      if (iflag .gt. 0) then
+        icls(1) = iand(iflag, 1)
+        icls(2) = iand(iflag, 2) / 2
+        icls(3) = iand(iflag, 4) / 4
+        icls(4) = iand(iflag, 8) / 8
+      else
+        icls = -1
+      end if
+C     Same predicate as ERGCAL.
+      lvcon = dolvc .and. ((iflag.eq.3 .or. iflag.eq.11) .or.
+     &        (onecap .and. intv1c.eq.2))
+      if (.not. lvcon) then
+        ss_model = 'NONE'
+      else if (onecap) then
+        ss_model = 'ONECAP'
+      else if (lvnew) then
+        ss_model = 'LVCORR_MULLIKEN'
+      else
+        ss_model = 'LVCORR_TABULATED'
+      end if
+      call checkpoint_write(
+     &  '/result/wavefunctions/scf/two_electron_integral_classes',
+     &  idata=icls)
+      call checkpoint_write(
+     &  '/result/wavefunctions/scf/small_small_model',
+     &  sdata=trim(ss_model))
+      if (ss_model .eq. 'LVCORR_TABULATED') then
+C       Tabulated charges per unique centre (dirset.F SCDENS_2), expanded to
+C       all centres in the /input/molecule order (abaopt.F).
+        allocate(scq(nucind), scq_all(nucdep))
+        scq = 0.0d0
+        call scdens_2(scq, 1, nucind, 0)
+        jcent = 0
+        do icent = 1, nucind
+          mulcnt = istbnu(icent)
+          do kop = 0, maxopr
+            if (ibtand(kop, mulcnt) .eq. 0) then
+              jcent = jcent + 1
+              scq_all(jcent) = scq(icent)
+            end if
+          end do
+        end do
+        call checkpoint_write(
+     &    '/result/wavefunctions/scf/small_component_atomic_charges',
+     &    rdata=scq_all)
+        deallocate(scq, scq_all)
+      end if
+      if (scf_manifest_get(vals)) then
+        order = ''
+        do icent = 1, scf_manifest_n_terms
+          if (icent .gt. 1) order = trim(order)//','
+          order = trim(order)//trim(scf_manifest_names(icent))
+        end do
+        order = trim(order)//'; total = nuclear_repulsion'
+     &    //' + one_electron'
+     &    //' + two_electron + exchange_correlation'
+     &    //' - fde_embedding_shift + solvent + pcm + pe_total'
+     &    //' - pe_electronic/2 + small_small_model'
+        call checkpoint_write('/result/wavefunctions/scf/energy_terms',
+     &    rdata=vals)
+        call checkpoint_write(
+     &    '/result/wavefunctions/scf/energy_terms_order',
+     &    sdata=trim(order))
+      end if
       end
 C     --- end of dirac/dirscf.F ---

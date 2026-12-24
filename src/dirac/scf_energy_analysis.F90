@@ -14,6 +14,43 @@
 !      code, you can obtain one at https://www.gnu.org/licenses/old-licenses/lgpl-2.1.en.html.
 !dirac_copyright_end
 
+!> Complete term-by-term record of the last SCF total energy assembled by ERGCAL
+!> (dirscf.F), so that exporters can describe every contribution to the native total:
+!>   total = nuclear_repulsion + electronic + solvent + pcm + pe_total - pe_electronic/2
+!>           + small_small_model
+!>   electronic = one_electron + two_electron + xc - fde_embedding_shift
+!> two_electron excludes the solvent reaction term (as in ERGCAL); xc is the DFT exchange-
+!> correlation energy (zero for HF); pe_* are polarizable-embedding energies; small_small_model
+!> is LVCORR (classical repulsion of small-component atomic charges).
+module scf_energy_manifest
+  implicit none
+  private
+  public :: scf_manifest_record, scf_manifest_get, scf_manifest_n_terms, scf_manifest_names
+
+  integer, parameter :: scf_manifest_n_terms = 11
+  character(len=24), parameter :: scf_manifest_names(scf_manifest_n_terms) = [character(len=24) :: &
+       'total', 'nuclear_repulsion', 'one_electron', 'two_electron', 'exchange_correlation', &
+       'fde_embedding_shift', 'solvent', 'pcm', 'pe_total', 'pe_electronic', 'small_small_model']
+  real(8), save :: terms(scf_manifest_n_terms) = 0.0d0
+  logical, save :: recorded = .false.
+
+contains
+
+  subroutine scf_manifest_record(total, potnuc, e1, e2, exc, fde_shift, solvent, pcm, pe_tot, pe_el, ss_model)
+    real(8), intent(in) :: total, potnuc, e1, e2, exc, fde_shift, solvent, pcm, pe_tot, pe_el, ss_model
+    terms = [total, potnuc, e1, e2, exc, fde_shift, solvent, pcm, pe_tot, pe_el, ss_model]
+    recorded = .true.
+  end subroutine scf_manifest_record
+
+  !> Returns .false. when no SCF energy was assembled in this run.
+  logical function scf_manifest_get(values)
+    real(8), intent(out) :: values(scf_manifest_n_terms)
+    values = terms
+    scf_manifest_get = recorded
+  end function scf_manifest_get
+
+end module scf_energy_manifest
+
 subroutine scf_energy_analysis(work, lwork)
 
   use dirac_cfg

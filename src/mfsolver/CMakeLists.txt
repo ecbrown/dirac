@@ -14,3 +14,4 @@ add_library(
 )
 
 add_dependencies(mfsolver interface_mpi)
+target_link_libraries(mfsolver PRIVATE interface_mpi)

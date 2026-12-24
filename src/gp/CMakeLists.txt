@@ -79,7 +79,6 @@ set(FREE_GP_FORTRAN_SOURCES
     orbital_rotation_indices.F90
     osutils.F90
     picture_change_operations.F90
-    quaternion_algebra.F90
     selftests.F90
     string_manipulations.f90
     unit_test_generator.f90
@@ -93,7 +92,7 @@ set(FREE_GP_FORTRAN_SOURCES
     dircmo.F90
 )
 
-# later we can take quaternion_algebra.F90 out of "gp" and link against quaternion_algebra
+# Compile the shared Fortran module once for gp and xcint.
 add_library(quaternion_algebra)
 
 target_sources(quaternion_algebra
@@ -112,14 +111,14 @@ set(GP_C_SOURCES
 )
 
 if(CMAKE_Fortran_COMPILER_ID MATCHES XL)
-    set_source_files_properties(${FREE_GP_FORTRAN_SOURCES}  PROPERTIES COMPILE_FLAGS "-qfree=f90")
+    set_source_files_properties(${FREE_GP_FORTRAN_SOURCES} quaternion_algebra.F90 PROPERTIES COMPILE_FLAGS "-qfree=f90")
     set_source_files_properties(${FIXED_GP_FORTRAN_SOURCES} PROPERTIES COMPILE_FLAGS "-qfixed")
     set_source_files_properties(${FIXED_GP_FORTRAN_SOURCES_noruntimecheck} PROPERTIES COMPILE_FLAGS "-qfixed")
 endif()
 
 if(ENABLE_RUNTIMECHECK)
     message(STATUS "runtime-check flags activated for the 'gp' module with some source files excluded")
-    set_source_files_properties(${FREE_GP_FORTRAN_SOURCES}  PROPERTIES COMPILE_FLAGS ${CMAKE_Fortran_FLAGS_runtimecheck})
+    set_source_files_properties(${FREE_GP_FORTRAN_SOURCES} quaternion_algebra.F90 PROPERTIES COMPILE_FLAGS ${CMAKE_Fortran_FLAGS_runtimecheck})
     set_source_files_properties(${FIXED_GP_FORTRAN_SOURCES} PROPERTIES COMPILE_FLAGS ${CMAKE_Fortran_FLAGS_runtimecheck})
     set_source_files_properties(${GP_C_SOURCES} PROPERTIES COMPILE_FLAGS ${CMAKE_C_FLAGS_runtimecheck})
 endif()
@@ -147,6 +146,7 @@ else()
 )
 endif()
 
+target_link_libraries(gp PUBLIC quaternion_algebra)
 
 
 option(ENABLE_LAPACK_QDIAG "Enable LAPACK diagonalization of real matrices" OFF)
@@ -162,6 +162,7 @@ endif()
 
 # add intermodule dependencies
 add_dependencies(gp interface_mpi)
+target_link_libraries(gp PRIVATE interface_mpi)
 add_dependencies(gp pdpack)
 
 # generates git information

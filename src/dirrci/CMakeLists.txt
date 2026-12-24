@@ -37,3 +37,4 @@ add_library(
 )
 
 add_dependencies(dirrci gp)
+target_link_libraries(dirrci PRIVATE gp)

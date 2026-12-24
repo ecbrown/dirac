@@ -67,7 +67,7 @@ module aim_dirac_bridge
      real(c_double)     :: kin_g
      real(c_double)     :: kin_k
      real(c_double)     :: lag_l
-     real(c_double)     :: e_virial
+     real(c_double)     :: reserved_energy
      real(c_double)     :: v_iqa
      real(c_double)     :: e_iqa
      real(c_double)     :: dv_surf
@@ -83,6 +83,7 @@ module aim_dirac_bridge
   public :: aim_wfn_set_active_2rdm
   public :: aim_wfn_set_edf_primitives
   public :: aim_wfn_load_file
+  public :: aim_h5_run_project
   public :: aim_wfn_destroy
   public :: aim_host_integrate_basins, aim_integrate_basins
   public :: aim_find_critical_points
@@ -184,20 +185,28 @@ module aim_dirac_bridge
        type(c_ptr) :: wfn
      end function aim_wfn_load_file
 
+     function aim_h5_run_project( &
+          ctx, h5_path, compute_iqa, populate_integrals, n_cps_out, n_atoms_out) &
+          result(rc) bind(C, name='aim_h5_run_project')
+       import :: c_ptr, c_char, c_int32_t
+       type(c_ptr), value :: ctx
+       character(kind=c_char), intent(in) :: h5_path(*)
+       integer(c_int32_t), value :: compute_iqa, populate_integrals
+       integer(c_int32_t), intent(out) :: n_cps_out, n_atoms_out
+       integer(c_int32_t) :: rc
+     end function aim_h5_run_project
+
      subroutine aim_wfn_destroy(wfn) bind(C, name='aim_wfn_destroy')
        import :: c_ptr
        type(c_ptr), value :: wfn
      end subroutine aim_wfn_destroy
 
      function aim_integrate_basins( &
-          ctx, wfn, n_theta, n_phi, n_rad, compute_iqa, atoms_out, delta_pair_out, summary_out) &
+          ctx, wfn, compute_iqa, atoms_out, delta_pair_out, summary_out) &
           result(rc) bind(C, name='aim_integrate_basins')
        import :: c_ptr, c_int32_t, c_double, aim_atom_result_c
        type(c_ptr), value :: ctx
        type(c_ptr), value :: wfn
-       integer(c_int32_t), value :: n_theta
-       integer(c_int32_t), value :: n_phi
-       integer(c_int32_t), value :: n_rad
        integer(c_int32_t), value :: compute_iqa
        type(aim_atom_result_c), intent(out) :: atoms_out(*)
        type(c_ptr), value :: delta_pair_out
@@ -230,13 +239,13 @@ module aim_dirac_bridge
      end function aim_certify_cp_flat
 
      function aim_host_integrate_basins( &
-          ctx, wfn, atomic_Z, atom_xyz, n_theta, n_phi, n_rad, compute_iqa, sym_mode, unfold_full_orbit, &
+          ctx, wfn, atomic_Z, atom_xyz, compute_iqa, sym_mode, unfold_full_orbit, &
           atoms_out, n_unique_computed_out, delta_pair_out, summary_out, report_out9, n_unconverged_atoms_out) &
           bind(C, name='aim_host_integrate_basins') result(rc)
        import :: c_ptr, c_int32_t, c_double, aim_atom_result_c
        type(c_ptr), value :: ctx, wfn
        real(c_double), intent(in) :: atomic_Z(*), atom_xyz(*)
-       integer(c_int32_t), value :: n_theta, n_phi, n_rad, compute_iqa, sym_mode, unfold_full_orbit
+       integer(c_int32_t), value :: compute_iqa, sym_mode, unfold_full_orbit
        type(aim_atom_result_c), intent(out) :: atoms_out(*)
        integer(c_int32_t), intent(out) :: n_unique_computed_out
        type(c_ptr), value :: delta_pair_out

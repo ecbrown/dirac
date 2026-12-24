@@ -50,3 +50,4 @@ add_library(
 # add intermodule dependencies
 add_dependencies(visual gp)
 add_dependencies(visual matrix_operations)
+target_link_libraries(visual PRIVATE gp grid xcint interface_mpi matrix_operations)

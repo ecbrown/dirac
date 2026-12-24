@@ -261,7 +261,20 @@ if(ENABLE_EXATENSOR)
 	 get_filename_component(EXATENSOR_BLAS_PATH ${EXATENSOR_TEMP} PATH)
 	 set(EXATENSOR_BLAS "${EXATENSOR_BLAS} PATH_BLAS_LIBSCI=${EXATENSOR_BLAS_PATH}")
       elseif( BLAS_TYPE MATCHES MKL )
-	      set(EXATENSOR_BLAS BLASLIB=MKL)
+         set(EXATENSOR_BLAS BLASLIB=MKL)
+         foreach(_mkl_library IN LISTS BLAS_LIBRARIES)
+            if(IS_ABSOLUTE "${_mkl_library}" AND _mkl_library MATCHES "/libmkl_(gf|intel)_")
+               get_filename_component(_mkl_library_dir "${_mkl_library}" DIRECTORY)
+               string(APPEND EXATENSOR_BLAS " PATH_BLAS_MKL='${_mkl_library_dir}'")
+               break()
+            endif()
+         endforeach()
+         find_path(EXATENSOR_MKL_INCLUDE_DIR mkl.h
+            HINTS ${BLAS_INCLUDE_DIRS} "$ENV{MKLROOT}" /opt/intel/oneapi/mkl/latest
+            PATH_SUFFIXES include)
+         if(EXATENSOR_MKL_INCLUDE_DIR)
+            string(APPEND EXATENSOR_BLAS " PATH_BLAS_MKL_INC='${EXATENSOR_MKL_INCLUDE_DIR}'")
+         endif()
       elseif( BLAS_TYPE MATCHES ESSL )
 	      set(EXATENSOR_BLAS BLASLIB=ESSL)
       elseif( BLAS_TYPE MATCHES ACML )
@@ -281,6 +294,10 @@ if(ENABLE_EXATENSOR)
    file(COPY_FILE ${PROJECT_BINARY_DIR}/ExaTensor_ENV.tmp ${PROJECT_BINARY_DIR}/ExaTensor_ENV ONLY_IF_DIFFERENT)
    file(REMOVE ${PROJECT_BINARY_DIR}/ExaTensor_ENV.tmp ${PROJECT_BINARY_DIR}/ExaTensor_ENV_UP)
 
+   set(_exatensor_archives "${EXATENSOR_INSTALL_DIR}/libtalsh.a")
+   if (ENABLE_MPI AND NOT EXATENSOR_TALSH)
+       list(APPEND _exatensor_archives "${EXATENSOR_INSTALL_DIR}/libexatensor.a")
+   endif()
    ExternalProject_Add(exatensor
         PREFIX "${PROJECT_BINARY_DIR}/exatensor"
         GIT_REPOSITORY ${EXATENSOR_GIT_REPO_LOCATION}
@@ -289,15 +306,13 @@ if(ENABLE_EXATENSOR)
         UPDATE_DISCONNECTED ON  # GIT_TAG is a fixed hash: do not rerun the update (and all later steps) at every build
         CONFIGURE_COMMAND true  # currently no configure command, but this is needed for cmake to function
         BUILD_COMMAND cd ${PROJECT_BINARY_DIR}/exatensor/src/exatensor/ && set -a && . ${PROJECT_BINARY_DIR}/ExaTensor_ENV && set +a && make
+        BUILD_BYPRODUCTS ${_exatensor_archives}
         INSTALL_DIR ${EXATENSOR_INSTALL_DIR}
         INSTALL_COMMAND true
         )
    ExternalProject_Add_StepDependencies(exatensor build ${PROJECT_BINARY_DIR}/ExaTensor_ENV)
 
-   set(EXTERNAL_LIBS ${EXTERNAL_LIBS} ${EXATENSOR_INSTALL_DIR}/libtalsh.a)
-   if (ENABLE_MPI AND NOT EXATENSOR_TALSH)
-       set(EXTERNAL_LIBS ${EXTERNAL_LIBS} ${EXATENSOR_INSTALL_DIR}/libexatensor.a)
-   endif()
+   list(APPEND EXTERNAL_LIBS ${_exatensor_archives})
    
    #In case of problems with the build, one may manually add ExaTENSOR dependencies here (BLAS, OpenMP, CUDA, C++):
    #set(EXTERNAL_LIBS ${EXTERNAL_LIBS} -L/sw/summit/essl/6.1.0-2/essl/6.1/lib64 -L/sw/summit/xl/16.1.1-5/xlC/16.1.1/lib -L/sw/summit/xl/16.1.1-5/xlf/16.1.1/lib -lessl -lxlf90_r -lxlfmath -L/sw/summit/cuda/10.1.243/lib64 -lcublas -lcudart -lnvToolsExt -lstdc++ -lgomp)

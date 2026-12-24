@@ -274,7 +274,7 @@ class pam_enviroment:
             'DIRAC.INP',
             '*.cube',
             '*.wfx',
-            '*.aim.h5',
+            '*.aimh5',
             'AOPROPER',
             'AOMOMAT',
             'BSSMAT',
@@ -647,7 +647,7 @@ Options are also read from ~/.diracrc"""
                          )
         group.add_option('--aimh5', action='store_true',
                          dest='dest_aimh5', default=False,
-                         help='export canonical AIM HDF5 file (<output>.aim.h5) [default: %default]'
+                         help='export canonical AIM HDF5 file (<output>.aimh5) [default: %default]'
                          )
         group.add_option('--wfx-section', type='choice',
                          choices=('mp2-unrelaxed', 'krci-gascip', 'ccsdg'),
@@ -2173,7 +2173,7 @@ Options are also read from ~/.diracrc"""
                         print_error_message('PAM WARNING: could not remove temporary WFX %s: %s' % (tmp_p, exc))
 
     def export_pga_wfx(self):
-        """Export PGA-WFX (.wfx + optional AIM HDF5 .aim.h5) using converter or Fortran fallback."""
+        """Export PGA-WFX (.wfx + optional AIM HDF5 .aimh5) using converter or Fortran fallback."""
         selected_section = getattr(self, 'wfx_section', None)
         if getattr(self, 'dirac_p', None) is not None and self.dirac_p.returncode != 0:
             if selected_section is not None:
@@ -2186,8 +2186,8 @@ Options are also read from ~/.diracrc"""
         do_aimh5 = enable_hdf5 and enable_aim_aimh5
         scr_wfx = os.path.join(self.scratch_dir, 'DIRAC.wfx')
         local_dirac_wfx = os.path.join(self.input_directory, 'DIRAC.wfx')
-        scr_aim_h5 = os.path.join(self.scratch_dir, 'DIRAC.aim.h5')
-        local_dirac_aim_h5 = os.path.join(self.input_directory, 'DIRAC.aim.h5')
+        scr_aim_h5 = os.path.join(self.scratch_dir, 'DIRAC.aimh5')
+        local_dirac_aim_h5 = os.path.join(self.input_directory, 'DIRAC.aimh5')
         scr_meta = os.path.join(self.scratch_dir, 'PGA_WFX_META.txt')
         scr_h5 = os.path.join(self.scratch_dir, 'CHECKPOINT.h5')
         local_h5 = os.path.join(self.input_directory, self.output_name + '.h5')
@@ -2207,7 +2207,7 @@ Options are also read from ~/.diracrc"""
             else (local_dirac_aim_h5 if os.path.isfile(local_dirac_aim_h5) else None)
         )
         dest_wfx = os.path.join(self.input_directory, self.output_name + '.wfx')
-        dest_aim_h5 = os.path.join(self.input_directory, self.output_name + '.aim.h5')
+        dest_aim_h5 = os.path.join(self.input_directory, self.output_name + '.aimh5')
 
         if not (self.wfx or self.aimh5 or (enable_aim_wfx and wfx_fallback is not None) or (do_aimh5 and aim_h5_fallback is not None)):
             return

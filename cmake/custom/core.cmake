@@ -40,6 +40,11 @@ endmacro()
 # collect all object files in one static library for all executables
     add_library(diracobj STATIC ${EXTERNAL_OBJECTS} )
     SET_TARGET_PROPERTIES(diracobj PROPERTIES LINKER_LANGUAGE Fortran)
+    target_link_libraries(diracobj PUBLIC quaternion_algebra)
+
+if(ENABLE_EXATENSOR)
+    find_package(OpenMP REQUIRED COMPONENTS Fortran)
+endif()
 
 compile_standalone(dirac.x src/main/main.F90 "${_list_of_executables}")
 
@@ -96,8 +101,14 @@ foreach(
     # laplace and qcorr libraries must be after diracobj and laplace-minimax must be after laplace
     # (because search in libraries is not recursive, the order matters). /hjaaj Feb 2025
 
-		if(ENABLE_EXATENSOR)
-      target_link_libraries(${_executable} tapp)
+    if(ENABLE_MPI AND TARGET MPI::MPI_Fortran)
+      target_link_libraries(${_executable} MPI::MPI_Fortran)
+    endif()
+    if(ENABLE_MPI AND TARGET MPI::MPI_C)
+      target_link_libraries(${_executable} MPI::MPI_C)
+    endif()
+    if(ENABLE_EXATENSOR)
+      target_link_libraries(${_executable} tapp OpenMP::OpenMP_Fortran)
     endif()
 
     if(HDF5_FOUND)

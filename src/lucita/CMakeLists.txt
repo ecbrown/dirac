@@ -62,3 +62,4 @@ add_library(
 
 add_dependencies(lucita qcorr)
 add_dependencies(luciarel interface_mpi)
+target_link_libraries(lucita PRIVATE gp interface_mpi qcorr)

@@ -40,5 +40,7 @@ add_library(
 #
 # deal with intermodule dependencies
 #
+target_link_libraries(matrix_operations PRIVATE xcint grid gp)
+add_dependencies(matrix_operations xcint)
 add_dependencies(matrix_operations grid)
 add_dependencies(matrix_operations gp)

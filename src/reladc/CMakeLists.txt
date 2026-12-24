@@ -100,6 +100,7 @@ add_library(
 # add intermodule dependencies (oh, pain!)
 add_dependencies(reladc gp)
 add_dependencies(reladc interface_mpi)
+target_link_libraries(reladc PRIVATE gp interface_mpi)
 if (ENABLE_STIELTJES)
     add_dependencies(reladc stieltjes)
 endif()

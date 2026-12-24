@@ -62,4 +62,5 @@ add_library(
 
 # dependencies...
 add_dependencies(krcc gp)
+target_link_libraries(krcc PRIVATE gp)
 

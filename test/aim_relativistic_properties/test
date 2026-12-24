@@ -23,13 +23,23 @@ f.add(from_string = 'Elements of the electric dipole polarizability tensor',
       num_lines   = 8,
       abs_tolerance = 1.0e-3)
 
-test.run(['hf_sagas_field.inp'], ['hf_sagas_field.mol'], f, args='--wfx --get="DIRAC.wfx=fortran.wfx DIRAC.aim.h5=fortran.aim.h5"')
+test.run(['hf_sagas_field.inp'], ['hf_sagas_field.mol'], f, args='--wfx --get="DIRAC.wfx=fortran.wfx DIRAC.aimh5=fortran.aimh5"')
 
 if not test.skip_run:
+    hf_output_path = os.path.join(test.work_dir, 'hf_sagas_field.out')
+    with open(hf_output_path, 'r', encoding='utf-8') as output_file:
+        hf_output = output_file.read()
+    if 'In-Memory AIM and 3D Punctured-Maxwell IQA' in hf_output:
+        mismatch = ('withholding CI_UNRELAXED active 2-RDM; AIM density is '
+                    'ZVEC_RELAXED')
+        if mismatch not in hf_output or 'IQA not available (status -8)' not in hf_output:
+            sys.stderr.write('ERROR: direct AIM did not withhold the CI 2-RDM for the Z-vector 1-RDM\n')
+            sys.exit(1)
+
     from dirac_to_expanded_wfx import verify_aimh5_against_wfx
     for wfx_name in ('hf_sagas_field.wfx', 'fortran.wfx'):
         wfx_path = os.path.join(test.work_dir, wfx_name)
-        h5_path = os.path.splitext(wfx_path)[0] + '.aim.h5'
+        h5_path = os.path.splitext(wfx_path)[0] + '.aimh5'
         if not os.path.isfile(wfx_path):
             sys.stderr.write('ERROR: missing %s\n' % wfx_name)
             sys.exit(1)
@@ -72,7 +82,7 @@ f_chiral.add(from_string = '@            isotropic shielding',
              num_lines   = 9,
              abs_tolerance = 1.0e-3)
 
-test.run(['h2o2_chiral_nmr_pv.inp'], ['h2o2_chiral_nmr_pv.mol'], f_chiral, args='--wfx --get="DIRAC.wfx=h2o2_chiral_nmr_pv_ft.wfx DIRAC.aim.h5=h2o2_chiral_nmr_pv_ft.aim.h5"')
+test.run(['h2o2_chiral_nmr_pv.inp'], ['h2o2_chiral_nmr_pv.mol'], f_chiral, args='--wfx --get="DIRAC.wfx=h2o2_chiral_nmr_pv_ft.wfx DIRAC.aimh5=h2o2_chiral_nmr_pv_ft.aimh5"')
 
 if not test.skip_run:
     from dirac_to_expanded_wfx import verify_aimh5_against_wfx
@@ -93,7 +103,7 @@ if not test.skip_run:
     )
     for wfx_name, extra in (('h2o2_chiral_nmr_pv.wfx', py_only_h2o2_tags), ('h2o2_chiral_nmr_pv_ft.wfx', ())):
         wfx_path = os.path.join(test.work_dir, wfx_name)
-        h5_path = os.path.splitext(wfx_path)[0] + '.aim.h5'
+        h5_path = os.path.splitext(wfx_path)[0] + '.aimh5'
         if not os.path.isfile(wfx_path):
             sys.stderr.write('ERROR: missing %s\n' % wfx_name)
             sys.exit(1)

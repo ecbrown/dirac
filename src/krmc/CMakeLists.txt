@@ -30,6 +30,7 @@ set(FIXED_KRMC_FORTRAN_SOURCES_noruntimecheck
 set(FREE_KRMC_FORTRAN_SOURCES
    mc_energies.F90
    mcscf_routines.F90
+   krmc_sadense.F90
    krmc_sagasscf.F90
    krci_gascip_checkpoint.F90
 )

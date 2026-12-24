@@ -38,3 +38,4 @@ add_library(
 # needs memory allocator etc..
 add_dependencies(srdft gp)
 add_dependencies(srdft grid)
+target_link_libraries(srdft PRIVATE gp grid xcint)

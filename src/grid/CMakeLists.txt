@@ -15,6 +15,4 @@ target_include_directories(grid
     ../cfun
   )
 
-# FIXME this will be refactored later
-add_dependencies(grid xcint)
-add_dependencies(grid gp)
+target_link_libraries(grid PRIVATE xcint gp)

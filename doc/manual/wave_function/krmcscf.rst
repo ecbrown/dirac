@@ -214,11 +214,15 @@ replaces the macro iterations of the standard KR-MCSCF optimization:
 
 #. The CI problem is solved for all requested roots with the GASCIP CI routines, in one
    *sector* per symmetry or in a single sector containing all symmetries (see
-   :ref:`KRMCSCF_.CIROOTS`). Every sector is diagonalized completely. Without a magnetic field a
-   sector may have at most 1500 determinants; a larger one stops the run with
-   ``ERROR in KR-SA-GASSCF: sector ... has ... determinants`` (the iterative CI branch of the driver
-   called ``GASCIP_STARTVEC`` with a wrong argument list and crashed). With a field there is no limit
-   other than memory.
+   :ref:`KRMCSCF_.CIROOTS`). Every sector is diagonalized completely (all eigenvalues and eigenvectors are
+   needed for the exact CI coupling of the orbital Hessian and the CI part of the relaxed densities).
+   The memory of this grows as the square of the number of determinants of a sector; before the first
+   iteration the driver compares it with a budget (:ref:`KRMCSCF_.SADENSE`, by default 70% of the
+   available memory of the node) and stops with ``ERROR in KR-SA-GASSCF: ...`` (sector, number of
+   determinants, bytes needed, budget, how to raise it) if it does not fit. Sectors of up to 1500
+   determinants, the former limit, are diagonalized by the original Jacobi (real) and QDIAG (complex)
+   routines and give the results of the earlier versions; larger sectors by LAPACK. With a magnetic field
+   the memory is not checked (it never was).
 #. The orbitals are optimized for the weighted average :math:`E_{\mathrm{SA}}=\sum_I w_I E_I`
    of the state energies with Newton steps based on the analytic coupled orbital-CI Hessian of the
    state average, a trust radius and Levenberg-Marquardt damping; no finite differences are used. The
@@ -402,10 +406,70 @@ holding one hole:
     .CIROOTS
     -1 12
 
+keyword(SADENSE)
+
+Limit of the dense CI sectors of the KR-SA-GASSCF driver. The driver diagonalizes every CI sector
+completely and keeps all eigenvectors (the exact CI coupling of the orbital Hessian and the CI part of
+the relaxed densities are sums over all states of the sector). A sector with :math:`N` determinants therefore
+takes :math:`8N^2` bytes for real CI vectors (point groups with real algebra, NZ = 1, e.g. D2h, C2v) and
+:math:`16N^2` bytes for complex CI vectors (NZ = 2, e.g. C2h, Cs, C2, and every run with a magnetic field)
+for as long as the run lasts, and its diagonalization needs LAPACK work space of twice that size
+(:math:`16N^2` and :math:`32N^2` bytes) on top of it. The eigenvectors of all sectors, plus the larger
+of the work space of the largest sector and the arrays of the orbital-CI coupling (the CI sigma vectors
+of all roots for every orbital rotation of the explicit Hessian or for every vector of the Krylov space;
+they are never allocated at the same time), are added up and compared with the limit before the first
+iteration. The output lists the sectors, their memory and the total, and the run stops with a message
+that names the sector, its number of determinants, the bytes needed, the budget and how to raise it, if the
+total exceeds the limit.
+
+The value on the next line is either a memory budget, ``<n> GB`` (units B, KB, MB, GB, TB, which are
+powers of 1024, GB = GiB; K, M, G, T and KiB, MiB, GiB, TiB are accepted too), or a limit on the number of
+determinants of a sector, ``<n>`` or ``<n> DET`` (the memory is then not compared with a budget; the output
+warns if it exceeds the available memory), or ``AUTO`` or 0 for the default. *default*: 70% of the memory
+that the node reports as available (``MemAvailable`` in ``/proc/meminfo``, reduced to the free part of
+the memory limit of the control group of the job, if one is set), but not less than 1 GB, so that the sectors
+that were always accepted are never refused; 4 GB if the available memory cannot be determined. The
+environment variable ``DIRAC_SADENSE`` (same format) is used when the keyword is not given. Runs with a
+magnetic field are never refused (they never had a limit): the output only warns. The
+default of the earlier versions, at most 1500 determinants, is ``.SADENSE`` with ``1500``. The keyword
+does not switch on the KR-SA-GASSCF driver.
+
+Sectors of up to 1500 determinants are diagonalized by the original routines (Jacobi for real CI vectors,
+QDIAG for complex ones), larger sectors by LAPACK ``DSYEVD`` (real) or ``ZHEEVD`` (complex): the same
+eigenvalues, ascending, and eigenvectors that are normalized in the same layout, with the sign (real) or
+phase (complex) fixed by making the component of largest modulus real and positive. Within degenerate
+levels (the 2J+1 states of an atomic level, Kramers partners) the eigenvectors are arbitrary
+mixtures in both solvers, so give complete degenerate sets the same weight in the state average.
+With 32-bit integers (the default LP64 build) the LAPACK work space limits a sector to 32766
+determinants; an ILP64 build has no such limit. The determinants are generated into a buffer that is
+large enough for every determinant of the active space (at most 30 000 000), so that a sector that is too
+large is reported with its size.
+
+*Example*: allow 64 GB for the dense CI sectors (two complex sectors of about 30 000 determinants, as
+for an open f-shell atom in C2h, need 54 GB):
+
+::
+
+    .SADENSE
+    64 GB
+
 Environment variables of the KR-SA-GASSCF driver
 ------------------------------------------------
 
 The variables are read by ``dirac.x``; export them in the shell that runs ``pam``.
+
+``DIRAC_SADENSE``
+   Limit of the dense CI sectors in the format of :ref:`KRMCSCF_.SADENSE` (``40 GB``, or a number of
+   determinants, ``20000``); used when the keyword is not given. *default*: not set, automatic budget.
+   *Example*::
+
+     $ export DIRAC_SADENSE="40 GB"
+
+``DIRAC_SADENSE_SOLVER``
+   If the value is ``LAPACK`` (or ``lapack``), LAPACK diagonalizes every sector, also the sectors of up to
+   1500 determinants that the original Jacobi/QDIAG routines handle by default (see :ref:`KRMCSCF_.SADENSE`).
+   Meant for tests of the LAPACK path; the energies agree with those of the original routines to
+   rounding errors. *default*: not set.
 
 ``DIRAC_PGA_EXPORT_2RDM``
    If the value starts with ``1``, the state-specific active-space two-particle density matrices
@@ -555,10 +619,14 @@ Limitations of the KR-SA-GASSCF driver
   it calls (e.g. the integral transformation) and from threaded BLAS/LAPACK. Runs with ``--mpi`` were not checked.
 * At most 128 roots in total, symmetry indices up to 16.
 * The determinants of a sector are generated into buffers for :math:`s=\max(4096, 2^{\min(20,\,n_{\mathrm{act}}+2)})`
-  strings and :math:`\max(16384, 4s)` determinants (at most 2 000 000 strings and 4 000 000
-  determinants); a larger space stops the run with ``ERROR in GASCIP_GENDET``.
-* Without a magnetic field a CI sector may have at most 1500 determinants (see above); there is no
-  iterative CI in the driver.
+  strings (at most 2 000 000) and for the larger of :math:`\min(4\,000\,000, \max(16384, 4s))` and
+  :math:`\min(30\,000\,000, \binom{2n_{\mathrm{act}}}{n_{\mathrm{el}}})` determinants (the binomial coefficient is the number of
+  all determinants of the active space); a larger space stops the run with ``ERROR in GASCIP_GENDET``.
+* Every CI sector is diagonalized completely, so the memory grows as :math:`N^2` and the time as :math:`N^3`
+  with the number of determinants :math:`N` of the sector: about :math:`24N^2` bytes with real and
+  :math:`48N^2` bytes with complex CI vectors at the peak (18 GiB for :math:`N = 20\,000` complex, see
+  :ref:`KRMCSCF_.SADENSE`), and with the default LP64 build :math:`N` is limited to 32766. There is no
+  iterative CI in the driver, and so no way past that size.
 * Transition density matrices are only formed between roots of the same sector, and only for the
   first 6 root pairs when there are more than 60 electronic spinors.
 * Matrix elements of :math:`c\boldsymbol{\alpha}` are only evaluated for 4-component Hamiltonians

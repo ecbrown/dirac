@@ -999,6 +999,169 @@ GASCIP
                                         extra_env={"PGA_DIRAC_BZ": "0.002"}, expect_fail=True)
         self.assertIn("is not totally symmetric in the point group", out_br)
 
+    def test_05_dense_ci_sector_limit_and_lapack_solver(self) -> None:
+        """Dense CI sectors: the memory/determinant limit (.SADENSE, DIRAC_SADENSE) refuses with a precise message,
+        and the LAPACK diagonalization that replaces Jacobi/QDIAG above 1500 determinants (forced here on a
+        45-determinant sector with DIRAC_SADENSE_SOLVER=LAPACK) gives the same energies, with real (C2v) and
+        complex (Cs) CI vectors."""
+        mol_lih = """INTGRL
+LiH R=3.015 Bohr {sym}
+Exact Bohr coordinates
+C   2    {ngen}  {gens}
+        3.    1
+Li      0.0000000000000000   0.0000000000000000   0.0000000000000000
+LARGE BASIS STO-3G
+        1.    1
+H       0.0000000000000000   0.0000000000000000   3.0150000000000000
+LARGE BASIS STO-3G
+FINISH
+"""
+        inp_lih = """**DIRAC
+.WAVE FUNCTION
+.PROPERTIES
+**INTEGRALS
+.NUCMOD
+1
+**HAMILTONIAN
+.LEVY-LEBLOND
+**WAVE FUNCTIONS
+.SCF
+.KRMCSCF
+*SCF
+.CLOSED SHELL
+4
+*KRMCSCF
+.CI PROGRAM
+GASCIP
+.INACTIVE
+1
+.GAS SHELLS
+1
+2 2 / 5
+.CIROOTS
+-1 4
+.MAX MACRO
+30
+.THRESH
+1.0D-10{extra}
+**PROPERTIES
+.WFX
+*END OF
+"""
+        mol_c2v = mol_lih.format(sym="C2v", ngen=2, gens="X  Y")
+        mol_cs = mol_lih.format(sym="Cs", ngen=1, gens="X")
+        energies = {}
+        for tag, mol in (("c2v", mol_c2v), ("cs", mol_cs)):
+            for solver, env in (("legacy", {"DIRAC_SADENSE_SOLVER": "AUTO"}), ("lapack", {"DIRAC_SADENSE_SOLVER": "LAPACK"})):
+                _, h5, _, out = self._run_job(f"lih_dense_{tag}_{solver}", mol, inp_lih.format(extra=""), extra_env=env)
+                self.assertIn("Dense CI sectors: every sector is diagonalized completely", out)
+                self.assertRegex(out, r"limit : .* of memory \(automatic: 70% of the .* available")
+                expect = "LAPACK" if solver == "lapack" else ("Jacobi" if tag == "c2v" else "QDIAG")
+                self.assertRegex(out, r"\n\s+1\s+45\s+" + expect + r"\s")
+                self.assertRegex(out, r"Dense CI: \d+ complete sector diagonalizations")
+                with h5py.File(h5, "r") as f:
+                    en = np.asarray(f["/result/krmcscf_sagasscf/energies"][:], dtype=float)
+                    energies[(tag, solver)] = (float(f["/result/krmcscf_sagasscf/sa_energy"][0]), en)
+        for tag in ("c2v", "cs"):
+            e_leg, en_leg = energies[(tag, "legacy")]
+            e_lap, en_lap = energies[(tag, "lapack")]
+            self.assertLess(abs(e_lap - e_leg), 1e-10, f"{tag}: LAPACK vs Jacobi/QDIAG state-average energy")
+            self.assertLess(np.max(np.abs(en_lap - en_leg)), 1e-10, f"{tag}: LAPACK vs Jacobi/QDIAG root energies")
+        self.assertLess(abs(energies[("cs", "lapack")][0] - energies[("c2v", "lapack")][0]), 1e-9)
+
+        # --- limits are refused with sector, size, bytes and the way to raise them
+        _, _, _, out_det = self._run_job("lih_dense_limit_det", mol_c2v, inp_lih.format(extra="\n.SADENSE\n10"),
+                                         expect_fail=True)
+        self.assertIn("sector 1 has 45 determinants, more than the limit of 10 (keyword .SADENSE)", out_det)
+        self.assertIn("Raise the limit with .SADENSE under *KRMCSCF", out_det)
+        _, _, _, out_mem = self._run_job("lih_dense_limit_mem", mol_c2v, inp_lih.format(extra="\n.SADENSE\n1 KB"),
+                                         expect_fail=True)
+        self.assertIn("the dense CI sectors need more memory than allowed", out_mem)
+        self.assertIn("Largest sector 1: NDET = 45", out_mem)
+        self.assertRegex(out_mem, r"Budget: 1\.0 KiB = 1024 bytes \(keyword \.SADENSE\)")
+        self.assertIn("DIRAC_SADENSE=", out_mem)
+        _, _, _, out_env = self._run_job("lih_dense_limit_env", mol_c2v, inp_lih.format(extra=""),
+                                         extra_env={"DIRAC_SADENSE": "10 DET"}, expect_fail=True)
+        self.assertIn("(environment DIRAC_SADENSE)", out_env)
+        # the keyword has priority over the environment variable
+        _, _, _, out_kw = self._run_job("lih_dense_limit_kw_over_env", mol_c2v,
+                                        inp_lih.format(extra="\n.SADENSE\n100 DET"),
+                                        extra_env={"DIRAC_SADENSE": "10 DET"})
+        self.assertIn("limit : 100 determinants per sector (keyword .SADENSE)", out_kw)
+        # an explicit budget is used as given (here 2 GB), and 1500 reproduces the former limit
+        _, _, _, out_gb = self._run_job("lih_dense_limit_gb", mol_c2v, inp_lih.format(extra="\n.SADENSE\n2 GB"))
+        self.assertIn("limit : 2.00 GiB of memory (keyword .SADENSE)", out_gb)
+        # unreadable values stop the input reader
+        _, _, _, out_bad = self._run_job("lih_dense_limit_bad", mol_c2v, inp_lih.format(extra="\n.SADENSE\n3 XB"),
+                                         expect_fail=True)
+        self.assertIn("Cannot read .SADENSE", out_bad)
+
+
+    def test_06_two_sectors_with_three_mk_blocks(self) -> None:
+        """Every CI sector needs its own determinant-block tables (IMK2/NMK2 of /DCI_GASCIP/, left there by the sector
+        that GASCIP_GENDET generated last). OH (6-31G), 7 electrons in 6 Kramers pairs, sectors 1 and 2 of 396
+        determinants with three MK blocks each, in mirrored order: with the tables of the last sector the density
+        matrices of the first one were wrong, E_CI - E_DM was 9.8E-6 hartree and the run stopped at the first
+        iteration (CI and Z-vector only, no orbital step)."""
+        mol_oh = """INTGRL
+OH R=1.8324 Bohr C2v (9e-), 6-31G
+Exact Bohr coordinates
+C   2    2  X  Y
+        8.    1
+O       0.0000000000000000   0.0000000000000000   0.0000000000000000
+LARGE BASIS 6-31G
+        1.    1
+H       0.0000000000000000   0.0000000000000000   1.8324000000000000
+LARGE BASIS 6-31G
+FINISH
+"""
+        inp_oh = """**DIRAC
+.WAVE FUNCTION
+.PROPERTIES
+**INTEGRALS
+.NUCMOD
+1
+**HAMILTONIAN
+.LVCORR
+**WAVE FUNCTIONS
+.SCF
+.KRMCSCF
+*SCF
+.CLOSED SHELL
+8
+.OPEN SHELL
+1
+1/2
+.EVCCNV
+1.0D-9  1.0D-8
+*KRMCSCF
+.CI PROGRAM
+GASCIP
+.INACTIVE
+1
+.GAS SHELLS
+1
+7 7 / 6
+.CIROOTS
+1 2
+.CIROOTS
+2 2
+.MAX MACRO
+0
+**PROPERTIES
+.WFX
+*END OF
+"""
+        _, h5, _, out = self._run_job("oh_two_sectors_3mk", mol_oh, inp_oh, expect_converged=False)
+        self.assertRegex(out, r"Sector\s+1 \(sym=\s+1\): NDET =\s+396")
+        self.assertRegex(out, r"Sector\s+2 \(sym=\s+2\): NDET =\s+396")
+        with h5py.File(h5, "r") as f:
+            g = f["/result/krmcscf_sagasscf"]
+            self.assertEqual(int(g["convergence_status"][0]), 2)     # orbitals not optimized, not "densities inconsistent"
+            self.assertLess(abs(float(g["e_ci_minus_e_dm"][0])), 1e-11)
+            self.assertEqual(int(g["has_zvec"][0]), 1)
+
+
 if __name__ == "__main__":
     import argparse
     _p = argparse.ArgumentParser(add_help=False)
