@@ -66,6 +66,16 @@ takes the damped step for that cycle. ``.NODIIS`` in the **NEO section selects t
 earlier versions for every cycle, which reproduces their cycle counts; the convergence criteria are
 the same.
 
+The three convergence tests can be set in the **NEO section: ``.ENERGYTOL`` (default 1e-11
+Hartree), ``.RESIDUALTOL`` and ``.DENSITYTOL`` (default 1e-8), each followed by one number. Their
+floors are set by rounding in the Fock matrix and in the orthogonalisation, and can lie above the
+defaults for a heavy atom in an uncontracted basis (the energy of AuH is 1.8e4 Hartree, one unit in
+its last place is 3.6e-12); the program prints the values in use before the first cycle. After every
+cycle the densities that the next cycle starts from are written to ``NEO_DENSITY.DAT`` in the working
+directory, and ``.READDENSITY`` starts a run from such a file (copy it into the scratch directory
+with ``pam --put=<file>=NEO_DENSITY.DAT``), without the damped cycles. A file of another species
+count or basis dimension is refused.
+
 The driver caches shell quartets within the available DIRAC workspace
 (``pam --mw``). For larger interactions, or when the NEO section specifies
 ``.DIRECT``, it recomputes one shell quartet at a time.

@@ -52,6 +52,13 @@ struct Config {
     bool direct = false, cartesian = false;
     bool diis = true;   // Pulay DIIS on every species; .NODIIS selects the fixed 0.5 mixing
     int diis_size = 8;  // Fock matrices kept per species
+    // Convergence: the commutator norm, the density change and |dE| (hartree) must all fall below these.
+    // The defaults are the original tests. Their floors can lie higher for a heavy atom in an uncontracted
+    // basis (rounding of the Fock matrix and of the orthogonalisation), so they are keywords.
+    double tol_residual = 1e-8;  // .RESIDUALTOL
+    double tol_density = 1e-8;   // .DENSITYTOL
+    double tol_energy = 1e-11;   // .ENERGYTOL
+    bool read_density = false;   // .READDENSITY: start from NEO_DENSITY.DAT of an earlier run
     std::string mode;
     vector<Nucleus> nuclei;
     bool quantum(int center) const {
@@ -112,6 +119,17 @@ Config read_config() {
         } else if (line == ".DIISSIZE") {
             read_values(next_line(in), cfg.diis_size);
             require(cfg.diis_size >= 2 && cfg.diis_size <= 32, "invalid .DIISSIZE (2 to 32)");
+        } else if (line == ".RESIDUALTOL" || line == ".DENSITYTOL" || line == ".ENERGYTOL") {
+            double tol;
+            std::string value = next_line(in);
+            std::replace_if(value.begin(), value.end(), [](char c) { return c == 'D' || c == 'd'; }, 'e');
+            read_values(value, tol); // 1.0D-7 as well as 1.0e-7, the Fortran spelling of the other DIRAC inputs
+            require(std::isfinite(tol) && tol > 0, "invalid " + line);
+            (line == ".RESIDUALTOL" ? cfg.tol_residual
+             : line == ".DENSITYTOL" ? cfg.tol_density
+                                     : cfg.tol_energy) = tol;
+        } else if (line == ".READDENSITY") {
+            cfg.read_density = true;
         } else if (line == ".MODE") {
             cfg.mode = next_line(in);
             std::transform(cfg.mode.begin(), cfg.mode.end(), cfg.mode.begin(),
@@ -627,6 +645,49 @@ void checkpoint(const Config &cfg, const Molecule &mol, const vector<Species> &s
                     si.data());
     export_aim(cfg, mol, species, density, light);
 }
+// The densities that the next cycle starts from go to NEO_DENSITY.DAT after every cycle (written aside and renamed), so a
+// run that stalls or is stopped can be continued with .READDENSITY from the file copied into the new scratch directory.
+// Raw binary: the 8 bytes NEODEN01, the number of species, their dimensions (int64 each), then the complex matrices
+// (column-major).
+void write_density(const vector<Matrix> &p) {
+    {
+        std::ofstream out("NEO_DENSITY.TMP", std::ios::binary | std::ios::trunc);
+        const char magic[8] = {'N', 'E', 'O', 'D', 'E', 'N', '0', '1'};
+        out.write(magic, sizeof magic);
+        const std::int64_t ns = static_cast<std::int64_t>(p.size());
+        out.write(reinterpret_cast<const char *>(&ns), sizeof ns);
+        for (const auto &m : p) {
+            const std::int64_t n = static_cast<std::int64_t>(m.rows());
+            out.write(reinterpret_cast<const char *>(&n), sizeof n);
+        }
+        for (const auto &m : p)
+            out.write(reinterpret_cast<const char *>(m.data()),
+                      static_cast<std::streamsize>(m.size() * sizeof(Complex)));
+        out.flush();
+        require(static_cast<bool>(out), "cannot write NEO_DENSITY.TMP");
+    }
+    require(std::rename("NEO_DENSITY.TMP", "NEO_DENSITY.DAT") == 0, "cannot replace NEO_DENSITY.DAT");
+}
+void read_density(vector<Matrix> &p) {
+    std::ifstream in("NEO_DENSITY.DAT", std::ios::binary);
+    require(static_cast<bool>(in), "missing NEO_DENSITY.DAT for .READDENSITY");
+    char magic[8];
+    in.read(magic, sizeof magic);
+    require(in && std::string(magic, sizeof magic) == "NEODEN01", "NEO_DENSITY.DAT is not a NEO density file");
+    std::int64_t ns = 0;
+    in.read(reinterpret_cast<char *>(&ns), sizeof ns);
+    require(in && ns == static_cast<std::int64_t>(p.size()), "NEO_DENSITY.DAT has another number of species");
+    for (const auto &m : p) {
+        std::int64_t n = 0;
+        in.read(reinterpret_cast<char *>(&n), sizeof n);
+        require(in && n == static_cast<std::int64_t>(m.rows()), "NEO_DENSITY.DAT has another basis dimension");
+    }
+    for (auto &m : p) {
+        in.read(reinterpret_cast<char *>(m.data()), static_cast<std::streamsize>(m.size() * sizeof(Complex)));
+        require(static_cast<bool>(in), "NEO_DENSITY.DAT is truncated");
+        require(m.allFinite(), "NEO_DENSITY.DAT holds a non-finite number");
+    }
+}
 void solve(const Molecule &mol, const Config &cfg, int ne, double light, int64_t words) {
     require(std::isfinite(light) && light > 0, "invalid speed of light");
     for (const auto &a : cfg.nuclei)
@@ -701,11 +762,22 @@ void solve(const Molecule &mol, const Config &cfg, int ne, double light, int64_t
     vector<Matrix> p;
     for (const auto &sp : species)
         p.push_back(density(sp, sp.h, four && sp.charge < 0));
+    if (cfg.read_density) {
+        read_density(p);
+        std::cout << "NEO densities read from NEO_DENSITY.DAT (restart; no damped cycles)\n" << std::flush;
+    }
+    {
+        char line[160];
+        std::snprintf(line, sizeof line,
+                      "NEO convergence: commutator < %.1e, density change < %.1e, |dE| < %.1e hartree\n",
+                      cfg.tol_residual, cfg.tol_density, cfg.tol_energy);
+        std::cout << line << std::flush;
+    }
     double last = std::numeric_limits<double>::infinity();
     const auto scf_start = std::chrono::steady_clock::now();
     auto cycle_start = scf_start;
     // The first cycles are damped (fixed 0.5 mixing); DIIS keeps the Fock matrices of the later ones.
-    const int diis_start = 3;
+    const int diis_start = cfg.read_density ? 0 : 3;
     Diis diis;
     diis.capacity = static_cast<size_t>(cfg.diis_size);
     for (int cycle = 0; cycle < 512; ++cycle) {
@@ -764,7 +836,8 @@ void solve(const Molecule &mol, const Config &cfg, int ne, double light, int64_t
                           cycle_s, total_s, step.c_str());
             std::cout << line << std::flush;
         }
-        if (cycle > 0 && std::abs(energy - last) < 1e-11 && residual < 1e-8 && change < 1e-8) {
+        if (cycle > 0 && std::abs(energy - last) < cfg.tol_energy && residual < cfg.tol_residual &&
+            change < cfg.tol_density) {
             checkpoint(cfg, mol, species, p, energy, light, residual, cycle + 1);
             std::cout << std::setprecision(15) << "NEO electronic Hamiltonian " << cfg.mode << "\n"
                       << "NEO speed of light / au " << light << "\n"
@@ -779,6 +852,11 @@ void solve(const Molecule &mol, const Config &cfg, int ne, double light, int64_t
         }
         last = energy;
         p.swap(pupdate);
+        try {
+            write_density(p);
+        } catch (const std::exception &e) {
+            std::cerr << "DIRAC NEO: density dump skipped: " << e.what() << "\n"; // never stop a long run for it
+        }
     }
     throw std::runtime_error("NEO SCF did not converge");
 }
