@@ -2,6 +2,7 @@
 // Finite-basis nuclear-electronic Hartree-Fock with distinguishable quantum nuclei.
 // libcint supplies analytic Coulomb integrals in the spinor basis for both species.
 #include <Eigen/Eigenvalues>
+#include <Eigen/LU>
 extern "C" {
 #include <cint_funcs.h>
 }
@@ -13,6 +14,7 @@ extern "C" {
 #include <complex>
 #include <cstdint>
 #include <cstdio>
+#include <deque>
 #include <fstream>
 #include <iomanip>
 #include <iostream>
@@ -48,6 +50,8 @@ struct Nucleus {
 };
 struct Config {
     bool direct = false, cartesian = false;
+    bool diis = true;   // Pulay DIIS on every species; .NODIIS selects the fixed 0.5 mixing
+    int diis_size = 8;  // Fock matrices kept per species
     std::string mode;
     vector<Nucleus> nuclei;
     bool quantum(int center) const {
@@ -101,6 +105,13 @@ Config read_config() {
             cfg.direct = true;
         } else if (line == ".CARTNUC") {
             cfg.cartesian = true;
+        } else if (line == ".NODIIS") {
+            cfg.diis = false;
+        } else if (line == ".DIIS") {
+            cfg.diis = true;
+        } else if (line == ".DIISSIZE") {
+            read_values(next_line(in), cfg.diis_size);
+            require(cfg.diis_size >= 2 && cfg.diis_size <= 32, "invalid .DIISSIZE (2 to 32)");
         } else if (line == ".MODE") {
             cfg.mode = next_line(in);
             std::transform(cfg.mode.begin(), cfg.mode.end(), cfg.mode.begin(),
@@ -386,6 +397,66 @@ Matrix density(const Species &sp, const Matrix &f, bool four) {
     // A one-particle Kramers pair has identical time-even charge density.
     return (static_cast<double>(sp.occ) / filled) * (c * c.adjoint());
 }
+// Pulay DIIS over all species of the calculation. A history entry holds the Fock matrix of every
+// species (the electrons and each quantum nucleus) and its commutator error X^+ (F P S - S P F) X.
+// The coefficients minimize the norm of the combined error of all species under the constraint
+// that they sum to one, and every species extrapolates its own Fock matrix with them: the
+// species are coupled, so a separate coefficient set per species does not converge faster than
+// the fixed mixing. An ill-conditioned system loses its oldest entries; with fewer than two left
+// the caller takes the damped step.
+struct Diis {
+    size_t capacity = 8;
+    std::deque<vector<Matrix>> fock, error;
+    void push(const vector<Matrix> &f, const vector<Matrix> &e) {
+        fock.push_back(f);
+        error.push_back(e);
+        while (fock.size() > capacity) {
+            fock.pop_front();
+            error.pop_front();
+        }
+    }
+    static double inner(const vector<Matrix> &a, const vector<Matrix> &b) {
+        double sum = 0;
+        for (size_t s = 0; s < a.size(); ++s)
+            sum += (a[s].conjugate().array() * b[s].array()).sum().real();
+        return sum;
+    }
+    // Fills the coefficients of the newest entries (oldest first) and returns their number, or 0
+    // when no safe extrapolation exists.
+    int coefficients(vector<double> &coeff) const {
+        for (size_t drop = 0; fock.size() - drop >= 2; ++drop) {
+            const size_t m = fock.size() - drop;
+            Eigen::MatrixXd b = Eigen::MatrixXd::Zero(m + 1, m + 1);
+            for (size_t i = 0; i < m; ++i)
+                for (size_t j = 0; j <= i; ++j)
+                    b(i, j) = b(j, i) = inner(error[drop + i], error[drop + j]);
+            const double scale = b.topLeftCorner(m, m).diagonal().maxCoeff();
+            if (!(scale > 0) || !std::isfinite(scale))
+                return 0;
+            b.topLeftCorner(m, m) /= scale;
+            b.col(m).head(m).setConstant(-1);
+            b.row(m).head(m).setConstant(-1);
+            Eigen::VectorXd rhs = Eigen::VectorXd::Zero(m + 1);
+            rhs(m) = -1;
+            Eigen::FullPivLU<Eigen::MatrixXd> lu(b);
+            if (!lu.isInvertible() || lu.rcond() < 1e-15)
+                continue;
+            const Eigen::VectorXd c = lu.solve(rhs);
+            if (!c.allFinite() || c.head(m).cwiseAbs().maxCoeff() > 1e4)
+                continue;
+            coeff.assign(c.data(), c.data() + m);
+            return static_cast<int>(m);
+        }
+        return 0;
+    }
+    Matrix combine(size_t species, const vector<double> &coeff) const {
+        const size_t drop = fock.size() - coeff.size();
+        Matrix out = Matrix::Zero(fock[0][species].rows(), fock[0][species].cols());
+        for (size_t i = 0; i < coeff.size(); ++i)
+            out += coeff[i] * fock[drop + i][species];
+        return out;
+    }
+};
 struct Quartet {
     Block a, b, c, d;
     vector<Complex> eri;
@@ -633,8 +704,12 @@ void solve(const Molecule &mol, const Config &cfg, int ne, double light, int64_t
     double last = std::numeric_limits<double>::infinity();
     const auto scf_start = std::chrono::steady_clock::now();
     auto cycle_start = scf_start;
+    // The first cycles are damped (fixed 0.5 mixing); DIIS keeps the Fock matrices of the later ones.
+    const int diis_start = 3;
+    Diis diis;
+    diis.capacity = static_cast<size_t>(cfg.diis_size);
     for (int cycle = 0; cycle < 512; ++cycle) {
-        vector<Matrix> f, pnext;
+        vector<Matrix> f, pnext, err;
         for (const auto &sp : species)
             f.push_back(sp.h);
         for (const auto &term : terms) {
@@ -651,12 +726,30 @@ void solve(const Molecule &mol, const Config &cfg, int ne, double light, int64_t
             const auto &sp = species[a];
             const Matrix &x = sp.positive.cols() ? sp.positive : sp.x;
             energy += 0.5 * trace(p[a], sp.h + f[a]);
-            residual = std::max(
-                residual, (x.adjoint() * (f[a] * p[a] * sp.s - sp.s * p[a] * f[a]) * x).norm());
+            err.push_back(x.adjoint() * (f[a] * p[a] * sp.s - sp.s * p[a] * f[a]) * x);
+            residual = std::max(residual, err.back().norm());
             pnext.push_back(density(sp, f[a], four && a == 0));
             change =
                 std::max(change, (x.adjoint() * sp.s * (pnext.back() - p[a]) * sp.s * x).norm());
         }
+        // The densities of the next cycle: Pulay DIIS on the Fock matrices of all species and their
+        // commutator errors after the damped start; the fixed mixing before it, when DIIS is off,
+        // and whenever the DIIS system is ill-conditioned. The test below still compares the
+        // density that the present Fock matrices give with the density that built them.
+        vector<Matrix> pupdate;
+        int used = 0;
+        if (cfg.diis && cycle >= diis_start) {
+            diis.push(f, err);
+            vector<double> coeff;
+            used = diis.coefficients(coeff);
+            if (used > 0)
+                for (size_t a = 0; a < species.size(); ++a)
+                    pupdate.push_back(density(species[a], diis.combine(a, coeff), four && a == 0));
+        }
+        if (used == 0)
+            for (size_t a = 0; a < species.size(); ++a)
+                pupdate.push_back(Matrix(0.5 * (p[a] + pnext[a])));
+        const std::string step = used > 0 ? "diis" + std::to_string(used) : std::string("damped");
         {
             // One flushed line per cycle: a long run shows its progress and its rate while it runs.
             const auto now = std::chrono::steady_clock::now();
@@ -666,9 +759,9 @@ void solve(const Molecule &mol, const Config &cfg, int ne, double light, int64_t
             char line[256];
             std::snprintf(line, sizeof line,
                           "NEO cycle %4d  E %.12f  dE %+.3e  commutator %.3e  density change %.3e"
-                          "  cycle %.1f s  total %.1f s\n",
+                          "  cycle %.1f s  total %.1f s  step %s\n",
                           cycle + 1, energy, cycle > 0 ? energy - last : 0.0, residual, change,
-                          cycle_s, total_s);
+                          cycle_s, total_s, step.c_str());
             std::cout << line << std::flush;
         }
         if (cycle > 0 && std::abs(energy - last) < 1e-11 && residual < 1e-8 && change < 1e-8) {
@@ -685,8 +778,7 @@ void solve(const Molecule &mol, const Config &cfg, int ne, double light, int64_t
             return;
         }
         last = energy;
-        for (size_t a = 0; a < p.size(); ++a)
-            p[a] = 0.5 * (p[a] + pnext[a]);
+        p.swap(pupdate);
     }
     throw std::runtime_error("NEO SCF did not converge");
 }

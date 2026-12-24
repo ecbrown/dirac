@@ -52,7 +52,21 @@ Results
 The program prints the energy, each species' metric trace, and the largest
 orthonormal-basis Fock commutator norm. Convergence requires an energy change
 below 1e-11 Hartree and both the commutator norm and the change in density
-below 1e-8. The driver caches shell quartets within the available DIRAC workspace
+below 1e-8. Every cycle prints one line with the cycle number, the energy and its change, the
+largest commutator norm and density change, the time of the cycle and the time since the first
+cycle, and the kind of step taken for each species (``damped`` or ``diis`` with the number of Fock
+matrices used).
+
+The first four cycles mix the old and the new density with weight one half. From the fifth cycle
+the densities of all species (the electrons and every quantum nucleus) are rebuilt from a Pulay
+DIIS extrapolation of the last Fock matrices (at most 8, ``.DIISSIZE``). The coefficients minimize
+the norm of the commutator FPS - SPF in the orthonormal basis, summed over the species, and every
+species extrapolates its own Fock matrix with the same coefficients. An ill-conditioned system
+takes the damped step for that cycle. ``.NODIIS`` in the **NEO section selects the fixed mixing of
+earlier versions for every cycle, which reproduces their cycle counts; the convergence criteria are
+the same.
+
+The driver caches shell quartets within the available DIRAC workspace
 (``pam --mw``). For larger interactions, or when the NEO section specifies
 ``.DIRECT``, it recomputes one shell quartet at a time.
 
