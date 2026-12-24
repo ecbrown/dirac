@@ -8,9 +8,11 @@ extern "C" {
 #include "neo_export.hpp"
 #include <algorithm>
 #include <cctype>
+#include <chrono>
 #include <cmath>
 #include <complex>
 #include <cstdint>
+#include <cstdio>
 #include <fstream>
 #include <iomanip>
 #include <iostream>
@@ -629,6 +631,8 @@ void solve(const Molecule &mol, const Config &cfg, int ne, double light, int64_t
     for (const auto &sp : species)
         p.push_back(density(sp, sp.h, four && sp.charge < 0));
     double last = std::numeric_limits<double>::infinity();
+    const auto scf_start = std::chrono::steady_clock::now();
+    auto cycle_start = scf_start;
     for (int cycle = 0; cycle < 512; ++cycle) {
         vector<Matrix> f, pnext;
         for (const auto &sp : species)
@@ -652,6 +656,20 @@ void solve(const Molecule &mol, const Config &cfg, int ne, double light, int64_t
             pnext.push_back(density(sp, f[a], four && a == 0));
             change =
                 std::max(change, (x.adjoint() * sp.s * (pnext.back() - p[a]) * sp.s * x).norm());
+        }
+        {
+            // One flushed line per cycle: a long run shows its progress and its rate while it runs.
+            const auto now = std::chrono::steady_clock::now();
+            const double cycle_s = std::chrono::duration<double>(now - cycle_start).count();
+            const double total_s = std::chrono::duration<double>(now - scf_start).count();
+            cycle_start = now;
+            char line[256];
+            std::snprintf(line, sizeof line,
+                          "NEO cycle %4d  E %.12f  dE %+.3e  commutator %.3e  density change %.3e"
+                          "  cycle %.1f s  total %.1f s\n",
+                          cycle + 1, energy, cycle > 0 ? energy - last : 0.0, residual, change,
+                          cycle_s, total_s);
+            std::cout << line << std::flush;
         }
         if (cycle > 0 && std::abs(energy - last) < 1e-11 && residual < 1e-8 && change < 1e-8) {
             checkpoint(cfg, mol, species, p, energy, light, residual, cycle + 1);
