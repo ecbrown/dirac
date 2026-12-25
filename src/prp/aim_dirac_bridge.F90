@@ -72,6 +72,7 @@ module aim_dirac_bridge
      real(c_double)     :: e_iqa
      real(c_double)     :: dv_surf
      real(c_double)     :: lambda_loc
+     integer(c_int32_t) :: host_basin
   end type aim_atom_result_c
 
   public :: aim_has_openmp

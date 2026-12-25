@@ -98,12 +98,16 @@ int32_t aim_host_integrate_basins(
         rep[8] = (double)reps[a].converged;
 
         if (atomic_Z) {
-            atoms_out[a].nuclear_charge = atomic_Z[a];
-            atoms_out[a].q = atomic_Z[a] - atoms_out[a].N;
+            /* A basin carries the charge of every nucleus inside it. The row of a nucleus held by the basin of another
+             * row (host_basin > 0) is not a basin and carries none. */
+            double z = atoms_out[a].host_basin > 0 ? 0.0 : atomic_Z[a];
+            for (int32_t b = 0; b < nat; ++b) if (atoms_out[b].host_basin == a + 1) z += atomic_Z[b];
+            atoms_out[a].nuclear_charge = z;
+            atoms_out[a].q = z - atoms_out[a].N;
         }
         if (atom_xyz) memcpy(atoms_out[a].center, &atom_xyz[3 * a], 3u * sizeof(double));
-        if (no_pair_density) { /* not computed: never E_IQA = G */
-            atoms_out[a].V_IQA = atoms_out[a].E_IQA = NAN;
+        if (no_pair_density) { /* not computed: never E_BIE = G */
+            atoms_out[a].V_BIE = atoms_out[a].E_BIE = NAN;
             rep[2] = rep[4] = NAN;
         }
         if (!reps[a].converged) ++*n_unconverged_atoms_out;
