@@ -17,6 +17,7 @@ test = TestRun(__file__, sys.argv)
 CASES = [
     {
         'stem': 'h2p_4c_r2',
+        'expect_bie': False,
         'n_states': 1,
         'n_elec': 1.0,
         'sym_prefix': 'C1:',
@@ -25,6 +26,27 @@ CASES = [
     },
     {
         'stem': 'h2_4c_dhf',
+        'expect_bie': False,
+        'n_states': 1,
+        'n_elec': 2.0,
+        'sym_prefix': 'D2h:',
+        'req_links': {(1, 'DHF')},
+        'expect_k2': False,
+    },
+    # Point nuclei and exact (SS|SS) integrals: the operator that the energy partition of AIM evaluates. The cases above
+    # keep Gaussian nuclei and the tabulated (SS|SS) model, for which AIM gives populations and a named reason.
+    {
+        'stem': 'h2p_4c_r2_point',
+        'expect_bie': True,
+        'n_states': 1,
+        'n_elec': 1.0,
+        'sym_prefix': 'C1:',
+        'req_links': {(1, 'CI_UNRELAXED')},
+        'expect_k2': False,
+    },
+    {
+        'stem': 'h2_4c_dhf_point',
+        'expect_bie': True,
         'n_states': 1,
         'n_elec': 2.0,
         'sym_prefix': 'D2h:',
@@ -33,6 +55,7 @@ CASES = [
     },
     {
         'stem': 'h2_4c_sagas',
+        'expect_bie': False,
         'n_states': 2,
         'n_elec': 2.0,
         'sym_prefix': 'C2v:',
@@ -57,6 +80,13 @@ if not test.skip_run:
         _read_aim_rdm_catalog_from_hdf5,
         verify_aimh5_against_wfx,
     )
+
+    # A build without the in-process library only writes the file; the project is then run by the aim program.
+    aim_direct = True
+    cache = os.path.join(test.work_dir, '..', '..', 'CMakeCache.txt')
+    if os.path.isfile(cache):
+        with open(cache, 'r', encoding='utf-8') as fh:
+            aim_direct = 'ENABLE_AIM_DIRECT:BOOL=OFF' not in fh.read()
 
     for case in CASES:
         stem = case['stem']
@@ -109,10 +139,14 @@ if not test.skip_run:
                 if prefix == 'fortran_':
                     aim = hf['aim']
                     status_str = _decode_h5_str(aim['status'][()])
+                    if not aim_direct:
+                        if status_str != 'pending':
+                            sys.stderr.write('ERROR: %s expected a pending project, got %r\n' % (os.path.basename(h5_path), status_str))
+                            sys.exit(1)
+                        continue
                     if (status_str != 'completed'
                             or int(aim['has_topology'][()]) != 1
-                            or int(aim['has_basins'][()]) != 1
-                            or int(aim['has_iqa'][()]) != 1):
+                            or int(aim['has_basins'][()]) != 1):
                         sys.stderr.write('ERROR: %s incomplete in-process /aim results (status=%r)\n' % (os.path.basename(h5_path), status_str))
                         sys.exit(1)
                     nbrc = aim['topology/counts_nbrc'][:].tolist()
@@ -123,14 +157,28 @@ if not test.skip_run:
                     if abs(pop_sum - case['n_elec']) >= 1.0e-4:
                         sys.stderr.write('ERROR: %s population sum %.8f != %.1f\n' % (os.path.basename(h5_path), pop_sum, case['n_elec']))
                         sys.exit(1)
-                    iqa = aim['iqa']
-                    if int(iqa['4c_closure_verified'][()]) != 1:
-                        sys.stderr.write('ERROR: %s 4C IQA closure not verified\n' % os.path.basename(h5_path))
+                    bie_status = _decode_h5_str(aim['bie_status'][()])
+                    bie_reason = _decode_h5_str(aim['bie_reason'][()])
+                    has_bie = int(aim['has_bie'][()])
+                    if not case['expect_bie']:
+                        if has_bie != 0 or bie_status != 'unavailable' or not bie_reason:
+                            sys.stderr.write('ERROR: %s expected no energies and a reason, got has_bie=%d %r %r\n' % (os.path.basename(h5_path), has_bie, bie_status, bie_reason))
+                            sys.exit(1)
+                        continue
+                    if has_bie != 1 or bie_status != 'available':
+                        sys.stderr.write('ERROR: %s has no basin energies (%r, %r)\n' % (os.path.basename(h5_path), bie_status, bie_reason))
                         sys.exit(1)
-                    e_mol_4c = float(iqa['4c_sum_E_coulomb'][()])
+                    if int(aim['bie/punctured_maxwell_field/closure_verified'][()]) != 1:
+                        sys.stderr.write('ERROR: %s closure of the basin energies not verified\n' % os.path.basename(h5_path))
+                        sys.exit(1)
+                    e_basins = aim['basins/E_BIE'][:]
+                    e_sum = float(np.sum(e_basins))
                     e_state0 = float(cat['states'][0]['energy_hartree'])
-                    if abs(e_mol_4c - e_state0) >= 5.0e-5:
-                        sys.stderr.write('ERROR: %s IQA energy mismatch (4c=%.8f, state0=%.8f)\n' % (os.path.basename(h5_path), e_mol_4c, e_state0))
+                    if abs(e_sum - e_state0) >= 5.0e-5:
+                        sys.stderr.write('ERROR: %s energy mismatch (basins=%.8f, state0=%.8f)\n' % (os.path.basename(h5_path), e_sum, e_state0))
+                        sys.exit(1)
+                    if abs(float(e_basins[0]) - float(e_basins[1])) >= 1.0e-5:
+                        sys.stderr.write('ERROR: %s the two equal atoms differ\n' % os.path.basename(h5_path))
                         sys.exit(1)
 
         for st_py, st_ft in zip(cats_by_prefix['']['states'], cats_by_prefix['fortran_']['states']):

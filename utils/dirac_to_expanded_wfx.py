@@ -6379,7 +6379,7 @@ def write_aimh5_from_wfx(
         _put_h5_str_scalar(g_qt, "status", "pending")
         g_qt.create_dataset("has_topology", data=np.int32(0))
         g_qt.create_dataset("has_basins", data=np.int32(0))
-        g_qt.create_dataset("has_iqa", data=np.int32(0))
+        g_qt.create_dataset("has_bie", data=np.int32(0))
 
         # 11. /metadata
         _put_h5_str_scalar(g_meta, "producer", "DIRAC")

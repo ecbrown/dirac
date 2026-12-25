@@ -4493,7 +4493,7 @@ contains
        call h5_put_s0(g_qt, 'status', 'pending')
        call h5_put_i0(g_qt, 'has_topology', 0)
        call h5_put_i0(g_qt, 'has_basins', 0)
-       call h5_put_i0(g_qt, 'has_iqa', 0)
+       call h5_put_i0(g_qt, 'has_bie', 0)
 
        ! /metadata
        call h5_put_s0(g_meta, 'producer', 'DIRAC')
@@ -4612,7 +4612,9 @@ contains
     end if
     n_cps_c = 0_c_int32_t
     n_atoms_c = 0_c_int32_t
-    rc_c = aim_h5_run_project(ctx_c, h5_path_c, 1_c_int32_t, 0_c_int32_t, n_cps_c, n_atoms_c)
+    ! 2 = AIM_H5_BIE_AUTO: a state without a supported energy partition keeps its topology and populations, and the file
+    ! names the reason (/aim/bie_status, /aim/bie_reason); 1 would refuse the whole project.
+    rc_c = aim_h5_run_project(ctx_c, h5_path_c, 2_c_int32_t, 0_c_int32_t, n_cps_c, n_atoms_c)
     call aim_ctx_destroy(ctx_c)
     write(lupri, '(A)') ' * In-process AIM 4C project API (file-mediated from fresh DIRAC.aimh5):'
     write(lupri, '(A,I0,A,I0,A,I0)') '   status = ', rc_c, ', critical points = ', n_cps_c, ', basins = ', n_atoms_c
