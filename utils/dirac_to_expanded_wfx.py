@@ -205,6 +205,30 @@ def compute_raw_primitive_overlap(
     return smat
 
 
+def kinetic_energy_of_orbitals(
+    coords: np.ndarray, lmn: np.ndarray, exponents: np.ndarray, coeffs: np.ndarray, occ: np.ndarray
+) -> float:
+    """sum_m occ_m <m| -1/2 nabla^2 |m> of orbitals (columns of coeffs) over raw Cartesian primitives."""
+    def kinetic_1d(la: int, lb: int, xa: float, xb: float, a: float, b: float) -> float:
+        val = (b * (2 * lb + 1) * overlap_1d_unnormalized(la, lb, xa, xb, a, b)
+               - 2.0 * b * b * overlap_1d_unnormalized(la, lb + 2, xa, xb, a, b))
+        if lb > 1:
+            val -= 0.5 * lb * (lb - 1) * overlap_1d_unnormalized(la, lb - 2, xa, xb, a, b)
+        return val
+
+    density = (coeffs * occ) @ coeffs.T
+    total = 0.0
+    for j in range(len(exponents)):
+        for i in range(j + 1):
+            arg = [(int(lmn[i, d]), int(lmn[j, d]), float(coords[i][d]), float(coords[j][d]),
+                    float(exponents[i]), float(exponents[j])) for d in range(3)]
+            s1 = [overlap_1d_unnormalized(*a) for a in arg]
+            t1 = [kinetic_1d(*a) for a in arg]
+            tij = t1[0] * s1[1] * s1[2] + s1[0] * t1[1] * s1[2] + s1[0] * s1[1] * t1[2]
+            total += (1.0 if i == j else 2.0) * float(density[i, j]) * tij
+    return total
+
+
 # ---------------------------------------------------------------------------
 # Metadata & DIRAC.OUT Parser (Energies, Fields, Excitations, Alpha(w), NMR, PV)
 # ---------------------------------------------------------------------------
@@ -2971,9 +2995,16 @@ def convert_dirac_to_expanded_wfx(
     w("<Energy = T + Vne + Vee + Vnn>")
     w(f" {tot_energy:22.15E}")
     w("</Energy = T + Vne + Vee + Vnn>")
-    w("<Virial Ratio (-V/T)>")
-    w(f" {2.0:22.15E}")
-    w("</Virial Ratio (-V/T)>")
+    # -V/T of the written energy, only where T is <-1/2 nabla^2> (DIRAC.wfx follows the same rule)
+    occ_written = np.asarray(no_occ, dtype=np.float64)[occ_no_indices]
+    if (ham_str == "LEVY-LEBLOND" and not any(abs(x) > 0.0 for x in [*efield, *bfield])
+            and abs(float(np.sum(occ_written)) - float(n_elec_int)) < 1.0e-6):
+        t_kin = kinetic_energy_of_orbitals(prim_l["coords"], prim_l["lmn"], prim_l["exponents"],
+                                           c_no_prim[:, occ_no_indices], occ_written)
+        if t_kin > 0.0:
+            w("<Virial Ratio (-V/T)>")
+            w(f" {(t_kin - tot_energy) / t_kin:22.15E}")
+            w("</Virial Ratio (-V/T)>")
 
     # -----------------------------------------------------------------------
     # Standardized PGA-WFX-2.0 Extended Tags
@@ -5821,7 +5852,7 @@ def write_aimh5_from_wfx(
     n_beta = int(block_map["Number of Beta Electrons"].strip()) if "Number of Beta Electrons" in block_map else 0
     mult = int(block_map["Electronic Spin Multiplicity"].strip()) if "Electronic Spin Multiplicity" in block_map else 1
     e_tot = float(block_map["Energy = T + Vne + Vee + Vnn"].strip()) if "Energy = T + Vne + Vee + Vnn" in block_map else None
-    virial = float(block_map["Virial Ratio (-V/T)"].strip()) if "Virial Ratio (-V/T)" in block_map else 2.0
+    virial = float(block_map["Virial Ratio (-V/T)"].strip()) if "Virial Ratio (-V/T)" in block_map else None
 
     nuc_charges = np.fromstring(block_map["Nuclear Charges"], sep=" ", dtype=np.float64)
     if "Atomic Numbers" in block_map:
@@ -5981,7 +6012,8 @@ def write_aimh5_from_wfx(
         g_sys.create_dataset("n_perturbations", data=np.int32(n_pert))
         if e_tot is not None:
             g_sys.create_dataset("energy_hartree", data=np.float64(e_tot))
-        g_sys.create_dataset("virial_ratio", data=np.float64(virial))
+        if virial is not None:
+            g_sys.create_dataset("virial_ratio", data=np.float64(virial))
         four_component = n_prim_s > 0 or ham_str.startswith("4C") or ham_str == "SF-DYALL"
         spin_free = (not has_rel or ham_str.startswith("SF-") or ham_str == "LEVY-LEBLOND"
                      or ("Relativistic Hamiltonian" in rel_map and ham_str == "NONRELATIVISTIC"))

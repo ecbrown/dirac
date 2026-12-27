@@ -728,6 +728,39 @@ contains
     end do
   end subroutine compute_raw_overlap_matrix
 
+  ! <a| -1/2 d^2/dx^2 |b> of two unnormalised one-dimensional Gaussians
+  pure real(8) function kinetic_1d_raw(la, lb, xa, xb, alpha, beta) result(val)
+    integer, intent(in) :: la, lb
+    real(8), intent(in) :: xa, xb, alpha, beta
+    val = beta * dble(2 * lb + 1) * overlap_1d_raw(la, lb, xa, xb, alpha, beta) &
+         - 2.0d0 * beta * beta * overlap_1d_raw(la, lb + 2, xa, xb, alpha, beta)
+    if (lb > 1) val = val - 0.5d0 * dble(lb * (lb - 1)) * overlap_1d_raw(la, lb - 2, xa, xb, alpha, beta)
+  end function kinetic_1d_raw
+
+  ! sum_m occ(m) <m| -1/2 nabla^2 |m> of orbitals over raw Cartesian primitives
+  real(8) function kinetic_energy_of_orbitals(pset, c, occ) result(t)
+    type(raw_prim_set_t), intent(in) :: pset
+    real(8), intent(in) :: c(:,:), occ(:)
+    integer :: i, j, d, l(3, 2)
+    real(8) :: s1(3), t1(3), tij
+    t = 0.0d0
+    do j = 1, pset%n_prim
+       do i = 1, j
+          l(:, 1) = [pset%lx(i), pset%ly(i), pset%lz(i)]
+          l(:, 2) = [pset%lx(j), pset%ly(j), pset%lz(j)]
+          do d = 1, 3
+             s1(d) = overlap_1d_raw(l(d, 1), l(d, 2), pset%coords(d, i), pset%coords(d, j), &
+                  pset%exponent(i), pset%exponent(j))
+             t1(d) = kinetic_1d_raw(l(d, 1), l(d, 2), pset%coords(d, i), pset%coords(d, j), &
+                  pset%exponent(i), pset%exponent(j))
+          end do
+          tij = t1(1) * s1(2) * s1(3) + s1(1) * t1(2) * s1(3) + s1(1) * s1(2) * t1(3)
+          if (tij == 0.0d0) cycle
+          t = t + merge(1.0d0, 2.0d0, i == j) * tij * sum(occ * c(i, :) * c(j, :))
+       end do
+    end do
+  end function kinetic_energy_of_orbitals
+
   subroutine merge_fermion_class(cmo_in, eig_in, occ_in, shid_in, &
        cmo_out, eig_out, occ_out, shid_out, nvec, ivec, joff, nfsym, nbas, norb_tot, nzc1, mo_index_out)
     integer, intent(in) :: nfsym, nbas, norb_tot, nvec(nfsym), nzc1
@@ -3140,6 +3173,8 @@ contains
     ! Scalar natural orbital construction
     real(8), allocatable :: d_ao_l(:,:), f_ao_l(:,:), u_s(:,:), s_eval(:), x_orth(:,:)
     real(8), allocatable :: d_orth(:,:), no_eval(:), c_no_ao(:,:), c_no_prim(:,:), no_occ(:), no_ene(:)
+    real(8) :: t_kin, virial
+    logical :: has_virial
     real(8), allocatable :: tmp1(:,:), tmp2(:,:), work_lap(:), rdm_flat(:)
     integer, allocatable :: keep_idx(:)
     integer :: nao_l, nao_s, n_orth, n_occ_no, lwork_lap, info_lap, i, j
@@ -3706,9 +3741,20 @@ contains
     write(lu, '(A)') '<Energy = T + Vne + Vee + Vnn>'
     write(lu, '(1X,ES23.15)') toterg
     write(lu, '(A)') '</Energy = T + Vne + Vee + Vnn>'
-    write(lu, '(A)') '<Virial Ratio (-V/T)>'
-    write(lu, '(1X,ES23.15)') 2.0d0
-    write(lu, '(A)') '</Virial Ratio (-V/T)>'
+    ! -V/T of the written energy, from the kinetic energy of the written orbitals. Only where T is <-1/2 nabla^2>:
+    ! a relativistic Hamiltonian, an external field, or orbitals without all the electrons gets no ratio.
+    has_virial = (levyle .or. nonrel) .and. maxval(dabs(efield)) == 0.0d0 .and. maxval(dabs(bfield)) == 0.0d0 &
+         .and. dabs(sum(no_occ(1:n_occ_no)) - dble(n_elec_int)) < 1.0d-6
+    if (has_virial) then
+       t_kin = kinetic_energy_of_orbitals(prim_l, c_no_prim(:, 1:n_occ_no), no_occ(1:n_occ_no))
+       has_virial = t_kin > 0.0d0
+    end if
+    if (has_virial) then
+       virial = (t_kin - toterg) / t_kin
+       write(lu, '(A)') '<Virial Ratio (-V/T)>'
+       write(lu, '(1X,ES23.15)') virial
+       write(lu, '(A)') '</Virial Ratio (-V/T)>'
+    end if
 
     ! Extended PGA-WFX-2.0 / AIM-WFX-3.0 Blocks
     write(lu, '(A)') '<AIM Extended WFX Version>'
@@ -4221,7 +4267,7 @@ contains
        call h5_put_i0(g_sys, 'multiplicity', mult_2s1)
        call h5_put_i0(g_sys, 'n_perturbations', npert)
        call h5_put_r0(g_sys, 'energy_hartree', toterg)
-       call h5_put_r0(g_sys, 'virial_ratio', 2.0d0)
+       if (has_virial) call h5_put_r0(g_sys, 'virial_ratio', virial)
        call h5_put_i0(g_sys, 'is_four_component', &
             merge(1, 0, has_small .or. index(ham_str, '4C-') == 1 .or. ham_str == 'SF-DYALL'))
        call h5_put_i0(g_sys, 'is_spinor', 1)
