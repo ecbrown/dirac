@@ -3638,7 +3638,8 @@ dvmolf_states, dvmolf_avg, pvmolf_avg, pvmolf_states, zeeman_act_re, zeeman_act_
     end if
 
     deallocate(h5_gas_table, root_sec, root_loc, root_irrep, weights, e_states)
-    deallocate(dvmolf_states, dvmolf_avg, pvmolf_avg, pvmolf_states, fpv_scr, g_sa, g_state, kappa_step, kappa_rot, cmo_trial, ukappa)
+    deallocate(dvmolf_states, dvmolf_avg, pvmolf_avg, pvmolf_states, fpv_scr, g_sa, g_state, kappa_step, kappa_rot, &
+               cmo_trial, ukappa)
     deallocate(kp_to_iorb, iorb_to_kp, kp_ifsym, kp_class, kp_igas, molf_to_sp, dvu)
     deallocate(zeeman_sp_re, zeeman_sp_im, zeeman_act_re, zeeman_act_im, g_zee, gz_re, gz_im)
     call zee_release()

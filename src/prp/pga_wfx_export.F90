@@ -5118,7 +5118,8 @@ contains
 
     if (rc_c == AIM_OK .or. rc_c == AIM_ERR_UNSUPPORTED) then
        write(lupri, '(/A)') '   Atomic Basin Populations, Kinetic Integrals, & 3D Punctured-Maxwell IQA (a.u.):'
-       write(lupri, '(A)')  '   Atom      Z        N(Omega)          Q(Omega)          G(Omega)          L(Omega)        V_IQA(Omega)      E_IQA(Omega)'
+       write(lupri, '(A)')  '   Atom      Z        N(Omega)          Q(Omega)          G(Omega)          L(Omega)' // &
+                            '        V_IQA(Omega)      E_IQA(Omega)'
        do i = 1, nucdep
           write(lupri, '(3X,A6,F6.1,6F18.10)') &
                trim(all_names(i)), atoms_c(i)%nuclear_charge, &
