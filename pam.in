@@ -198,8 +198,8 @@ class pam_enviroment:
 
         self.string_replace_list = []
 
-        # memory allocation (default ~8 GB = 1000 MW per rank on 94 GiB workstation; < 2^31 LP64 limit)
-        mw = 1000
+        # memory allocation
+        mw = 64
         self.mw_to_mb = 7.62939453 # as (10^6)*(2^3)/(2^20)
         self.mw_to_gb = 0.00745058 # as (10^6)*(2^3)/(2^30)
         self.default_memory_work_master = mw
@@ -1066,7 +1066,7 @@ Options are also read from ~/.diracrc"""
          # For openMPI: if --bind-to none is not added, then e.g. "ctest -j 10" for "-np 1" will run all 10 jobs on CPU core 0
          # and the remaining CPU cores will idle ... observed 03-May-2021)
             if "@MPI_TYPE@" == "OPENMPI":
-                self.dirac_mpi_command = self.dirac_mpi_command + ' --bind-to none --oversubscribe '
+                self.dirac_mpi_command = self.dirac_mpi_command + ' --bind-to none '
 
             if os.environ.get('LOCAL_SCRATCH_BOOL'):
                 # set local disks for paralell run
@@ -1188,17 +1188,9 @@ Options are also read from ~/.diracrc"""
             if os.environ.get('DIRAC_TMPDIR'):
                 self.scratch_dir = os.environ.get('DIRAC_TMPDIR')
 
-        # 3) last resort: use dedicated NVMe NOCOW scratch (/run/media/ecbrown/ssd4t/ecbrown/scratch/dirac),
-        #    else CMake @DEFAULT_SCRATCH@, else $HOME/DIRAC_scratch_directory
+        # 3) last resort: use $HOME/DIRAC_scratch_directory
         if not self.scratch_dir:
-            nvme_scratch = '/run/media/ecbrown/ssd4t/ecbrown/scratch/dirac'
-            cmake_scratch = '@DEFAULT_SCRATCH@'
-            if os.path.isdir(nvme_scratch):
-                self.scratch_dir = nvme_scratch
-            elif cmake_scratch and not cmake_scratch.startswith('@') and os.path.isdir(cmake_scratch):
-                self.scratch_dir = cmake_scratch
-            else:
-                self.scratch_dir = os.path.join(os.path.expanduser("~"), 'DIRAC_scratch_directory')
+            self.scratch_dir = os.path.join(os.path.expanduser("~"), 'DIRAC_scratch_directory')
 
         # finally ALWAYS append $USER/DIRAC_inp_mol_pid
         # otherwise users could wipe out their home directory
@@ -1316,58 +1308,44 @@ Options are also read from ~/.diracrc"""
 
     def set_mkl_environment_variables(self):
         '''
-        For the Intel-MKL / OpenBLAS library and OpenMP linked with DIRAC,
-        set MKL, OpenBLAS, and OpenMP thread counts to hardware-aware defaults
-        on this 24-physical-core i9-14900K unless already set by the user:
-          - Serial / single-rank launch (nr_proc <= 1): 24 threads
-          - MPI parallel launch (--mpi=N, N > 1): max(1, 24 // N) threads/rank
+        For the Intel-MKL library linked with DIRAC
+        set MKL & OpenMP environment variables to safe defaults
+        unless they are set by the user where we leave them as
+        they are and trust that the user knows what he/she is doing.
+        These variables are valid for both serial and (hybrid) parallel runs.
+        TODO: Extend variables setting for OpenBLAS !
         '''
-        nproc_mpi = int(self.nr_proc) if (self.parallel_run and int(self.nr_proc) > 1) else 1
-        default_threads = '24' if nproc_mpi <= 1 else str(max(1, 24 // nproc_mpi))
-
         if self.verbose:
             print()
-            print('  Setting MKL, OpenBLAS, and OPENMP environment to default values (if not set already)')
-        if not os.environ.get('OMP_NUM_THREADS'):
-            os.environ['OMP_NUM_THREADS'] = default_threads
-            if self.verbose:
-                print('   OMP_NUM_THREADS =', default_threads)
-        else:
-            if self.verbose:
-                print('   Variabl.OMP_NUM_THREADS = ', os.environ.get('OMP_NUM_THREADS'))
-
-        active_threads = os.environ.get('OMP_NUM_THREADS', default_threads)
-
+            print('  Setting MKL and OPENMP environment to default values (if not set already)')
         if not os.environ.get('MKL_NUM_THREADS'):
-            os.environ['MKL_NUM_THREADS'] = active_threads
+            os.environ['MKL_NUM_THREADS'] = '1'
             if self.verbose:
-                print('   MKL_NUM_THREADS =', active_threads)
+                print('   MKL_NUM_THREADS = 1')
         else:
             if self.verbose:
-                print('   Variabl.MKL_NUM_THREADS = ', os.environ.get('MKL_NUM_THREADS'))
-
-        if not os.environ.get('OPENBLAS_NUM_THREADS'):
-            os.environ['OPENBLAS_NUM_THREADS'] = active_threads
-            if self.verbose:
-                print('   OPENBLAS_NUM_THREADS =', active_threads)
-        else:
-            if self.verbose:
-                print('   Variabl.OPENBLAS_NUM_THREADS = ', os.environ.get('OPENBLAS_NUM_THREADS'))
-
+                print('   Variabl.MKL_NUM_THREADS = ',os.environ.get('MKL_NUM_THREADS'))
         if not os.environ.get('MKL_DYNAMIC'):
             os.environ['MKL_DYNAMIC'] = 'FALSE'
             if self.verbose:
                 print('   MKL_DYNAMIC = "FALSE"')
         else:
             if self.verbose:
-                print('   Variabl.MKL_DYNAMIC = ', os.environ.get('MKL_DYNAMIC'))
+                print('   Variabl.MKL_DYNAMIC = ',os.environ.get('MKL_DYNAMIC'))
+        if not os.environ.get('OMP_NUM_THREADS'):
+            os.environ['OMP_NUM_THREADS'] = '1'
+            if self.verbose:
+                print('   OMP_NUM_THREADS = 1')
+        else:
+            if self.verbose:
+                print('   Variabl.OMP_NUM_THREADS = ',os.environ.get('OMP_NUM_THREADS'))
         if not os.environ.get('OMP_DYNAMIC'):
             os.environ['OMP_DYNAMIC'] = 'FALSE'
             if self.verbose:
                 print('   OMP_DYNAMIC="FALSE"')
         else:
             if self.verbose:
-                print('   Variabl.OMP_DYNAMIC=', os.environ.get('OMP_DYNAMIC'))
+                print('   Variabl.OMP_DYNAMIC=',os.environ.get('OMP_DYNAMIC'))
         # with ExaCorr, the threadprivate arrays of InteRest/ExaCorr (~100 MB) are placed in
         # the stack of every OpenMP/MKL thread: threads need a stack size larger than that
         stack_vars = ('OMP_STACKSIZE', 'GOMP_STACKSIZE', 'KMP_STACKSIZE')
@@ -2219,7 +2197,7 @@ Options are also read from ~/.diracrc"""
         ]
         converter = next((p for p in converter_candidates if os.path.isfile(p)), None)
 
-        py_candidates = [sys.executable, '/home/ecbrown/src/pyscf/env/bin/python', '/usr/bin/python3']
+        py_candidates = [sys.executable, '/usr/bin/python3']
         py_exe = sys.executable
         for cand in py_candidates:
             if cand and os.path.isfile(cand):

@@ -34,14 +34,8 @@ The ``ecbrown`` branch adds two commits, ``e4f7db81d`` and ``a5177026d``, on top
   density matrix (``M2DNZ3``) is implemented for quaternion groups, see the end of the KR-SA-GASSCF section of
   :doc:`../manual/wave_function/krmcscf`.
 
-- pam, with defaults chosen for one workstation:
-
-  - 1000 MW of memory per process instead of 64 MW (:doc:`../getting_help/memory`);
-  - 24 OpenMP/MKL/OpenBLAS threads, 24/N per process with ``--mpi=N`` (:doc:`../installation/mkl`);
-  - scratch directory ``/run/media/ecbrown/ssd4t/ecbrown/scratch/dirac`` if it exists, then the CMake
-    variable ``DEFAULT_SCRATCH`` (:doc:`../pam/scratch`);
-  - ``--bind-to none --oversubscribe`` for OpenMPI (:doc:`../pam/mpi_command`);
-  - new option ``--wfx``; ``*.wfx`` files are included in the archive of the work files.
+- pam: new option ``--wfx``; ``*.wfx`` files are included in the archive of the work files. Memory, thread,
+  scratch and MPI defaults are upstream's.
 
 - New utilities in ``utils/``: ``dirac_to_expanded_wfx.py`` (converter, also copied into the build directory),
   ``test_dirac_wfx.py``, ``test_dirac_krgasscf.py`` and ``test_dirac_2rdm_export.py`` (tests that run the
