@@ -71,7 +71,7 @@ def find_pam_binary() -> Path:
     env_pam = os.environ.get("DIRAC_PAM")
     if env_pam and Path(env_pam).is_file():
         return Path(env_pam)
-    for rel in ("build_ecbrown", "build"):
+    for rel in ("build",):
         cand = REPO_ROOT / rel / "pam"
         if cand.is_file():
             return cand

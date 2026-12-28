@@ -2214,7 +2214,7 @@ def convert_dirac_to_expanded_wfx(
             if maxopr > 0 and not use_c1_stored:
                 raise RuntimeError(
                     f"Symmetry run (maxopr={maxopr}) in {h5_path} lacks orbitals_C1; "
-                    "re-run with build_ecbrown/dirac.x (which syncs C1 automatically) or .ACMOUT."
+                    "re-run with this branch's dirac.x (which syncs C1 automatically) or .ACMOUT."
                 )
 
             nmo_total = int(np.sum(n_mo_arr[:n_fsym]))

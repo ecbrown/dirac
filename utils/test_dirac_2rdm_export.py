@@ -29,11 +29,11 @@ def _default_pam() -> Path:
     env = os.environ.get("DIRAC_PAM")
     if env:
         return Path(env)
-    for rel in ("build_ecbrown", "build"):
+    for rel in ("build",):
         c = REPO_ROOT / rel / "pam"
         if c.is_file():
             return c
-    return REPO_ROOT / "build_ecbrown" / "pam"
+    return REPO_ROOT / "build" / "pam"
 
 
 PAM = _default_pam()

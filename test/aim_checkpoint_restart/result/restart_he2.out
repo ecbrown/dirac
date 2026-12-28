@@ -209,8 +209,8 @@ Commit date   | Sun Dec 6 20:15:51 2026 -0600
 Configuration and build information
 -----------------------------------
 
-Who compiled             | ecbrown
-Compiled on server       | omarchy
+Who compiled             | user
+Compiled on server       | host
 Operating system         | Linux-7.3.6-11-omarchy
 CMake version            | 4.5.1
 CMake generator          | Unix Makefiles
@@ -253,7 +253,7 @@ Execution time and host
 
  
      Date and time (Linux)  : Sun Dec 13 15:41:14 2026
-     Host name              : omarchy                                 
+     Host name              : host                                    
 
  * Opening checkpoint file 
     - Existing hdf5 checkpoint file: check contents
@@ -800,7 +800,7 @@ Total no. of orbitals      (NORB):     2       2       4
 
  
      Date and time (Linux)  : Sun Dec 13 15:41:15 2026
-     Host name              : omarchy                                 
+     Host name              : host                                    
 
 >>>> Node 0, utime: 0, stime: 0, minflt: 11494, majflt: 0, nvcsw: 115, nivcsw: 62, maxrss: 86644
 >>>> Total WALL time used in DIRAC: 1s
@@ -830,4 +830,4 @@ Total no. of orbitals      (NORB):     2       2       4
  MEMGET high-water mark:    0.00 MB
 
 *****************************************************
-DIRAC pam run in /home/ecbrown/src/dirac/build_ecbrown/test/aim_checkpoint_restart
+DIRAC pam run in /path/to/build/test/aim_checkpoint_restart

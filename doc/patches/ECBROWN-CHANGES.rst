@@ -39,7 +39,7 @@ The ``ecbrown`` branch adds two commits, ``e4f7db81d`` and ``a5177026d``, on top
 
 - New utilities in ``utils/``: ``dirac_to_expanded_wfx.py`` (converter, also copied into the build directory),
   ``test_dirac_wfx.py``, ``test_dirac_krgasscf.py`` and ``test_dirac_2rdm_export.py`` (tests that run the
-  ``pam`` given in ``DIRAC_PAM``, by default the one in ``build_ecbrown``), and ``run_pga_krgasscf_benchmarks.py``.
+  ``pam`` given in ``DIRAC_PAM``, by default the one in ``build``), and ``run_pga_krgasscf_benchmarks.py``.
 
 Fixes of 2026-11-29 (not committed)
 -----------------------------------

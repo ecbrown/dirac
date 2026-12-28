@@ -49,7 +49,6 @@ def find_pam_executable() -> Path:
     if env_pam and Path(env_pam).is_file():
         return Path(env_pam).resolve()
     candidates = [
-        REPO_ROOT / "build_ecbrown" / "pam",
         REPO_ROOT / "build" / "pam",
         THIS_DIR.parent / "pam",
     ]

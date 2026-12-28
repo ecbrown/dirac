@@ -40,16 +40,11 @@ sys.path.insert(0, str(THIS_DIR))
 
 from dirac_to_expanded_wfx import convert_dirac_to_expanded_wfx  # noqa: E402
 
-PAM_BIN = REPO_ROOT / "build_ecbrown" / "pam"
+PAM_BIN = Path(os.environ.get("DIRAC_PAM", REPO_ROOT / "build" / "pam"))
 TMP_OUT_DIR = Path("/tmp/pga_dirac_benchmarks/krgasscf")
-GA_BENCH_DIR = Path(
-    "/run/media/ecbrown/wd20t/ecbrown/Google Drive/Documents/Mathematics/"
-    "Geometric Algebra/Response/Benchmarks/DIRAC"
-)
-PYSCF_REF_JSON = Path(
-    "/run/media/ecbrown/wd20t/ecbrown/Google Drive/Documents/Mathematics/"
-    "Geometric Algebra/Response/Benchmarks/PySCF/pyscf_reference_summary.json"
-)
+# where the results are collected, and the PySCF reference summary to compare with, if there is one
+GA_BENCH_DIR = Path(os.environ.get("PGA_BENCH_DIR", "pga_dirac_benchmarks"))
+PYSCF_REF_JSON = Path(os.environ.get("PGA_PYSCF_REF_JSON", "pyscf_reference_summary.json"))
 
 
 def make_diatomic_mol(
@@ -317,7 +312,7 @@ def main() -> int:
     results: Dict[str, Any] = {
         "schema_version": "PGA-WFX-2.0",
         "phase": "KR-SA-GASSCF (N_GAS=1..8) + Quaternion Z-Vector + Spinor WFX",
-        "generator": "DIRAC (build_ecbrown, branch ecbrown)",
+        "generator": "DIRAC (ecbrown fork)",
         "pam_binary": str(PAM_BIN),
         "benchmarks": {},
     }

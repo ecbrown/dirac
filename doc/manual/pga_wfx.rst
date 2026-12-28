@@ -62,9 +62,8 @@ Running the converter yourself
    CHECKPOINT.h5 in the start directory), ``--wfx``, ``--out``, ``--meta`` when ``PGA_WFX_META.txt``
    exists, and ``--quiet`` when ``pam`` runs with ``--silent`` (otherwise the converter prints a line
    ``[PGA-WFX-2.0] Wrote ...`` with the integrated density). It looks for the converter next to
-   ``pam``, in ``../utils`` and in ``../share/dirac``, and runs it with the first of its own Python,
-   ``/home/ecbrown/src/pyscf/env/bin/python`` (hard-coded) and ``/usr/bin/python3`` that can import
-   ``h5py`` and ``numpy``.
+   ``pam``, in ``../utils`` and in ``../share/dirac``, and runs it with the first of its own Python and
+   ``/usr/bin/python3`` that can import ``h5py`` and ``numpy``.
 
 For calculations with symmetry the converter needs ``orbitals_C1`` on the checkpoint file; the ``ecbrown``
 build writes it after every wave function calculation (see the section on C1 spinor data in

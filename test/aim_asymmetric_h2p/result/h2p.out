@@ -209,8 +209,8 @@ Commit date   | Sun Dec 6 20:15:51 2026 -0600
 Configuration and build information
 -----------------------------------
 
-Who compiled             | ecbrown
-Compiled on server       | omarchy
+Who compiled             | user
+Compiled on server       | host
 Operating system         | Linux-7.3.6-11-omarchy
 CMake version            | 4.5.1
 CMake generator          | Unix Makefiles
@@ -253,7 +253,7 @@ Execution time and host
 
  
      Date and time (Linux)  : Sun Dec 13 15:41:11 2026
-     Host name              : omarchy                                 
+     Host name              : host                                    
 
  * Opening checkpoint file 
     - New checkpoint file created
@@ -821,7 +821,7 @@ tot.num. of pos.erg shells:    3
 
  
      Date and time (Linux)  : Sun Dec 13 15:41:11 2026
-     Host name              : omarchy                                 
+     Host name              : host                                    
 
 >>>> Node 0, utime: 0, stime: 0, minflt: 11290, majflt: 37, nvcsw: 211, nivcsw: 125, maxrss: 85388
 >>>> Total WALL time used in DIRAC: 0s
@@ -851,4 +851,4 @@ tot.num. of pos.erg shells:    3
  MEMGET high-water mark:    0.00 MB
 
 *****************************************************
-DIRAC pam run in /home/ecbrown/src/dirac/build_ecbrown/test/aim_asymmetric_h2p
+DIRAC pam run in /path/to/build/test/aim_asymmetric_h2p

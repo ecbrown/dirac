@@ -209,8 +209,8 @@ Commit date   | Sun Dec 6 20:15:51 2026 -0600
 Configuration and build information
 -----------------------------------
 
-Who compiled             | ecbrown
-Compiled on server       | omarchy
+Who compiled             | user
+Compiled on server       | host
 Operating system         | Linux-7.3.6-11-omarchy
 CMake version            | 4.5.1
 CMake generator          | Unix Makefiles
@@ -253,7 +253,7 @@ Execution time and host
 
  
      Date and time (Linux)  : Sun Dec 13 07:43:44 2026
-     Host name              : omarchy                                 
+     Host name              : host                                    
 
  * Opening checkpoint file 
     - New checkpoint file created
@@ -2412,7 +2412,7 @@ z       -16.36087715 a.u.         15.48000000 a.u.         -0.88087715 a.u.
 
  
      Date and time (Linux)  : Sun Dec 13 07:43:46 2026
-     Host name              : omarchy                                 
+     Host name              : host                                    
 
 >>>> Node 0, utime: 2, stime: 1, minflt: 26090, majflt: 0, nvcsw: 348008, nivcsw: 382, maxrss: 129976
 >>>> Total WALL time used in DIRAC: 2s
@@ -2442,4 +2442,4 @@ z       -16.36087715 a.u.         15.48000000 a.u.         -0.88087715 a.u.
  MEMGET high-water mark:    0.00 MB
 
 *****************************************************
-DIRAC pam run in /home/ecbrown/.gemini/antigravity-cli/brain/411c38b3-230c-4562-87d1-f29564008c94/scratch/_ks_ref
+DIRAC pam run in /path/to/build/test/aim_relativistic_properties
