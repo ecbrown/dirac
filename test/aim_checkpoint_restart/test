@@ -5,7 +5,8 @@
 # at the charge the molecule input declares (this H2+ input declares none, which gave two electrons on one proton).
 # The .AIM directive enables .WFX export and must take the occupations stored after the SCF instead; the electrons
 # it takes and the default are on the line it prints. The bare-nucleus start in scf_open.inp selects the lower 6-31G
-# state on H2.
+# state on H2. The protons are 20 angstrom apart and H1 has no density maximum of its own, so in-memory .AIM
+# (ENABLE_AIM_DIRECT) gives no atomic table for H2+: it refuses the density (status -101), naming H1.
 
 import os
 import sys
@@ -30,6 +31,15 @@ test.run(['scf_open.inp'], ['h2p.mol'])
 test.run(['restart_open.inp'], ['h2p.mol'], f, args='--put="scf_open_h2p.h5=CHECKPOINT.h5" --get="DIRAC.wfx=fortran_h2p.wfx DIRAC.aimh5=fortran_h2p.aimh5"')
 
 if not test.skip_run:
+    with open(os.path.join(test.work_dir, 'restart_open_h2p.out'), 'r', encoding='utf-8') as handle:
+        text = handle.read()
+    # without ENABLE_AIM_DIRECT, .AIM only exports the wavefunction
+    if 'In-Memory AIM and 3D Punctured-Maxwell IQA' in text:
+        if ('PGA_RUN_AIM REFUSED (status -101)' not in text or 'Atom H1 at (' not in text
+                or 'Atom H2 at (' in text or 'Atomic Basin Populations' in text or '[AIM-ATOM-IEEE]' in text):
+            sys.stderr.write('ERROR: the H2+ restart at 20 angstrom was not refused for H1 alone\n')
+            sys.exit(1)
+
     import numpy as np
     from dirac_to_expanded_wfx import (
         evaluate_wfx_relativistic_fields,

@@ -1,11 +1,11 @@
 #!/usr/bin/env python
 
 # H2+ with distant protons and unequal basis sets: the bare-nucleus start selects the lower 6-31G state on H2.
-# The nuclear frame is inversion symmetric and the density near the centroid is zero. In-memory .AIM must integrate
-# both atoms; copying one to the other by symmetry would give N = 1 on each and two electrons in total.
+# The nuclear frame is inversion symmetric, but the electron is on H2 and the density at H1 is zero; copying one
+# atom to the other by symmetry would give two electrons. H1 has no density maximum of its own, so in-memory .AIM
+# (ENABLE_AIM_DIRECT) gives no atomic table: it refuses the density (status -101), naming H1.
 #
-# Only Z / Total energy and the native Fortran WFX export marker + real-space WFX density are checked.
-# DIRAC itself no longer runs in-memory AIM; .AIM enables .WFX export for standalone libaim analysis.
+# The total energy, the native Fortran WFX export marker, the refusal and the real-space WFX density are checked.
 
 import os
 import sys
@@ -27,6 +27,15 @@ f.add(from_string = 'PGA-WFX-2.0 native Fortran file written to DIRAC.wfx',
 test.run(['h2p.inp'], ['h2p.mol'], f, args='--get="DIRAC.wfx=fortran.wfx DIRAC.aimh5=fortran.aimh5"')
 
 if not test.skip_run:
+    with open(os.path.join(test.work_dir, 'h2p.out'), 'r', encoding='utf-8') as handle:
+        text = handle.read()
+    # without ENABLE_AIM_DIRECT, .AIM only exports the wavefunction
+    if 'In-Memory AIM and 3D Punctured-Maxwell IQA' in text:
+        if ('PGA_RUN_AIM REFUSED (status -101)' not in text or 'Atom H1 at (' not in text
+                or 'Atom H2 at (' in text or 'Atomic Basin Populations' in text or '[AIM-ATOM-IEEE]' in text):
+            sys.stderr.write('ERROR: H2+ at 20 angstrom was not refused for H1 alone\n')
+            sys.exit(1)
+
     import numpy as np
     from dirac_to_expanded_wfx import (
         evaluate_wfx_relativistic_fields,
