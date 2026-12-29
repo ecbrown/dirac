@@ -211,7 +211,7 @@ Configuration and build information
 
 Who compiled             | user
 Compiled on server       | host
-Operating system         | Linux-7.3.6-11-omarchy
+Operating system         | Linux
 CMake version            | 4.5.1
 CMake generator          | Unix Makefiles
 CMake build type         | Release
