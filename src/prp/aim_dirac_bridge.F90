@@ -245,7 +245,7 @@ module aim_dirac_bridge
      function aim_host_integrate_basins( &
           ctx, wfn, atomic_Z, atom_xyz, compute_iqa, sym_mode, unfold_full_orbit, &
           atoms_out, n_unique_computed_out, delta_pair_out, summary_out, report_out9, n_unconverged_atoms_out, &
-          atomic_number, core_replaced, n_cps, cps, nucleus_gap, shell) &
+          atomic_number, core_replaced, n_cps, cps, nucleus_gap, shell, max_extra, extra, n_extra) &
           bind(C, name='aim_host_integrate_basins') result(rc)
        import :: c_ptr, c_int32_t, c_double, aim_atom_result_c, aim_cp_c
        type(c_ptr), value :: ctx, wfn
@@ -260,6 +260,9 @@ module aim_dirac_bridge
        integer(c_int32_t), value :: n_cps
        type(aim_cp_c), intent(in) :: cps(*)
        real(c_double), intent(out) :: nucleus_gap(4, *), shell(4, *)
+       integer(c_int32_t), value :: max_extra
+       real(c_double), intent(out) :: extra(4, *)
+       integer(c_int32_t), intent(out) :: n_extra
        integer(c_int32_t) :: rc
      end function aim_host_integrate_basins
 

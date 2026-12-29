@@ -4738,6 +4738,9 @@ contains
     integer(c_int32_t), allocatable :: atomic_number_c(:), core_replaced_c(:)
     logical :: has_maximum, bie_omitted
     real(c_double), allocatable :: nucleus_gap(:,:), shell(:,:)
+    integer, parameter :: MAX_EXTRA_AIM = 16   ! maxima at no nucleus named in a refusal
+    real(c_double) :: extra(4, MAX_EXTRA_AIM)
+    integer(c_int32_t) :: n_extra
     type(c_ptr) :: ctx_ptr, wfn_ptr, ptr_lxyz, ptr_inact, ptr_rdm1
     type(aim_atom_result_c), allocatable :: atoms_c(:)
     type(aim_cp_c), allocatable :: cps_c(:)
@@ -5087,9 +5090,11 @@ contains
        write(lupri, '(A)') ' * PGA_RUN_AIM WARNING: Poincare-Hopf sum is not 1: critical points are missing'
     end if
     allocate(report_c(9, nucdep))
+    n_extra     = 0_c_int32_t
     rc_c        = aim_host_integrate_basins(ctx_ptr, wfn_ptr, all_charge, all_coord, &
          1_c_int32_t, AIM_SYM_MAXIMAL, 1_c_int32_t, atoms_c, n_unique_c, c_null_ptr, summary_c, report_c, n_unconv_c, &
-         atomic_number_c, core_replaced_c, n_cps_c, cps_c, nucleus_gap, shell)
+         atomic_number_c, core_replaced_c, n_cps_c, cps_c, nucleus_gap, shell, int(MAX_EXTRA_AIM, c_int32_t), extra, &
+         n_extra)
 
     write(lupri, '(/A)') ' * Direct In-Memory AIM & 3D Punctured-Maxwell IQA Summary (ISO C17 Bridge):'
     write(lupri, '(A,A,A,A)')    '   Model / Hamiltonian                  : ', trim(model_str), ' / ', trim(ham_str)
@@ -5158,8 +5163,9 @@ contains
 
     if (rc_c == AIM_HOST_REFUSED .or. rc_c == AIM_HOST_NO_SHELL .or. rc_c == AIM_HOST_NOT_ZERO_FLUX &
          .or. n_cps_c < 0) then
-       ! No table: a row of a nucleus without its own maximum would be an empty basin of charge +Z (K3), and a
-       ! valence density without the shells or with surfaces that are not zero-flux does not have the molecule's basins.
+       ! No table: a row of a nucleus without its own maximum would be an empty basin of charge +Z (K3), the rows of
+       ! the nuclei cannot hold the electrons of a maximum at no nucleus, and a valence density without the shells or
+       ! with surfaces that are not zero-flux does not have the molecule's basins.
        write(lupri, '(/A,I0,A)') ' * PGA_RUN_AIM REFUSED (status ', rc_c, '): no atomic basins for this wavefunction.'
        if (n_cps_c < 0) then
           write(lupri, '(A)') '   The critical-point search failed, so the maxima of the nuclei cannot be verified.'
@@ -5196,12 +5202,33 @@ contains
                      ') bohr, ', nucleus_gap(1, i), ' bohr away; an atom needs one of its own within 0.3 bohr.'
              end if
           end do
+          do j = 1, min(int(n_extra), MAX_EXTRA_AIM)
+             write(lupri, '(A,3F12.6,A,ES13.5,A)') '   A density maximum at (', extra(1:3, j), ') bohr, rho =', &
+                  extra(4, j), ', belongs to no nucleus.'
+             do i = 1, nucdep
+                if ((atomic_number_c(i) <= 0 .or. all_charge(i) <= 0.0d0) .and. &
+                     norm2(extra(1:3, j) - all_coord(1:3, i)) <= 0.3d0) then
+                   write(lupri, '(3A,I0,A)') '   It lies at the centre ', trim(all_names(i)), ' (centre ', i, &
+                        '), which is no nucleus.'
+                end if
+             end do
+          end do
+          if (n_extra > MAX_EXTRA_AIM) write(lupri, '(A,I0,A)') '   ... and ', n_extra - MAX_EXTRA_AIM, &
+               ' more maxima at no nucleus.'
        end if
        if (rc_c == AIM_HOST_NO_SHELL .or. rc_c == AIM_HOST_NOT_ZERO_FLUX) then
           write(lupri, '(A)') '   No basin interaction energies are given.'
        else
           write(lupri, '(A)') '   No atomic table and no basin interaction energies are given.'
-          write(lupri, '(A)') '   `aim run` on the exported WFX file reports the multinuclear basin.'
+          if (n_cps_c < 0) then
+             write(lupri, '(A)') '   `aim run` on the exported WFX file reports the multinuclear basin.'
+          else
+             ! nucleus_gap(1,i) is -1 for a centre that has or needs no maximum
+             if (any(nucleus_gap(1, 1:nucdep) > -0.5d0 .or. nucleus_gap(1, 1:nucdep) < -1.5d0)) &
+                  write(lupri, '(A)') '   `aim run` on the exported WFX file reports the multinuclear basin.'
+             if (n_extra > 0) &
+                  write(lupri, '(A)') '   `aim run` on the exported WFX file gives such a maximum a basin of its own.'
+          end if
        end if
     else if (rc_c == AIM_OK .or. rc_c == AIM_ERR_UNSUPPORTED) then
        ! with a replaced core the library computes no interaction energies (aim_host_basins.c)

@@ -19,6 +19,12 @@
  * such nucleus, the distance to the nearest listed maximum (-2 when none is listed) and that maximum's position;
  * it holds -1 for every other centre. A failed search (n_cps < 0) is returned as it is.
  *
+ * No maximum may belong to no nucleus either: the integration gives one basin per nucleus, so it would share the
+ * electrons of such a maximum among the atoms (Li2 in STO-3G: 0.72 electrons at the bond midpoint, and 3.00 printed
+ * for each Li where the basins hold 2.64). The call then returns AIM_HOST_REFUSED too. extra_out holds position and
+ * density of the first max_extra of these maxima, *n_extra_out counts them all. Maxima within min(2.2, 0.48 d) bohr
+ * of a nucleus whose core was replaced are its own shell and are not counted.
+ *
  * A centre whose core electrons the program replaced (core_replaced > 0, a pseudopotential) needs no density maximum
  * of its own: the full density always has a maximum at such a nucleus, only the valence density handed to the library
  * lacks it. It is not matched, and the library's integration gives the core region to its atom.
@@ -63,32 +69,28 @@ static double host_distance(const double *a, const double *b)
     return sqrt((a[0] - b[0]) * (a[0] - b[0]) + (a[1] - b[1]) * (a[1] - b[1]) + (a[2] - b[2]) * (a[2] - b[2]));
 }
 
-/* The number of all-electron nuclei without a maximum of their own, or AIM_ERR_NOMEM. */
+/* The number of all-electron nuclei without a maximum of their own, or AIM_ERR_NOMEM. owned[i] is set for a maximum
+ * that a nucleus owns. */
 static int32_t host_nuclei_without_maximum(
     int32_t nat, const int32_t *atomic_number, const double *atomic_Z, const int32_t *core_replaced,
-    const double *atom_xyz, int32_t n_cps, const aim_cp *cps, double *gap_out)
+    const double *atom_xyz, int32_t n_cps, const aim_cp *cps, double *gap_out, int32_t *owned)
 {
     int32_t *owns = (int32_t *)calloc((size_t)nat, sizeof(*owns));
-    int32_t *taken = (int32_t *)calloc((size_t)n_cps + 1u, sizeof(*taken));
-    if (!owns || !taken) {
-        free(owns);
-        free(taken);
-        return AIM_ERR_NOMEM;
-    }
+    if (!owns) return AIM_ERR_NOMEM;
     for (;;) {
         double best = HOST_NUCLEUS_RADIUS;
         int32_t best_a = -1, best_i = -1;
         for (int32_t a = 0; a < nat; ++a) {
             if (owns[a] || atomic_number[a] <= 0 || !(atomic_Z[a] > 0.0) || core_replaced[a] > 0) continue;
             for (int32_t i = 0; i < n_cps; ++i) {
-                if (taken[i] || cps[i].type != AIM_CP_ATTRACTOR) continue;
+                if (owned[i] || cps[i].type != AIM_CP_ATTRACTOR) continue;
                 double d = host_distance(cps[i].xyz, &atom_xyz[3 * a]);
                 if (d <= best) { best = d; best_a = a; best_i = i; }
             }
         }
         if (best_a < 0) break;
         owns[best_a] = 1;
-        taken[best_i] = 1;
+        owned[best_i] = 1;
     }
     int32_t missing = 0;
     for (int32_t a = 0; a < nat; ++a) {
@@ -108,8 +110,25 @@ static int32_t host_nuclei_without_maximum(
         }
     }
     free(owns);
-    free(taken);
     return missing;
+}
+
+/* Whether xyz lies in the shell of maxima of a nucleus whose core was replaced. */
+static int host_in_replaced_core_shell(
+    int32_t nat, const int32_t *atomic_number, const double *atomic_Z, const int32_t *core_replaced,
+    const double *atom_xyz, const double *xyz)
+{
+    for (int32_t a = 0; a < nat; ++a) {
+        if (core_replaced[a] <= 0 || atomic_number[a] <= 0 || !(atomic_Z[a] > 0.0)) continue;
+        double radius = HOST_SHELL_RADIUS;
+        for (int32_t b = 0; b < nat; ++b) {
+            if (b == a || atomic_number[b] <= 0 || !(atomic_Z[b] > 0.0)) continue;
+            double r = HOST_SHELL_FRACTION * host_distance(&atom_xyz[3 * a], &atom_xyz[3 * b]);
+            if (r < radius) radius = r;
+        }
+        if (host_distance(xyz, &atom_xyz[3 * a]) <= radius) return 1;
+    }
+    return 0;
 }
 
 /* The densities at s = HOST_LINE_STEP (first + j), j < m, on the line from a toward b. */
@@ -212,7 +231,10 @@ AIM_API int32_t aim_host_integrate_basins(
     int32_t n_cps,                  /* what aim_find_critical_points returned */
     const aim_cp *cps,              /* [n_cps], its list */
     double *nucleus_gap_out,        /* [4 * natom] */
-    double *shell_out);             /* [4 * natom] */
+    double *shell_out,              /* [4 * natom] */
+    int32_t max_extra,
+    double *extra_out,              /* [4 * max_extra], maxima that belong to no nucleus: position and density */
+    int32_t *n_extra_out);
 
 int32_t aim_host_integrate_basins(
     aim_ctx *ctx,
@@ -233,12 +255,17 @@ int32_t aim_host_integrate_basins(
     int32_t n_cps,
     const aim_cp *cps,
     double *nucleus_gap_out,
-    double *shell_out)
+    double *shell_out,
+    int32_t max_extra,
+    double *extra_out,
+    int32_t *n_extra_out)
 {
     if (!wfn || !atoms_out || !report_out9 || !n_unconverged_atoms_out || !atomic_Z || !atom_xyz ||
-        !atomic_number || !core_replaced || (n_cps > 0 && !cps) || !nucleus_gap_out || !shell_out) {
+        !atomic_number || !core_replaced || (n_cps > 0 && !cps) || !nucleus_gap_out || !shell_out ||
+        max_extra < 0 || (max_extra > 0 && !extra_out) || !n_extra_out) {
         return AIM_ERR_ARG;
     }
+    *n_extra_out = 0;
     *n_unconverged_atoms_out = 0;
     if (n_unique_computed_out) *n_unique_computed_out = 0;
     int32_t nat = aim_wfn_natoms(wfn);
@@ -249,9 +276,22 @@ int32_t aim_host_integrate_basins(
     int32_t no_shell = host_cores_without_shell(ctx, wfn, nat, atomic_number, atomic_Z, core_replaced, atom_xyz,
                                                 shell_out);
     if (no_shell != 0) return no_shell < 0 ? no_shell : AIM_HOST_NO_SHELL;
+    int32_t *owned = (int32_t *)calloc((size_t)n_cps + 1u, sizeof(*owned));
+    if (!owned) return AIM_ERR_NOMEM;
     int32_t missing = host_nuclei_without_maximum(nat, atomic_number, atomic_Z, core_replaced, atom_xyz, n_cps, cps,
-                                                  nucleus_gap_out);
-    if (missing != 0) return missing < 0 ? missing : AIM_HOST_REFUSED;
+                                                  nucleus_gap_out, owned);
+    for (int32_t i = 0; missing >= 0 && i < n_cps; ++i) {
+        if (owned[i] || cps[i].type != AIM_CP_ATTRACTOR ||
+            host_in_replaced_core_shell(nat, atomic_number, atomic_Z, core_replaced, atom_xyz, cps[i].xyz)) continue;
+        if (*n_extra_out < max_extra) {
+            memcpy(&extra_out[4 * *n_extra_out], cps[i].xyz, 3u * sizeof(double));
+            extra_out[4 * *n_extra_out + 3] = cps[i].rho;
+        }
+        ++*n_extra_out;
+    }
+    free(owned);
+    if (missing < 0) return missing;
+    if (missing > 0 || *n_extra_out > 0) return AIM_HOST_REFUSED;
     /* With a replaced core no interaction energies are computed: the pseudopotential's one-electron operator is not
      * in the partition, and they would miss it (HF with an ECP on F: their sum is 1.4 hartree below the total). */
     int32_t replaced = 0;

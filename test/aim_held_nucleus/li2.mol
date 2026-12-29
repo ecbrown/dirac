@@ -1,0 +1,9 @@
+INTGRL
+Li2 STO-3G, bond length 5.05 bohr
+the density has a maximum at the bond midpoint, at no nucleus
+C   1    0
+        3.    2
+Li      0.000000000000    0.000000000000    0.000000000000
+Li      0.000000000000    0.000000000000    5.050000000000
+LARGE BASIS STO-3G
+FINISH
