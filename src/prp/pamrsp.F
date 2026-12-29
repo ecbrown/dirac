@@ -3743,12 +3743,13 @@ C
               IF(UNCOUP) EVECR(IBOFF+IP,IP) = D1
             ENDDO
           ENDDO
-C         Omit this parameter block only below the relative response
-C         tolerance. Small blocks can still affect the coupled solve.
+C.........If the contribution to the norm of the property gradient
+C         from this parameter type is below threshold, then no
+C         trial vectors of this kind is generated
           GPTMP = DNRM2(NBDIM,GP,1)
           IF (IPRXRS.GE.3) WRITE(LUPRI,'(1X,A,1P,D12.5)')
      &         'Norm of gradient ratio in XRSST2:',GPTMP/GPTNRM
-          IF (GPTMP.LT.THCXRS*GPTNRM.AND.(.NOT.UNCOUP)) THEN
+          IF (GPTMP.LT.0.3D0*GPTNRM.AND.(.NOT.UNCOUP)) THEN
             NMDIM = NFREQ*NSTAT*NDAMP
             CALL IZERO(IVEC,NMDIM)
             GOTO 20
