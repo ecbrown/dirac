@@ -17,7 +17,7 @@ Chiral H2O2 C1 NMR London + GAUGEO + nonzero EPV + finite nuclei + LR + WFX
 .CLOSED SHELL
  18
 .EVCCNV
- 1.0D-7  1.0D-6
+ 2.0D-10 1.0D-9
 **PROPERTIES
 .DIPOLE
 .EFG
@@ -34,5 +34,5 @@ Chiral H2O2 C1 NMR London + GAUGEO + nonzero EPV + finite nuclei + LR + WFX
 .DAMPING
  0.002
 .THRESH
- 1.0D-5
+ 1.0D-10
 *END OF
