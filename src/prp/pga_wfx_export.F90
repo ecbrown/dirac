@@ -5092,7 +5092,8 @@ contains
     allocate(report_c(9, nucdep))
     n_extra     = 0_c_int32_t
     rc_c        = aim_host_integrate_basins(ctx_ptr, wfn_ptr, all_charge, all_coord, &
-         1_c_int32_t, AIM_SYM_MAXIMAL, 1_c_int32_t, atoms_c, n_unique_c, c_null_ptr, summary_c, report_c, n_unconv_c, &
+         merge(0_c_int32_t, 1_c_int32_t, ecpcalc), AIM_SYM_MAXIMAL, 1_c_int32_t, atoms_c, n_unique_c, c_null_ptr, &
+         summary_c, report_c, n_unconv_c, &
          atomic_number_c, core_replaced_c, n_cps_c, cps_c, nucleus_gap, shell, int(MAX_EXTRA_AIM, c_int32_t), extra, &
          n_extra)
 
@@ -5231,8 +5232,8 @@ contains
           end if
        end if
     else if (rc_c == AIM_OK .or. rc_c == AIM_ERR_UNSUPPORTED) then
-       ! with a replaced core the library computes no interaction energies (aim_host_basins.c)
-       bie_omitted = any(core_replaced_c > 0)
+       ! no interaction energies beside a pseudopotential, whatever it replaces (aim_host_basins.c)
+       bie_omitted = ecpcalc
        if (bie_omitted) then
           write(lupri, '(/A)') '   Atomic Basin Populations & Kinetic Integrals (a.u.):'
        else
@@ -5262,7 +5263,8 @@ contains
        if (bie_omitted) then
           write(lupri, '(A)') '   No basin interaction energies: at least one atom has a pseudopotential, whose&
                & one-electron operator is not partitioned.'
-          write(lupri, '(A)') '   Kinetic integrals and L(Omega) are those of the valence density.'
+          if (any(core_replaced_c > 0)) &
+               write(lupri, '(A)') '   Kinetic integrals and L(Omega) are those of the valence density.'
        else
           write(lupri, '(A,F18.10,A,F18.10)') '   Sum E_IQA(Omega) / DIRAC E_tot (Ha)  : ', &
                summary_c(3), '   E_tot = ', toterg

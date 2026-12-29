@@ -9,8 +9,9 @@
 # pseudopotential's operator. HI with a 46-electron ECP on I is refused because the
 # valence density has no shell on the line from I to H. HCl with the LANL2DZ ECP on Cl has a shell, but its basin
 # surfaces are not zero-flux (|L(Omega)| above 1e-4 hartree), and it is refused. Li2 in STO-3G at 5.05 bohr has a third
-# maximum, at the bond midpoint: the table has no row for its electrons, and it is refused. The wavefunction is exported
-# in all cases.
+# maximum, at the bond midpoint: the table has no row for its electrons, and it is refused. H2 with a potential on one H
+# that replaces no electron gets its table without interaction energies, which would miss the potential. The
+# wavefunction is exported in all cases.
 
 import os
 import sys
@@ -47,6 +48,7 @@ test.run(['scf_ecp.inp'], ['hf_ecp_sto.mol'], held)
 test.run(['scf_ecp.inp'], ['hi_ecp.mol'], held)
 test.run(['scf_ecp.inp'], ['hcl_ecp.mol'], held)
 test.run(['scf_li2.inp'], ['li2.mol'], held)
+test.run(['scf_ecp0.inp'], ['h2_ecp0.mol'], atoms)
 
 if not test.skip_run:
     def read(name):
@@ -102,6 +104,12 @@ if not test.skip_run:
             or 'reports the multinuclear basin.' in text or 'has no density maximum of its own' in text
             or 'Atomic Basin Populations' in text or '[AIM-ATOM-IEEE]' in text):
         sys.stderr.write('ERROR: Li2 with a maximum at no nucleus was not refused for it alone\n')
+        sys.exit(1)
+    text = read('scf_ecp0_h2_ecp0.out')
+    if ('PGA_RUN_AIM REFUSED' in text or '[AIM-ATOM-IEEE]' not in text
+            or 'No basin interaction energies: at least one atom has a pseudopotential' not in text
+            or 'valence density' in text or 'Sum E_IQA' in text):
+        sys.stderr.write('ERROR: H2 with a potential that replaces no electron: expected a table without energies\n')
         sys.exit(1)
 
 sys.exit(test.return_code)

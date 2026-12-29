@@ -29,8 +29,9 @@
  * of its own: the full density always has a maximum at such a nucleus, only the valence density handed to the library
  * lacks it. It is not matched, and the library's integration gives the core region to its atom.
  *
- * With a replaced core no interaction energies are computed (V_BIE and E_BIE are NaN, whatever compute_iqa asks): the
- * pseudopotential's one-electron operator is not in the partition. N, G and L are those of the valence density.
+ * With a pseudopotential, whatever it replaces, there are no interaction energies: its one-electron operator is not in
+ * the partition. The caller then asks for none (compute_iqa = 0), and a replaced core switches them off here as well.
+ * V_BIE and E_BIE are NaN whenever none are computed. With a replaced core N, G and L are those of the valence density.
  *
  * That holds only while the valence density has the molecule's basins, which two tests ask where a core was replaced.
  * Before anything is integrated, the density on the line from such a nucleus A toward every other nucleus B must have a
@@ -292,11 +293,12 @@ int32_t aim_host_integrate_basins(
     free(owned);
     if (missing < 0) return missing;
     if (missing > 0 || *n_extra_out > 0) return AIM_HOST_REFUSED;
-    /* With a replaced core no interaction energies are computed: the pseudopotential's one-electron operator is not
-     * in the partition, and they would miss it (HF with an ECP on F: their sum is 1.4 hartree below the total). */
+    /* Interaction energies would miss a pseudopotential's one-electron operator (HF with an ECP on F: their sum is
+     * 1.4 hartree below the total; H2 with a potential that replaces no electron: 0.036 hartree). */
     int32_t replaced = 0;
     for (int32_t a = 0; a < nat; ++a) if (core_replaced[a] > 0) replaced = 1;
     if (replaced) compute_iqa = 0;
+    const int32_t no_bie = !compute_iqa;
     int32_t no_pair_density = 0;
     if (compute_iqa) {
         int32_t tier = 0;
@@ -340,13 +342,13 @@ int32_t aim_host_integrate_basins(
             atoms_out[a].q = z - atoms_out[a].N;
         }
         if (atom_xyz) memcpy(atoms_out[a].center, &atom_xyz[3 * a], 3u * sizeof(double));
-        if (no_pair_density || replaced) { /* not computed: never E_BIE = G */
+        if (no_pair_density || no_bie) { /* not computed: never E_BIE = G */
             atoms_out[a].V_BIE = atoms_out[a].E_BIE = NAN;
             rep[2] = rep[4] = NAN;
         }
         if (!reps[a].converged) ++*n_unconverged_atoms_out;
     }
-    if (summary_out4 && (no_pair_density || replaced)) summary_out4[2] = NAN;
+    if (summary_out4 && (no_pair_density || no_bie)) summary_out4[2] = NAN;
     free(reps);
 
     for (int32_t a = 0; replaced && a < nat; ++a) {
