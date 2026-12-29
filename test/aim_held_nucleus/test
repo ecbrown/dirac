@@ -4,7 +4,11 @@
 #
 # In-memory .AIM refuses a density in which a nucleus has no maximum of its own (AIM CONVENTIONS.md, K3): HeH+ at
 # 1.5 bohr in STO-3G has one maximum, at He. HeH+ at 3 bohr (STO-3G) and HF (6-31G) have one at each nucleus and
-# give the atomic table. The wavefunction is exported in all three.
+# give the atomic table. A nucleus whose core a pseudopotential replaced needs no maximum of its own: HF with an ECP
+# on F gets its table (its H needs one, and in STO-3G has none), without interaction energies, which would miss the
+# pseudopotential's operator. HI with a 46-electron ECP on I is refused because the
+# valence density has no shell on the line from I to H. HCl with the LANL2DZ ECP on Cl has a shell, but its basin
+# surfaces are not zero-flux (|L(Omega)| above 1e-4 hartree), and it is refused. The wavefunction is exported in all cases.
 
 import os
 import sys
@@ -36,6 +40,10 @@ atoms.add(from_string = '[AIM-ATOM-IEEE]',
 test.run(['scf_heh.inp'], ['heh_r15.mol'], held)
 test.run(['scf_heh.inp'], ['heh_r30.mol'], atoms)
 test.run(['scf_hf.inp'], ['hf.mol'], atoms)
+test.run(['scf_ecp.inp'], ['hf_ecp.mol'], atoms)
+test.run(['scf_ecp.inp'], ['hf_ecp_sto.mol'], held)
+test.run(['scf_ecp.inp'], ['hi_ecp.mol'], held)
+test.run(['scf_ecp.inp'], ['hcl_ecp.mol'], held)
 
 if not test.skip_run:
     def read(name):
@@ -54,5 +62,36 @@ if not test.skip_run:
         if 'PGA_RUN_AIM REFUSED' in text or 'All atomic basins met the angular tolerances' not in text:
             sys.stderr.write('ERROR: %s: expected a converged atomic table\n' % name)
             sys.exit(1)
+
+    text = read('scf_ecp_hf_ecp.out')
+    if ('PGA_RUN_AIM REFUSED' in text or '[AIM-ATOM-IEEE]' not in text
+            or '2 core electrons are replaced by a pseudopotential' not in text
+            or 'shallowest shell depth' not in text):
+        sys.stderr.write('ERROR: HF with an ECP on F: expected an atomic table and the replaced core lines\n')
+        sys.exit(1)
+    if ('No basin interaction energies: at least one atom has a pseudopotential' not in text
+            or 'Sum E_IQA' in text or 'not computed' not in text):
+        sys.stderr.write('ERROR: HF with an ECP on F: interaction energies were printed\n')
+        sys.exit(1)
+    if 'Sum E_IQA' not in read('scf_hf_hf.out'):
+        sys.stderr.write('ERROR: HF without an ECP lost its interaction energies\n')
+        sys.exit(1)
+    text = read('scf_ecp_hf_ecp_sto.out')
+    if ('PGA_RUN_AIM REFUSED (status -101)' not in text or 'Atom H2 at (' not in text or 'Atom F1 at (' in text
+            or '[AIM-ATOM-IEEE]' in text):
+        sys.stderr.write('ERROR: HF with an ECP on F and STO-3G on H was not refused for H alone\n')
+        sys.exit(1)
+    text = read('scf_ecp_hi_ecp.out')
+    if ('PGA_RUN_AIM REFUSED (status -102)' not in text
+            or "the valence density alone does not have the molecule's basins; use an all-electron" not in text
+            or 'I1 (centre 1): no density maximum on the line to H2 (centre 2)' not in text
+            or 'has no density maximum of its own' in text or '[AIM-ATOM-IEEE]' in text):
+        sys.stderr.write('ERROR: HI with an ECP on I was not refused by the shell test alone\n')
+        sys.exit(1)
+    text = read('scf_ecp_hcl_ecp.out')
+    if ('PGA_RUN_AIM REFUSED (status -103)' not in text or 'not zero-flux surfaces of the density' not in text
+            or 'Cl1 (centre 1): L(Omega) =' not in text or '[AIM-ATOM-IEEE]' in text):
+        sys.stderr.write('ERROR: HCl with an ECP on Cl was not refused by the L test\n')
+        sys.exit(1)
 
 sys.exit(test.return_code)

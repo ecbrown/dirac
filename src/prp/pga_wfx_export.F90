@@ -4674,6 +4674,7 @@ contains
   ! natural orbitals of rho_L alone.
   !----------------------------------------------------------------------------
   subroutine pga_run_aim_impl(wf)
+    use, intrinsic :: ieee_arithmetic, only: ieee_is_finite
 #include "priunit.h"
 #include "mxcent.h"
 #include "maxorb.h"
@@ -4734,8 +4735,9 @@ contains
     real(c_double), allocatable :: report_c(:,:)
     integer(c_int32_t) :: n_unique_c, n_unconv_c
     integer, allocatable :: all_atomic_number(:)
-    integer(c_int32_t), allocatable :: atomic_number_c(:)
-    real(c_double), allocatable :: nucleus_gap(:,:)
+    integer(c_int32_t), allocatable :: atomic_number_c(:), core_replaced_c(:)
+    logical :: has_maximum, bie_omitted
+    real(c_double), allocatable :: nucleus_gap(:,:), shell(:,:)
     type(c_ptr) :: ctx_ptr, wfn_ptr, ptr_lxyz, ptr_inact, ptr_rdm1
     type(aim_atom_result_c), allocatable :: atoms_c(:)
     type(aim_cp_c), allocatable :: cps_c(:)
@@ -4994,9 +4996,19 @@ contains
     if (allocated(droot)) deallocate(droot)
 
     allocate(iunique_to_all(2, nucind), all_coord(3, nucdep), all_charge(nucdep), all_names(nucdep))
-    allocate(all_atomic_number(nucdep), atomic_number_c(nucdep), nucleus_gap(4, nucdep))
+    allocate(all_atomic_number(nucdep), atomic_number_c(nucdep), nucleus_gap(4, nucdep), shell(4, nucdep))
+    shell = 0.0d0
     call get_all_nuc_bohr(iunique_to_all, all_coord, all_charge, all_names, all_atomic_number)
     atomic_number_c = int(all_atomic_number, c_int32_t)
+    ! core electrons that an ECP replaced on each nucleus: all_charge is the effective charge
+    allocate(core_replaced_c(nucdep))
+    core_replaced_c = 0_c_int32_t
+    if (ecpcalc) then
+       do i = 1, nucdep
+          if (all_atomic_number(i) > 0) &
+               core_replaced_c(i) = int(max(0, all_atomic_number(i) - nint(all_charge(i))), c_int32_t)
+       end do
+    end if
     call get_hamiltonian_and_fields(ham_str, model_str, efield, bfield)
     tot_z    = sum(all_charge)
     tot_elec = sum(occ_elec)
@@ -5077,7 +5089,7 @@ contains
     allocate(report_c(9, nucdep))
     rc_c        = aim_host_integrate_basins(ctx_ptr, wfn_ptr, all_charge, all_coord, &
          1_c_int32_t, AIM_SYM_MAXIMAL, 1_c_int32_t, atoms_c, n_unique_c, c_null_ptr, summary_c, report_c, n_unconv_c, &
-         atomic_number_c, n_cps_c, cps_c, nucleus_gap)
+         atomic_number_c, core_replaced_c, n_cps_c, cps_c, nucleus_gap, shell)
 
     write(lupri, '(/A)') ' * Direct In-Memory AIM & 3D Punctured-Maxwell IQA Summary (ISO C17 Bridge):'
     write(lupri, '(A,A,A,A)')    '   Model / Hamiltonian                  : ', trim(model_str), ' / ', trim(ham_str)
@@ -5093,7 +5105,7 @@ contains
        write(lupri, '(A,I0,A,I0,A,ES14.6,A)') '   Raw Cartesian Primitives / Channels  : ', &
             n_prims_c, ' / ', n_mo_c, '   (|Tr(D S) - N_e| = ', ortho_err_c, ')'
     end if
-    if (rc_c /= AIM_HOST_REFUSED .and. n_cps_c >= 0) then
+    if (rc_c /= AIM_HOST_REFUSED .and. rc_c /= AIM_HOST_NO_SHELL .and. n_cps_c >= 0) then
        write(lupri, '(A,I0,A,I0,A,I0)') '   Adaptive Quadrature / Orbits         : Unique Orbits = ', &
             n_unique_c, ' / ', nucdep, '   Threads = ', aim_ctx_num_threads(ctx_ptr)
     end if
@@ -5118,17 +5130,60 @@ contains
        end do
     end if
 
+    ! a replaced core leaves the valence density without a maximum there; such a nucleus needs none
+    do i = 1, nucdep
+       if (core_replaced_c(i) <= 0 .or. n_cps_c < 0 .or. rc_c == AIM_HOST_NO_SHELL) cycle
+       has_maximum = .false.
+       do j = 1, n_cps_c
+          if (cps_c(j)%cp_type == AIM_CP_ATTRACTOR) then
+             if (norm2(cps_c(j)%xyz - all_coord(1:3, i)) <= 0.3d0) has_maximum = .true.
+          end if
+       end do
+       if (.not. has_maximum) write(lupri, '(/3A,I0,A,I0,A)') '   Atom ', trim(all_names(i)), ' (centre ', i, '): ', &
+            core_replaced_c(i), ' core electrons are replaced by a pseudopotential; the valence density needs no&
+            & maximum at this nucleus.'
+    end do
+    do i = 1, nucdep
+       j = nint(shell(3, i))
+       if (j > 0) write(lupri, '(3X,2A,I0,A,F0.2,3A,I0,A)') trim(all_names(i)), ' (centre ', i, &
+            '): shallowest shell depth ', shell(4, i), ', toward ', trim(all_names(j)), ' (centre ', j, &
+            ') (maximum over the minimum behind it).'
+    end do
+
     if (rc_c == AIM_ERR_UNSUPPORTED) then
        write(lupri, '(/A)') ' * PGA_RUN_AIM WARNING: IQA not available (status -8): the data do not determine the'
        write(lupri, '(A)')  '   pair density (e.g. four-component or spin-orbit spinor channels, large-component'
        write(lupri, '(A)')  '   occupations, or fractional occupations without an active 2-RDM). V_IQA and E_IQA are NaN.'
     end if
 
-    if (rc_c == AIM_HOST_REFUSED .or. n_cps_c < 0) then
-       ! No table: a row of a nucleus without its own maximum would be an empty basin of charge +Z (K3).
+    if (rc_c == AIM_HOST_REFUSED .or. rc_c == AIM_HOST_NO_SHELL .or. rc_c == AIM_HOST_NOT_ZERO_FLUX &
+         .or. n_cps_c < 0) then
+       ! No table: a row of a nucleus without its own maximum would be an empty basin of charge +Z (K3), and a
+       ! valence density without the shells or with surfaces that are not zero-flux does not have the molecule's basins.
        write(lupri, '(/A,I0,A)') ' * PGA_RUN_AIM REFUSED (status ', rc_c, '): no atomic basins for this wavefunction.'
        if (n_cps_c < 0) then
           write(lupri, '(A)') '   The critical-point search failed, so the maxima of the nuclei cannot be verified.'
+       else if (rc_c == AIM_HOST_NO_SHELL) then
+          write(lupri, '(A)') '   No atomic table: the valence density alone does not have the molecule''s basins;&
+               & use an all-electron calculation.'
+          do i = 1, nucdep
+             j = nint(shell(1, i))
+             if (j > 0) write(lupri, '(3X,2A,I0,3A,I0,A,F5.3,A)') trim(all_names(i)), ' (centre ', i, &
+                  '): no density maximum on the line to ', trim(all_names(j)), ' (centre ', j, ') within ', &
+                  shell(2, i), ' bohr.'
+          end do
+       else if (rc_c == AIM_HOST_NOT_ZERO_FLUX) then
+          write(lupri, '(A)') '   No atomic table: the basin surfaces are not zero-flux surfaces of the density:&
+               & |L(Omega)| exceeds 1e-4 hartree.'
+          do i = 1, nucdep
+             if (atoms_c(i)%host_basin > 0 .or. abs(atoms_c(i)%lag_l) <= 1.0d-4) cycle
+             if (atomic_number_c(i) <= 0 .and. .not. ieee_is_finite(atoms_c(i)%lag_l)) cycle
+             write(lupri, '(3X,2A,I0,A,ES10.3,A)') trim(all_names(i)), ' (centre ', i, '): L(Omega) = ', &
+                  atoms_c(i)%lag_l, ' hartree.'
+          end do
+          write(lupri, '(A)') '   A core is replaced by a pseudopotential, and the surfaces around it cannot be&
+               & placed reliably.'
+          write(lupri, '(A)') '   Use an all-electron calculation (AIM-III).'
        else
           do i = 1, nucdep
              if (nucleus_gap(1, i) < -1.5d0) then
@@ -5142,17 +5197,34 @@ contains
              end if
           end do
        end if
-       write(lupri, '(A)') '   No atomic table and no basin interaction energies are given.'
-       write(lupri, '(A)') '   `aim run` on the exported WFX file reports the multinuclear basin.'
+       if (rc_c == AIM_HOST_NO_SHELL .or. rc_c == AIM_HOST_NOT_ZERO_FLUX) then
+          write(lupri, '(A)') '   No basin interaction energies are given.'
+       else
+          write(lupri, '(A)') '   No atomic table and no basin interaction energies are given.'
+          write(lupri, '(A)') '   `aim run` on the exported WFX file reports the multinuclear basin.'
+       end if
     else if (rc_c == AIM_OK .or. rc_c == AIM_ERR_UNSUPPORTED) then
-       write(lupri, '(/A)') '   Atomic Basin Populations, Kinetic Integrals, & 3D Punctured-Maxwell IQA (a.u.):'
+       ! with a replaced core the library computes no interaction energies (aim_host_basins.c)
+       bie_omitted = any(core_replaced_c > 0)
+       if (bie_omitted) then
+          write(lupri, '(/A)') '   Atomic Basin Populations & Kinetic Integrals (a.u.):'
+       else
+          write(lupri, '(/A)') '   Atomic Basin Populations, Kinetic Integrals, & 3D Punctured-Maxwell IQA (a.u.):'
+       end if
        write(lupri, '(A)')  '   Atom      Z        N(Omega)          Q(Omega)          G(Omega)          L(Omega)' // &
                             '        V_IQA(Omega)      E_IQA(Omega)'
        do i = 1, nucdep
-          write(lupri, '(3X,A6,F6.1,6F18.10)') &
-               trim(all_names(i)), atoms_c(i)%nuclear_charge, &
-               atoms_c(i)%pop_n, atoms_c(i)%charge_q, atoms_c(i)%kin_g, &
-               atoms_c(i)%lag_l, atoms_c(i)%v_iqa, atoms_c(i)%e_iqa
+          if (bie_omitted) then
+             write(lupri, '(3X,A6,F6.1,4F18.10,2A18)') &
+                  trim(all_names(i)), atoms_c(i)%nuclear_charge, &
+                  atoms_c(i)%pop_n, atoms_c(i)%charge_q, atoms_c(i)%kin_g, &
+                  atoms_c(i)%lag_l, '      not computed', '      not computed'
+          else
+             write(lupri, '(3X,A6,F6.1,6F18.10)') &
+                  trim(all_names(i)), atoms_c(i)%nuclear_charge, &
+                  atoms_c(i)%pop_n, atoms_c(i)%charge_q, atoms_c(i)%kin_g, &
+                  atoms_c(i)%lag_l, atoms_c(i)%v_iqa, atoms_c(i)%e_iqa
+          end if
        end do
        write(lupri, '(A,F18.10,A,ES14.6)') '   Sum N(Omega) / Closure dN            : ', &
             sum(atoms_c(1:nucdep)%pop_n), '   dN = ', summary_c(1)
@@ -5160,19 +5232,36 @@ contains
             sum(atoms_c(1:nucdep)%charge_q), '   dQ = ', sum(atoms_c(1:nucdep)%charge_q) - net_chg
        write(lupri, '(A,ES18.10,A,ES14.6)') '   Sum L(Omega) / Max |L(Omega_A)|      : ', &
             summary_c(2), '   max|L| = ', summary_c(4)
-       write(lupri, '(A,F18.10,A,F18.10)') '   Sum E_IQA(Omega) / DIRAC E_tot (Ha)  : ', &
-            summary_c(3), '   E_tot = ', toterg
+       if (bie_omitted) then
+          write(lupri, '(A)') '   No basin interaction energies: at least one atom has a pseudopotential, whose&
+               & one-electron operator is not partitioned.'
+          write(lupri, '(A)') '   Kinetic integrals and L(Omega) are those of the valence density.'
+       else
+          write(lupri, '(A,F18.10,A,F18.10)') '   Sum E_IQA(Omega) / DIRAC E_tot (Ha)  : ', &
+               summary_c(3), '   E_tot = ', toterg
+       end if
        do i = 1, nucdep
           write(lupri, '(A,I0,6(1X,ES23.15))') '   [AIM-ATOM-IEEE] ', i, &
                atoms_c(i)%pop_n, atoms_c(i)%charge_q, atoms_c(i)%kin_g, &
                atoms_c(i)%lag_l, atoms_c(i)%v_iqa, atoms_c(i)%e_iqa
        end do
-       write(lupri, '(/A)') '   Basin convergence (tol_N = 5.0E-05 e, tol_E = 3.0E-04 Ha, max. 400000 rays per atom):'
+       if (bie_omitted) then
+          write(lupri, '(A)') '   [AIM-BIE-REASON] effective_core_potential'
+          write(lupri, '(/A)') '   Basin convergence (tol_N = 5.0E-05 e, max. 400000 rays per atom):'
+       else
+          write(lupri, '(/A)') '   Basin convergence (tol_N = 5.0E-05 e, tol_E = 3.0E-04 Ha, max. 400000 rays per atom):'
+       end if
        write(lupri, '(A)') '   Atom  Conv   AngErr N    AngErr E    RadErr N    RadErr L    RadErr E   BadPanels      Rays'
        do i = 1, nucdep
-          write(lupri, '(3X,A6,1X,L2,5ES12.2,I12,I10)') trim(all_names(i)), report_c(9, i) > 0.5d0, &
-               report_c(4, i), report_c(5, i), report_c(1, i), report_c(2, i), report_c(3, i), &
-               nint(report_c(8, i)), nint(report_c(6, i))
+          if (bie_omitted) then
+             write(lupri, '(3X,A6,1X,L2,ES12.2,A12,2ES12.2,A12,I12,I10)') trim(all_names(i)), report_c(9, i) > 0.5d0, &
+                  report_c(4, i), '           -', report_c(1, i), report_c(2, i), '           -', &
+                  nint(report_c(8, i)), nint(report_c(6, i))
+          else
+             write(lupri, '(3X,A6,1X,L2,5ES12.2,I12,I10)') trim(all_names(i)), report_c(9, i) > 0.5d0, &
+                  report_c(4, i), report_c(5, i), report_c(1, i), report_c(2, i), report_c(3, i), &
+                  nint(report_c(8, i)), nint(report_c(6, i))
+          end if
        end do
        if (sum(report_c(8, 1:nucdep)) > 0.5d0) then
           write(lupri, '(A,I0,A)') '   NOTE: ', nint(sum(report_c(8, 1:nucdep))), &
@@ -5181,6 +5270,8 @@ contains
        if (n_unconv_c > 0) then
           write(lupri, '(A,I0,A)') ' * PGA_RUN_AIM WARNING: ', n_unconv_c, &
                ' atomic basins did NOT converge; their values and the sums are outside tolerance'
+          if (any(core_replaced_c > 0)) write(lupri, '(A)') '   The library could not verify the region around a&
+               & replaced core; compare the sum of N with the number of electrons.'
        else
           write(lupri, '(A)') '   All atomic basins met the angular tolerances'
        end if
@@ -5193,7 +5284,7 @@ contains
     call aim_wfn_destroy(wfn_ptr)
 
     deallocate(cps_c, atoms_c, ctr0_c, ptype_c, prim_exp_use, report_c)
-    deallocate(all_atomic_number, atomic_number_c, nucleus_gap)
+    deallocate(all_atomic_number, atomic_number_c, core_replaced_c, nucleus_gap, shell)
     if (allocated(lxyz_c)) deallocate(lxyz_c)
     if (allocated(xa_l)) deallocate(xa_l, xb_l)
     if (allocated(xa_s)) deallocate(xa_s, xb_s)

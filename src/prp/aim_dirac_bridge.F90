@@ -37,6 +37,8 @@ module aim_dirac_bridge
   integer(c_int32_t), parameter, public :: AIM_OK            = 0_c_int32_t
   integer(c_int32_t), parameter, public :: AIM_ERR_UNSUPPORTED = -8_c_int32_t
   integer(c_int32_t), parameter, public :: AIM_HOST_REFUSED    = -101_c_int32_t ! aim_host_basins.c
+  integer(c_int32_t), parameter, public :: AIM_HOST_NO_SHELL   = -102_c_int32_t
+  integer(c_int32_t), parameter, public :: AIM_HOST_NOT_ZERO_FLUX = -103_c_int32_t
 
   integer(c_int32_t), parameter, public :: AIM_CP_DEGENERATE = 0_c_int32_t
   integer(c_int32_t), parameter, public :: AIM_CP_ATTRACTOR  = 1_c_int32_t
@@ -243,7 +245,7 @@ module aim_dirac_bridge
      function aim_host_integrate_basins( &
           ctx, wfn, atomic_Z, atom_xyz, compute_iqa, sym_mode, unfold_full_orbit, &
           atoms_out, n_unique_computed_out, delta_pair_out, summary_out, report_out9, n_unconverged_atoms_out, &
-          atomic_number, n_cps, cps, nucleus_gap) &
+          atomic_number, core_replaced, n_cps, cps, nucleus_gap, shell) &
           bind(C, name='aim_host_integrate_basins') result(rc)
        import :: c_ptr, c_int32_t, c_double, aim_atom_result_c, aim_cp_c
        type(c_ptr), value :: ctx, wfn
@@ -254,10 +256,10 @@ module aim_dirac_bridge
        type(c_ptr), value :: delta_pair_out
        real(c_double), intent(out) :: summary_out(4), report_out9(9, *)
        integer(c_int32_t), intent(out) :: n_unconverged_atoms_out
-       integer(c_int32_t), intent(in) :: atomic_number(*)
+       integer(c_int32_t), intent(in) :: atomic_number(*), core_replaced(*)
        integer(c_int32_t), value :: n_cps
        type(aim_cp_c), intent(in) :: cps(*)
-       real(c_double), intent(out) :: nucleus_gap(4, *)
+       real(c_double), intent(out) :: nucleus_gap(4, *), shell(4, *)
        integer(c_int32_t) :: rc
      end function aim_host_integrate_basins
 

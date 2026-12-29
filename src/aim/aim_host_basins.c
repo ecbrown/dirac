@@ -19,6 +19,24 @@
  * such nucleus, the distance to the nearest listed maximum (-2 when none is listed) and that maximum's position;
  * it holds -1 for every other centre. A failed search (n_cps < 0) is returned as it is.
  *
+ * A centre whose core electrons the program replaced (core_replaced > 0, a pseudopotential) needs no density maximum
+ * of its own: the full density always has a maximum at such a nucleus, only the valence density handed to the library
+ * lacks it. It is not matched, and the library's integration gives the core region to its atom.
+ *
+ * With a replaced core no interaction energies are computed (V_BIE and E_BIE are NaN, whatever compute_iqa asks): the
+ * pseudopotential's one-electron operator is not in the partition. N, G and L are those of the valence density.
+ *
+ * That holds only while the valence density has the molecule's basins, which two tests ask where a core was replaced.
+ * Before anything is integrated, the density on the line from such a nucleus A toward every other nucleus B must have a
+ * local maximum within min(2.2, 0.48 d) bohr of A, d = |A - B| (a maximum at A counts): the shell of A on that side.
+ * Without it the call returns AIM_HOST_NO_SHELL. shell_out holds four numbers for each such nucleus A: the first
+ * partner B without a shell (1-based, 0 for none) and the radius, then the partner of its shallowest shell and that
+ * shell's depth, the density at its maximum over the density at the first minimum behind it toward that partner (a
+ * diagnostic, no limit). After the integration, a basin with |L(Omega)| above 1e-4
+ * hartree is not bounded by zero-flux surfaces of the density: the call returns AIM_HOST_NOT_ZERO_FLUX with every
+ * output written. Known limits of the first test: it searches only the lines, and a shell can be open beside them (the
+ * iodine valence shell of HI is open out to 40 degrees from the bond); the maximum has no size threshold.
+ *
  * SPDX-License-Identifier: MIT
  */
 #include <math.h>
@@ -32,17 +50,23 @@
 #define HOST_TOL_E    3e-4 /* hartree per atom */
 #define HOST_MAX_RAYS 400000
 #define HOST_NUCLEUS_RADIUS 0.3   /* bohr */
-#define AIM_HOST_REFUSED (-101)   /* outside the library's status codes */
+#define HOST_SHELL_RADIUS 2.2     /* bohr, the shell of a replaced core: at most this far, */
+#define HOST_SHELL_FRACTION 0.48  /* and at most this fraction of the distance to the other nucleus */
+#define HOST_LINE_STEP 0.002      /* bohr */
+#define HOST_L_LIMIT 1e-4         /* hartree */
+#define AIM_HOST_REFUSED (-101)   /* these three are outside the library's status codes */
+#define AIM_HOST_NO_SHELL (-102)
+#define AIM_HOST_NOT_ZERO_FLUX (-103)
 
 static double host_distance(const double *a, const double *b)
 {
     return sqrt((a[0] - b[0]) * (a[0] - b[0]) + (a[1] - b[1]) * (a[1] - b[1]) + (a[2] - b[2]) * (a[2] - b[2]));
 }
 
-/* The number of nuclei without a maximum of their own, or AIM_ERR_NOMEM. */
+/* The number of all-electron nuclei without a maximum of their own, or AIM_ERR_NOMEM. */
 static int32_t host_nuclei_without_maximum(
-    int32_t nat, const int32_t *atomic_number, const double *atomic_Z, const double *atom_xyz,
-    int32_t n_cps, const aim_cp *cps, double *gap_out)
+    int32_t nat, const int32_t *atomic_number, const double *atomic_Z, const int32_t *core_replaced,
+    const double *atom_xyz, int32_t n_cps, const aim_cp *cps, double *gap_out)
 {
     int32_t *owns = (int32_t *)calloc((size_t)nat, sizeof(*owns));
     int32_t *taken = (int32_t *)calloc((size_t)n_cps + 1u, sizeof(*taken));
@@ -55,7 +79,7 @@ static int32_t host_nuclei_without_maximum(
         double best = HOST_NUCLEUS_RADIUS;
         int32_t best_a = -1, best_i = -1;
         for (int32_t a = 0; a < nat; ++a) {
-            if (owns[a] || atomic_number[a] <= 0 || !(atomic_Z[a] > 0.0)) continue;
+            if (owns[a] || atomic_number[a] <= 0 || !(atomic_Z[a] > 0.0) || core_replaced[a] > 0) continue;
             for (int32_t i = 0; i < n_cps; ++i) {
                 if (taken[i] || cps[i].type != AIM_CP_ATTRACTOR) continue;
                 double d = host_distance(cps[i].xyz, &atom_xyz[3 * a]);
@@ -71,7 +95,7 @@ static int32_t host_nuclei_without_maximum(
         double *gap = &gap_out[4 * a];
         gap[0] = -1.0;
         gap[1] = gap[2] = gap[3] = 0.0;
-        if (owns[a] || atomic_number[a] <= 0 || !(atomic_Z[a] > 0.0)) continue;
+        if (owns[a] || atomic_number[a] <= 0 || !(atomic_Z[a] > 0.0) || core_replaced[a] > 0) continue;
         ++missing;
         gap[0] = -2.0;
         for (int32_t i = 0; i < n_cps; ++i) {
@@ -86,6 +110,87 @@ static int32_t host_nuclei_without_maximum(
     free(owns);
     free(taken);
     return missing;
+}
+
+/* The densities at s = HOST_LINE_STEP (first + j), j < m, on the line from a toward b. */
+static int32_t host_line_density(
+    aim_ctx *ctx, const aim_wfn *wfn, const double *a, const double *b, int32_t first, int32_t m, double *rho)
+{
+    double d = host_distance(a, b);
+    double *xyz = (double *)malloc(3u * (size_t)m * sizeof(*xyz));
+    if (!xyz) return AIM_ERR_NOMEM;
+    for (int32_t j = 0; j < m; ++j)
+        for (int q = 0; q < 3; ++q) xyz[3 * j + q] = a[q] + HOST_LINE_STEP * (first + j) * (b[q] - a[q]) / d;
+    int32_t rc = aim_eval_density_batch(ctx, wfn, m, xyz, 0, 0, rho, NULL, NULL, NULL, NULL, NULL);
+    free(xyz);
+    return rc;
+}
+
+/* 1 if the density on the line from a toward b has a local maximum within reach of a, 0 if not, or a library error.
+ * depth_out is the density at the outermost such maximum over the density at the first minimum behind it toward b. */
+static int32_t host_shell_toward(
+    aim_ctx *ctx, const aim_wfn *wfn, const double *a, const double *b, double reach, double *depth_out)
+{
+    /* the samples start just behind the nucleus, so that a maximum at it is interior */
+    int32_t first = -6, m = (int32_t)ceil(reach / HOST_LINE_STEP) + 2 - first, top = -1, rc;
+    double d = host_distance(a, b);
+    double *rho = (double *)malloc((size_t)m * sizeof(*rho));
+    if (!rho) return AIM_ERR_NOMEM;
+    rc = host_line_density(ctx, wfn, a, b, first, m, rho);
+    if (rc != AIM_OK) goto done;
+    for (int32_t j = 1; j < m - 1; ++j) {
+        double s = HOST_LINE_STEP * (first + j);
+        if (s >= -0.01 && s <= reach && rho[j] > rho[j - 1] && rho[j] >= rho[j + 1]) top = j;
+    }
+    if (top < 0) goto done;
+    for (int32_t j = top;;) {
+        while (j + 1 < m && rho[j + 1] <= rho[j]) ++j;
+        if (j + 1 < m || HOST_LINE_STEP * (first + m - 1) >= d) { /* the minimum behind it, or b */
+            *depth_out = rho[j] > 0.0 ? rho[top] / rho[j] : HUGE_VAL;
+            break;
+        }
+        double *more = (double *)realloc(rho, (size_t)(m + 500) * sizeof(*rho));
+        if (!more) { rc = AIM_ERR_NOMEM; goto done; }
+        rho = more;
+        rc = host_line_density(ctx, wfn, a, b, first + m, 500, rho + m);
+        if (rc != AIM_OK) goto done;
+        m += 500;
+    }
+done:
+    free(rho);
+    return rc != AIM_OK ? rc : top >= 0;
+}
+
+/* The number of nuclei with a replaced core whose shell is missing toward some other nucleus, or a library error. */
+static int32_t host_cores_without_shell(
+    aim_ctx *ctx, const aim_wfn *wfn, int32_t nat, const int32_t *atomic_number, const double *atomic_Z,
+    const int32_t *core_replaced, const double *atom_xyz, double *shell_out)
+{
+    int32_t failing = 0;
+    for (int32_t a = 0; a < nat; ++a) {
+        double *shell = &shell_out[4 * a];
+        shell[0] = shell[1] = shell[2] = shell[3] = 0.0;
+        if (core_replaced[a] <= 0 || atomic_number[a] <= 0 || !(atomic_Z[a] > 0.0)) continue;
+        for (int32_t b = 0; b < nat; ++b) {
+            if (b == a || atomic_number[b] <= 0 || !(atomic_Z[b] > 0.0)) continue;
+            double reach = fmin(HOST_SHELL_RADIUS,
+                                HOST_SHELL_FRACTION * host_distance(&atom_xyz[3 * a], &atom_xyz[3 * b]));
+            double depth = 0.0;
+            int32_t has = host_shell_toward(ctx, wfn, &atom_xyz[3 * a], &atom_xyz[3 * b], reach, &depth);
+            if (has < 0) return has;
+            if (!has) {
+                shell[0] = b + 1;
+                shell[1] = reach;
+                ++failing;
+                break;
+            }
+            if (shell[2] < 0.5 || depth < shell[3]) {
+                shell[2] = b + 1;
+                shell[3] = depth;
+            }
+        }
+    }
+    return failing;
 }
 
 AIM_API int32_t aim_host_integrate_basins(
@@ -103,9 +208,11 @@ AIM_API int32_t aim_host_integrate_basins(
     double *report_out9,            /* [9 * natom], aim_basin_report members in order */
     int32_t *n_unconverged_atoms_out,
     const int32_t *atomic_number,   /* [natom], 0 for a ghost or point-charge centre */
+    const int32_t *core_replaced,   /* [natom], core electrons the program replaced by a pseudopotential */
     int32_t n_cps,                  /* what aim_find_critical_points returned */
     const aim_cp *cps,              /* [n_cps], its list */
-    double *nucleus_gap_out);       /* [4 * natom] */
+    double *nucleus_gap_out,        /* [4 * natom] */
+    double *shell_out);             /* [4 * natom] */
 
 int32_t aim_host_integrate_basins(
     aim_ctx *ctx,
@@ -122,12 +229,14 @@ int32_t aim_host_integrate_basins(
     double *report_out9,
     int32_t *n_unconverged_atoms_out,
     const int32_t *atomic_number,
+    const int32_t *core_replaced,
     int32_t n_cps,
     const aim_cp *cps,
-    double *nucleus_gap_out)
+    double *nucleus_gap_out,
+    double *shell_out)
 {
     if (!wfn || !atoms_out || !report_out9 || !n_unconverged_atoms_out || !atomic_Z || !atom_xyz ||
-        !atomic_number || (n_cps > 0 && !cps) || !nucleus_gap_out) {
+        !atomic_number || !core_replaced || (n_cps > 0 && !cps) || !nucleus_gap_out || !shell_out) {
         return AIM_ERR_ARG;
     }
     *n_unconverged_atoms_out = 0;
@@ -137,8 +246,17 @@ int32_t aim_host_integrate_basins(
     memset(atoms_out, 0, (size_t)nat * sizeof(aim_atom_result));
     memset(report_out9, 0, 9u * (size_t)nat * sizeof(double));
     if (n_cps < 0) return n_cps;
-    int32_t missing = host_nuclei_without_maximum(nat, atomic_number, atomic_Z, atom_xyz, n_cps, cps, nucleus_gap_out);
+    int32_t no_shell = host_cores_without_shell(ctx, wfn, nat, atomic_number, atomic_Z, core_replaced, atom_xyz,
+                                                shell_out);
+    if (no_shell != 0) return no_shell < 0 ? no_shell : AIM_HOST_NO_SHELL;
+    int32_t missing = host_nuclei_without_maximum(nat, atomic_number, atomic_Z, core_replaced, atom_xyz, n_cps, cps,
+                                                  nucleus_gap_out);
     if (missing != 0) return missing < 0 ? missing : AIM_HOST_REFUSED;
+    /* With a replaced core no interaction energies are computed: the pseudopotential's one-electron operator is not
+     * in the partition, and they would miss it (HF with an ECP on F: their sum is 1.4 hartree below the total). */
+    int32_t replaced = 0;
+    for (int32_t a = 0; a < nat; ++a) if (core_replaced[a] > 0) replaced = 1;
+    if (replaced) compute_iqa = 0;
     int32_t no_pair_density = 0;
     if (compute_iqa) {
         int32_t tier = 0;
@@ -182,13 +300,18 @@ int32_t aim_host_integrate_basins(
             atoms_out[a].q = z - atoms_out[a].N;
         }
         if (atom_xyz) memcpy(atoms_out[a].center, &atom_xyz[3 * a], 3u * sizeof(double));
-        if (no_pair_density) { /* not computed: never E_BIE = G */
+        if (no_pair_density || replaced) { /* not computed: never E_BIE = G */
             atoms_out[a].V_BIE = atoms_out[a].E_BIE = NAN;
             rep[2] = rep[4] = NAN;
         }
         if (!reps[a].converged) ++*n_unconverged_atoms_out;
     }
-    if (summary_out4 && no_pair_density) summary_out4[2] = NAN;
+    if (summary_out4 && (no_pair_density || replaced)) summary_out4[2] = NAN;
     free(reps);
+
+    for (int32_t a = 0; replaced && a < nat; ++a) {
+        if (atoms_out[a].host_basin > 0 || (atomic_number[a] <= 0 && !isfinite(atoms_out[a].L))) continue;
+        if (!(fabs(atoms_out[a].L) <= HOST_L_LIMIT)) return AIM_HOST_NOT_ZERO_FLUX;
+    }
     return no_pair_density ? AIM_ERR_UNSUPPORTED : AIM_OK;
 }
