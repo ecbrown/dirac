@@ -4627,6 +4627,31 @@ contains
   end subroutine pga_export_wfx_impl
 
 #ifdef ENABLE_AIM_DIRECT
+  !----------------------------------------------------------------------------
+  ! The threads libaim may use: as many as the program itself would use. With
+  ! OpenMP that is omp_get_max_threads(). DIRAC built without OpenMP runs on
+  ! one thread, and OMP_NUM_THREADS still asks the library for more. Never
+  ! every processor by default: on a shared machine a job has what it asked for.
+  !----------------------------------------------------------------------------
+  integer(c_int32_t) function pga_aim_threads() result(nt)
+#ifdef HAVE_OPENMP
+    integer(c_int32_t), external :: omp_get_max_threads   ! libgomp returns four bytes, also in an int64 build
+
+    nt = int(max(1, omp_get_max_threads()), c_int32_t)
+#else
+    character(len=32) :: env
+    integer :: length, stat, k, ios
+
+    nt = 1_c_int32_t
+    call get_environment_variable('OMP_NUM_THREADS', env, length, stat)
+    if (stat == 0 .and. length > 0) then
+       ! the first number of a list such as 4,2
+       read (env, *, iostat=ios) k
+       if (ios == 0 .and. k > 0) nt = int(k, c_int32_t)
+    end if
+#endif
+  end function pga_aim_threads
+
 #ifdef ENABLE_AIM_HDF5
   ! Run the bundled four-component project API on the exact state just exported to AIM-H5.
   ! This deliberately reloads the file's selected spinor state and does not use the scalar adapter below.
@@ -4645,9 +4670,9 @@ contains
 
     h5_path_c = [character(kind=c_char) :: 'D', 'I', 'R', 'A', 'C', '.', 'a', 'i', 'm', 'h', '5', c_null_char]
     if (aim_has_openmp() /= 0_c_int32_t) then
-       ctx_c = aim_ctx_create(AIM_EXEC_OPENMP, 0_c_int32_t)
+       ctx_c = aim_ctx_create(AIM_EXEC_OPENMP, pga_aim_threads())
     else
-       ctx_c = aim_ctx_create(AIM_EXEC_OSTHREAD, 0_c_int32_t)
+       ctx_c = aim_ctx_create(AIM_EXEC_OSTHREAD, pga_aim_threads())
     end if
     if (.not. c_associated(ctx_c)) then
        ctx_c = aim_ctx_create(AIM_EXEC_SERIAL, 1_c_int32_t)
@@ -5074,9 +5099,9 @@ contains
     end if
 
     if (aim_has_openmp() /= 0_c_int32_t) then
-       ctx_ptr = aim_ctx_create(AIM_EXEC_OPENMP, 0_c_int32_t)
+       ctx_ptr = aim_ctx_create(AIM_EXEC_OPENMP, pga_aim_threads())
     else
-       ctx_ptr = aim_ctx_create(AIM_EXEC_OSTHREAD, 0_c_int32_t)
+       ctx_ptr = aim_ctx_create(AIM_EXEC_OSTHREAD, pga_aim_threads())
     end if
 
     max_cps_c = int(max(64, 16 * nucdep * nucdep), c_int32_t)

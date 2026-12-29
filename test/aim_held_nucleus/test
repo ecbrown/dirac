@@ -11,9 +11,11 @@
 # surfaces are not zero-flux (|L(Omega)| above 1e-4 hartree), and it is refused. Li2 in STO-3G at 5.05 bohr has a third
 # maximum, at the bond midpoint: the table has no row for its electrons, and it is refused. H2 with a potential on one H
 # that replaces no electron gets its table without interaction energies, which would miss the potential. The
-# wavefunction is exported in all cases.
+# wavefunction is exported in all cases. The library takes the threads the program would use (OMP_NUM_THREADS,
+# set to 2 here), not every processor.
 
 import os
+import re
 import sys
 
 here = os.path.dirname(os.path.abspath(__file__))
@@ -40,6 +42,7 @@ atoms.add(from_string = '[AIM-ATOM-IEEE]',
           num_lines = 1,
           abs_tolerance = 3.0e-4)
 
+os.environ['OMP_NUM_THREADS'] = '2'
 test.run(['scf_heh.inp'], ['heh_r15.mol'], held)
 test.run(['scf_heh.inp'], ['heh_r30.mol'], atoms)
 test.run(['scf_hf.inp'], ['hf.mol'], atoms)
@@ -78,6 +81,10 @@ if not test.skip_run:
             or 'Sum E_IQA' in text or 'not computed' not in text):
         sys.stderr.write('ERROR: HF with an ECP on F: interaction energies were printed\n')
         sys.exit(1)
+    if not re.search(r'Threads = 2\b', read('scf_hf_hf.out')):
+        sys.stderr.write('ERROR: the in-memory AIM did not take OMP_NUM_THREADS threads\n')
+        sys.exit(1)
+
     if 'Sum E_IQA' not in read('scf_hf_hf.out'):
         sys.stderr.write('ERROR: HF without an ECP lost its interaction energies\n')
         sys.exit(1)
