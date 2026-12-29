@@ -11,6 +11,14 @@
  * converge; *n_unconverged_atoms_out counts them), or AIM_ERR_UNSUPPORTED when
  * compute_iqa is asked of a wavefunction without a pair density.
  *
+ * Every nucleus needs a density maximum of its own within 0.3 bohr (CONVENTIONS.md, K3). A nucleus is a centre
+ * with atomic_number > 0 and a positive charge; ghost and point-charge centres are none. The maxima are the
+ * (3,-3) points of the caller's critical-point search, and nuclei and maxima are matched one to one, nearest pair
+ * first. A nucleus left without one would get an empty basin of charge +Z, and the basin that holds it would lack
+ * that charge, so the call returns AIM_HOST_REFUSED before any integration. nucleus_gap_out then holds, for each
+ * such nucleus, the distance to the nearest listed maximum (-2 when none is listed) and that maximum's position;
+ * it holds -1 for every other centre. A failed search (n_cps < 0) is returned as it is.
+ *
  * SPDX-License-Identifier: MIT
  */
 #include <math.h>
@@ -23,12 +31,68 @@
 #define HOST_TOL_N    5e-5 /* electrons per atom */
 #define HOST_TOL_E    3e-4 /* hartree per atom */
 #define HOST_MAX_RAYS 400000
+#define HOST_NUCLEUS_RADIUS 0.3   /* bohr */
+#define AIM_HOST_REFUSED (-101)   /* outside the library's status codes */
+
+static double host_distance(const double *a, const double *b)
+{
+    return sqrt((a[0] - b[0]) * (a[0] - b[0]) + (a[1] - b[1]) * (a[1] - b[1]) + (a[2] - b[2]) * (a[2] - b[2]));
+}
+
+/* The number of nuclei without a maximum of their own, or AIM_ERR_NOMEM. */
+static int32_t host_nuclei_without_maximum(
+    int32_t nat, const int32_t *atomic_number, const double *atomic_Z, const double *atom_xyz,
+    int32_t n_cps, const aim_cp *cps, double *gap_out)
+{
+    int32_t *owns = (int32_t *)calloc((size_t)nat, sizeof(*owns));
+    int32_t *taken = (int32_t *)calloc((size_t)n_cps + 1u, sizeof(*taken));
+    if (!owns || !taken) {
+        free(owns);
+        free(taken);
+        return AIM_ERR_NOMEM;
+    }
+    for (;;) {
+        double best = HOST_NUCLEUS_RADIUS;
+        int32_t best_a = -1, best_i = -1;
+        for (int32_t a = 0; a < nat; ++a) {
+            if (owns[a] || atomic_number[a] <= 0 || !(atomic_Z[a] > 0.0)) continue;
+            for (int32_t i = 0; i < n_cps; ++i) {
+                if (taken[i] || cps[i].type != AIM_CP_ATTRACTOR) continue;
+                double d = host_distance(cps[i].xyz, &atom_xyz[3 * a]);
+                if (d <= best) { best = d; best_a = a; best_i = i; }
+            }
+        }
+        if (best_a < 0) break;
+        owns[best_a] = 1;
+        taken[best_i] = 1;
+    }
+    int32_t missing = 0;
+    for (int32_t a = 0; a < nat; ++a) {
+        double *gap = &gap_out[4 * a];
+        gap[0] = -1.0;
+        gap[1] = gap[2] = gap[3] = 0.0;
+        if (owns[a] || atomic_number[a] <= 0 || !(atomic_Z[a] > 0.0)) continue;
+        ++missing;
+        gap[0] = -2.0;
+        for (int32_t i = 0; i < n_cps; ++i) {
+            if (cps[i].type != AIM_CP_ATTRACTOR) continue;
+            double d = host_distance(cps[i].xyz, &atom_xyz[3 * a]);
+            if (gap[0] < 0.0 || d < gap[0]) {
+                gap[0] = d;
+                memcpy(&gap[1], cps[i].xyz, 3u * sizeof(double));
+            }
+        }
+    }
+    free(owns);
+    free(taken);
+    return missing;
+}
 
 AIM_API int32_t aim_host_integrate_basins(
     aim_ctx *ctx,
     const aim_wfn *wfn,
-    const double *atomic_Z,         /* [natom], or NULL */
-    const double *atom_xyz,         /* [3 * natom], or NULL */
+    const double *atomic_Z,         /* [natom] */
+    const double *atom_xyz,         /* [3 * natom] */
     int32_t compute_iqa,
     int32_t sym_mode,               /* AIM_SYM_MAXIMAL or AIM_SYM_C1 */
     int32_t unfold_full_orbit,
@@ -37,7 +101,11 @@ AIM_API int32_t aim_host_integrate_basins(
     double *delta_pair_out,         /* may be NULL */
     double *summary_out4,           /* may be NULL */
     double *report_out9,            /* [9 * natom], aim_basin_report members in order */
-    int32_t *n_unconverged_atoms_out);
+    int32_t *n_unconverged_atoms_out,
+    const int32_t *atomic_number,   /* [natom], 0 for a ghost or point-charge centre */
+    int32_t n_cps,                  /* what aim_find_critical_points returned */
+    const aim_cp *cps,              /* [n_cps], its list */
+    double *nucleus_gap_out);       /* [4 * natom] */
 
 int32_t aim_host_integrate_basins(
     aim_ctx *ctx,
@@ -52,12 +120,25 @@ int32_t aim_host_integrate_basins(
     double *delta_pair_out,
     double *summary_out4,
     double *report_out9,
-    int32_t *n_unconverged_atoms_out)
+    int32_t *n_unconverged_atoms_out,
+    const int32_t *atomic_number,
+    int32_t n_cps,
+    const aim_cp *cps,
+    double *nucleus_gap_out)
 {
-    if (!wfn || !atoms_out || !report_out9 || !n_unconverged_atoms_out) {
+    if (!wfn || !atoms_out || !report_out9 || !n_unconverged_atoms_out || !atomic_Z || !atom_xyz ||
+        !atomic_number || (n_cps > 0 && !cps) || !nucleus_gap_out) {
         return AIM_ERR_ARG;
     }
     *n_unconverged_atoms_out = 0;
+    if (n_unique_computed_out) *n_unique_computed_out = 0;
+    int32_t nat = aim_wfn_natoms(wfn);
+    if (nat <= 0) return AIM_ERR_ARG;
+    memset(atoms_out, 0, (size_t)nat * sizeof(aim_atom_result));
+    memset(report_out9, 0, 9u * (size_t)nat * sizeof(double));
+    if (n_cps < 0) return n_cps;
+    int32_t missing = host_nuclei_without_maximum(nat, atomic_number, atomic_Z, atom_xyz, n_cps, cps, nucleus_gap_out);
+    if (missing != 0) return missing < 0 ? missing : AIM_HOST_REFUSED;
     int32_t no_pair_density = 0;
     if (compute_iqa) {
         int32_t tier = 0;
@@ -68,11 +149,6 @@ int32_t aim_host_integrate_basins(
             compute_iqa = 0;
         }
     }
-    int32_t nat = aim_wfn_natoms(wfn);
-    if (nat <= 0) return AIM_ERR_ARG;
-    memset(atoms_out, 0, (size_t)nat * sizeof(aim_atom_result));
-    memset(report_out9, 0, 9u * (size_t)nat * sizeof(double));
-
     aim_basin_report *reps = (aim_basin_report *)calloc((size_t)nat, sizeof(*reps));
     if (!reps) return AIM_ERR_NOMEM;
 

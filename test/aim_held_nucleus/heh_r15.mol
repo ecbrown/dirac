@@ -1,0 +1,11 @@
+INTGRL
+HeH+ STO-3G, bond length 1.5 bohr
+helium and a proton that has a basis function
+C   2    0
+        2.    1
+He      0.000000000000    0.000000000000    0.000000000000
+LARGE BASIS STO-3G
+        1.    1
+H       0.000000000000    0.000000000000    1.500000000000
+LARGE BASIS STO-3G
+FINISH

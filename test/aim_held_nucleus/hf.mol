@@ -1,0 +1,11 @@
+INTGRL
+HF 6-31G, bond length 1.733 bohr
+a polar X-H molecule
+C   2    0
+        9.    1
+F       0.000000000000    0.000000000000    0.000000000000
+LARGE BASIS 6-31G
+        1.    1
+H       0.000000000000    0.000000000000    1.733000000000
+LARGE BASIS 6-31G
+FINISH

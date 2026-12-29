@@ -1,0 +1,58 @@
+#!/usr/bin/env python
+
+# (C) 2026 Eric C. Brown
+#
+# In-memory .AIM refuses a density in which a nucleus has no maximum of its own (AIM CONVENTIONS.md, K3): HeH+ at
+# 1.5 bohr in STO-3G has one maximum, at He. HeH+ at 3 bohr (STO-3G) and HF (6-31G) have one at each nucleus and
+# give the atomic table. The wavefunction is exported in all three.
+
+import os
+import sys
+
+here = os.path.dirname(os.path.abspath(__file__))
+sys.path.append(os.path.join(here, '..'))
+sys.path.append(os.path.join(here, '..', '..', 'utils'))
+from runtest_dirac import Filter, TestRun
+
+test = TestRun(__file__, sys.argv)
+
+held = Filter()
+held.add(from_string = 'Total energy                             :',
+         num_lines = 1,
+         abs_tolerance = 1.0e-6)
+held.add(from_string = 'PGA-WFX-2.0 native Fortran file written to DIRAC.wfx',
+         num_lines = 1)
+
+atoms = Filter()
+atoms.add(from_string = 'Total energy                             :',
+          num_lines = 1,
+          abs_tolerance = 1.0e-6)
+atoms.add(from_string = 'PGA-WFX-2.0 native Fortran file written to DIRAC.wfx',
+          num_lines = 1)
+atoms.add(from_string = '[AIM-ATOM-IEEE]',
+          num_lines = 1,
+          abs_tolerance = 3.0e-4)
+
+test.run(['scf_heh.inp'], ['heh_r15.mol'], held)
+test.run(['scf_heh.inp'], ['heh_r30.mol'], atoms)
+test.run(['scf_hf.inp'], ['hf.mol'], atoms)
+
+if not test.skip_run:
+    def read(name):
+        with open(os.path.join(test.work_dir, name), 'r', encoding='utf-8') as handle:
+            return handle.read()
+
+    text = read('scf_heh_heh_r15.out')
+    if 'PGA_RUN_AIM REFUSED (status -101)' not in text or 'has no density maximum of its own' not in text:
+        sys.stderr.write('ERROR: HeH+ at 1.5 bohr was not refused\n')
+        sys.exit(1)
+    if 'Atomic Basin Populations' in text or '[AIM-ATOM-IEEE]' in text:
+        sys.stderr.write('ERROR: HeH+ at 1.5 bohr got an atomic table\n')
+        sys.exit(1)
+    for name in ('scf_heh_heh_r30.out', 'scf_hf_hf.out'):
+        text = read(name)
+        if 'PGA_RUN_AIM REFUSED' in text or 'All atomic basins met the angular tolerances' not in text:
+            sys.stderr.write('ERROR: %s: expected a converged atomic table\n' % name)
+            sys.exit(1)
+
+sys.exit(test.return_code)

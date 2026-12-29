@@ -4733,6 +4733,9 @@ contains
     real(c_double) :: ortho_err_c, summary_c(4)
     real(c_double), allocatable :: report_c(:,:)
     integer(c_int32_t) :: n_unique_c, n_unconv_c
+    integer, allocatable :: all_atomic_number(:)
+    integer(c_int32_t), allocatable :: atomic_number_c(:)
+    real(c_double), allocatable :: nucleus_gap(:,:)
     type(c_ptr) :: ctx_ptr, wfn_ptr, ptr_lxyz, ptr_inact, ptr_rdm1
     type(aim_atom_result_c), allocatable :: atoms_c(:)
     type(aim_cp_c), allocatable :: cps_c(:)
@@ -4991,7 +4994,9 @@ contains
     if (allocated(droot)) deallocate(droot)
 
     allocate(iunique_to_all(2, nucind), all_coord(3, nucdep), all_charge(nucdep), all_names(nucdep))
-    call get_all_nuc_bohr(iunique_to_all, all_coord, all_charge, all_names)
+    allocate(all_atomic_number(nucdep), atomic_number_c(nucdep), nucleus_gap(4, nucdep))
+    call get_all_nuc_bohr(iunique_to_all, all_coord, all_charge, all_names, all_atomic_number)
+    atomic_number_c = int(all_atomic_number, c_int32_t)
     call get_hamiltonian_and_fields(ham_str, model_str, efield, bfield)
     tot_z    = sum(all_charge)
     tot_elec = sum(occ_elec)
@@ -5071,7 +5076,8 @@ contains
     end if
     allocate(report_c(9, nucdep))
     rc_c        = aim_host_integrate_basins(ctx_ptr, wfn_ptr, all_charge, all_coord, &
-         1_c_int32_t, AIM_SYM_MAXIMAL, 1_c_int32_t, atoms_c, n_unique_c, c_null_ptr, summary_c, report_c, n_unconv_c)
+         1_c_int32_t, AIM_SYM_MAXIMAL, 1_c_int32_t, atoms_c, n_unique_c, c_null_ptr, summary_c, report_c, n_unconv_c, &
+         atomic_number_c, n_cps_c, cps_c, nucleus_gap)
 
     write(lupri, '(/A)') ' * Direct In-Memory AIM & 3D Punctured-Maxwell IQA Summary (ISO C17 Bridge):'
     write(lupri, '(A,A,A,A)')    '   Model / Hamiltonian                  : ', trim(model_str), ' / ', trim(ham_str)
@@ -5087,8 +5093,10 @@ contains
        write(lupri, '(A,I0,A,I0,A,ES14.6,A)') '   Raw Cartesian Primitives / Channels  : ', &
             n_prims_c, ' / ', n_mo_c, '   (|Tr(D S) - N_e| = ', ortho_err_c, ')'
     end if
-    write(lupri, '(A,I0,A,I0,A,I0)') '   Adaptive Quadrature / Orbits         : Unique Orbits = ', &
-         n_unique_c, ' / ', nucdep, '   Threads = ', aim_ctx_num_threads(ctx_ptr)
+    if (rc_c /= AIM_HOST_REFUSED .and. n_cps_c >= 0) then
+       write(lupri, '(A,I0,A,I0,A,I0)') '   Adaptive Quadrature / Orbits         : Unique Orbits = ', &
+            n_unique_c, ' / ', nucdep, '   Threads = ', aim_ctx_num_threads(ctx_ptr)
+    end if
     write(lupri, '(A,I0,A,I0,A,I0,A,I0,A,I0)') &
          '   Poincare-Hopf Topology (n-b+r-c=chi) : ', &
          counts_nbrc(1), ' - ', counts_nbrc(2), ' + ', counts_nbrc(3), ' - ', counts_nbrc(4), ' = ', euler_c
@@ -5116,7 +5124,27 @@ contains
        write(lupri, '(A)')  '   occupations, or fractional occupations without an active 2-RDM). V_IQA and E_IQA are NaN.'
     end if
 
-    if (rc_c == AIM_OK .or. rc_c == AIM_ERR_UNSUPPORTED) then
+    if (rc_c == AIM_HOST_REFUSED .or. n_cps_c < 0) then
+       ! No table: a row of a nucleus without its own maximum would be an empty basin of charge +Z (K3).
+       write(lupri, '(/A,I0,A)') ' * PGA_RUN_AIM REFUSED (status ', rc_c, '): no atomic basins for this wavefunction.'
+       if (n_cps_c < 0) then
+          write(lupri, '(A)') '   The critical-point search failed, so the maxima of the nuclei cannot be verified.'
+       else
+          do i = 1, nucdep
+             if (nucleus_gap(1, i) < -1.5d0) then
+                write(lupri, '(3A,3F12.6,A)') '   Atom ', trim(all_names(i)), ' at (', all_coord(1:3, i), &
+                     ') bohr has no density maximum of its own in this wavefunction (none is listed).'
+             else if (nucleus_gap(1, i) >= 0.0d0) then
+                write(lupri, '(3A,3F12.6,A)') '   Atom ', trim(all_names(i)), ' at (', all_coord(1:3, i), &
+                     ') bohr has no density maximum of its own in this wavefunction.'
+                write(lupri, '(A,3F12.6,A,F10.6,A)') '   The nearest listed maximum is at (', nucleus_gap(2:4, i), &
+                     ') bohr, ', nucleus_gap(1, i), ' bohr away; an atom needs one of its own within 0.3 bohr.'
+             end if
+          end do
+       end if
+       write(lupri, '(A)') '   No atomic table and no basin interaction energies are given.'
+       write(lupri, '(A)') '   `aim run` on the exported WFX file reports the multinuclear basin.'
+    else if (rc_c == AIM_OK .or. rc_c == AIM_ERR_UNSUPPORTED) then
        write(lupri, '(/A)') '   Atomic Basin Populations, Kinetic Integrals, & 3D Punctured-Maxwell IQA (a.u.):'
        write(lupri, '(A)')  '   Atom      Z        N(Omega)          Q(Omega)          G(Omega)          L(Omega)' // &
                             '        V_IQA(Omega)      E_IQA(Omega)'
@@ -5165,6 +5193,7 @@ contains
     call aim_wfn_destroy(wfn_ptr)
 
     deallocate(cps_c, atoms_c, ctr0_c, ptype_c, prim_exp_use, report_c)
+    deallocate(all_atomic_number, atomic_number_c, nucleus_gap)
     if (allocated(lxyz_c)) deallocate(lxyz_c)
     if (allocated(xa_l)) deallocate(xa_l, xb_l)
     if (allocated(xa_s)) deallocate(xa_s, xb_s)
