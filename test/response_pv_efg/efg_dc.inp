@@ -8,19 +8,14 @@
  2
  1
  3
-*TWOINT
-.SCREEN
-1.0D-15
 **GENERAL
 .CODATA
  CODATA22
 **WAVE FUNCTIONS                                                                                    
 .SCF                                                                                                
 *SCF
-.EVCCNV
-2.0D-10
-.MAXITR
-100
+.ERGCNV
+5.0E-9
 **PROPERTIES                                                                                        
 .PVC
 .PVCEFG
@@ -28,9 +23,4 @@
  0.0001
 .PRINT
   1
-*LINEAR RESPONSE
-.THRESH
-1.0D-12
-.MAXITR
-120
 *END OF
